@@ -5,6 +5,9 @@ import { randomUUID } from "crypto";
 
 export const ASR_PINNED_RUNTIME = "faster-whisper==1.2.1";
 export const ASR_PINNED_CTRANSLATE2 = "ctranslate2==4.8.0";
+export const ASR_PYAV_MIN_MAJOR = 11;
+export const ASR_PYAV_MAX_MAJOR_EXCLUSIVE = 19;
+export const ASR_PINNED_PYAV = `av>=${ASR_PYAV_MIN_MAJOR},<${ASR_PYAV_MAX_MAJOR_EXCLUSIVE}`;
 export const ASR_STATE_VERSION = 2;
 const ASR_LEGACY_STATE_VERSION = 1;
 
