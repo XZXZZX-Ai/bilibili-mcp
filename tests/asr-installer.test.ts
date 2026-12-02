@@ -1,7 +1,10 @@
+import { spawnSync } from "node:child_process";
 import fs from "fs";
 import os from "os";
 import path from "path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { buildDoctorStatus } from "../src/cli.js";
+import { credentialManager } from "../src/utils/credentials.js";
 
 import {
   buildAsrChildEnv,
@@ -967,21 +970,26 @@ describe("createVenv", () => {
 });
 
 describe("installRuntime", () => {
-  it("calls venv python -m pip install with pinned runtime", async () => {
+  it.each([
+    { name: "plain Python", prefixArgs: [] },
+    { name: "Python with prefix arguments", prefixArgs: ["-X", "utf8"] },
+  ])("runs $name with pinned runtime dependencies", async ({ prefixArgs }) => {
     const spawnFn = spawnOk();
-    const venvPython: PythonCommand = { executable: "/tmp/venv/bin/python", prefixArgs: [] };
+    const venvPython: PythonCommand = { executable: "/tmp/venv/bin/python", prefixArgs };
     await installRuntime(venvPython, spawnFn);
 
     expect(spawnFn).toHaveBeenCalledWith(
       "/tmp/venv/bin/python",
       [
+        ...prefixArgs,
         "-I",
         "-m",
         "pip",
         "install",
         "--quiet",
-        ASR_PINNED_RUNTIME,
+        "faster-whisper==1.2.1",
         "ctranslate2==4.8.0",
+        "av>=11,<19",
       ],
     );
   });
@@ -1040,6 +1048,66 @@ describe("downloadModel", () => {
 });
 
 describe("verifyModel", () => {
+  it("rejects missing, malformed, and incompatible PyAV metadata in the Python probe", async ({ skip }) => {
+    const python = await discoverPython().catch(() => null);
+    if (python === null) return skip();
+
+    const versions = [
+      ["11.0.0", true],
+      ["15.1.0", true],
+      ["18.1.0", true],
+      ["19.0.0", false],
+      ["19.0.2", false],
+      ["19.0.0rc1", false],
+      ["10.0.0", false],
+      ["18.invalid/private/TOKEN", false],
+      ["invalid", false],
+      [null, false],
+    ] as const;
+    for (const [version, compatible] of versions) {
+      const mockMetadataAndModel = [
+        "import importlib.metadata, sys, types",
+        "def mock_version(name):",
+        "    if name == 'ctranslate2':",
+        "        return '4.8.0'",
+        version === null
+          ? "    raise importlib.metadata.PackageNotFoundError('/private/TOKEN')"
+          : `    return ${JSON.stringify(version)}`,
+        "importlib.metadata.version = mock_version",
+        "sys.modules['faster_whisper'] = types.SimpleNamespace(",
+        "    WhisperModel=lambda *args, **kwargs: types.SimpleNamespace(",
+        "        transcribe=lambda *args, **kwargs: (iter(()), None)))",
+      ].join("\n");
+      let output: { code: number | null; stdout: string; stderr: string } | undefined;
+      const spawnFn = async (file: string, args: string[]) => {
+        const scriptIndex = args.indexOf("-c") + 1;
+        args[scriptIndex] = mockMetadataAndModel + "\n" + args[scriptIndex];
+        const result = spawnSync(file, args, {
+          encoding: "utf8",
+          env: buildAsrChildEnv(process.env),
+          timeout: 5_000,
+        });
+        if (result.error) throw result.error;
+        output = { code: result.status, stdout: result.stdout.trim(), stderr: result.stderr };
+        return output;
+      };
+
+      const failure = await verifyModel(python, "/private/TOKEN/model", CPU_PROFILE, spawnFn)
+        .then(() => undefined, (error: unknown) => error);
+      expect(output, `PyAV ${version ?? "missing"}`).toEqual(compatible
+        ? { code: 0, stdout: "VERIFIED", stderr: "" }
+        : { code: 22, stdout: "FAILED:runtime_version_mismatch", stderr: "" });
+      if (compatible) {
+        expect(failure).toBeUndefined();
+      } else {
+        expect(failure).toMatchObject({
+          category: "runtime_version_mismatch",
+          message: "ASR device readiness failed (runtime_version_mismatch)",
+        });
+      }
+    }
+  });
+
   it("passes the allowlisted CUDA profile through argv and consumes the generator", async () => {
     const spawnFn = vi.fn((_file: string, args: string[]) => {
       expect(args[2]).toContain("for _ in segments");
@@ -1320,6 +1388,61 @@ describe("runAsrInstallation root guard", () => {
 });
 
 describe("runAsrInstallation", () => {
+  it("recovers a venv with no state file and registers tiny CPU readiness", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "bilibili-mcp-asr-recovery-"));
+    const paths = deriveAsrPaths(root);
+    const source = vi.spyOn(credentialManager, "getCredentialSource").mockReturnValue("none");
+    const shadowed = vi.spyOn(credentialManager, "getShadowedSources").mockReturnValue([]);
+    const spawnFn = vi.fn(async (_file: string, args: string[]) => {
+      materializeMockVenv(args);
+      let stdout = "";
+      if (args.includes("--version")) {
+        stdout = "Python 3.12.0\n";
+      } else if (args[2]?.includes("snapshot_download")) {
+        for (const file of ["model.bin", "config.json", "tokenizer.json", "vocabulary.txt"]) {
+          fs.writeFileSync(path.join(args[5], file), "placeholder");
+        }
+        stdout = "DOWNLOADED\n";
+      } else if (args[2]?.includes("WhisperModel")) {
+        stdout = "VERIFIED\n";
+      }
+      return { code: 0, stdout, stderr: "" };
+    });
+
+    try {
+      materializeMockVenv(["-m", "venv", paths.venv]);
+      expect(fs.existsSync(paths.stateFile)).toBe(false);
+      expect(readAsrState(paths.stateFile).kind).toBe("incomplete");
+
+      const result = await runAsrInstallation({
+        asrBase: root,
+        modelKey: "tiny",
+        devicePreference: "cpu",
+        spawnFn,
+      });
+
+      expect(result.success).toBe(true);
+      expect(readAsrState(paths.stateFile)).toMatchObject({
+        kind: "ready",
+        modelKey: "tiny",
+        executionProfile: { device: "cpu", computeType: "int8" },
+      });
+      expect(buildDoctorStatus(readAsrState, paths).asr).toMatchObject({
+        status: "ready",
+        model: "tiny",
+        device: "cpu",
+        compute_type: "int8",
+        device_readiness: "ready",
+      });
+      expect(spawnFn.mock.calls.find(([, args]) => args.includes("pip"))?.[1])
+        .toContain("av>=11,<19");
+    } finally {
+      source.mockRestore();
+      shadowed.mockRestore();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("succeeds when all steps pass and writes ready marker", async () => {
     let step = 0;
     const outputs = [
@@ -1436,7 +1559,10 @@ describe("runAsrInstallation", () => {
 
     expect(result.success).toBe(true);
     expect(spawnFn).toHaveBeenCalledTimes(3);
-    expect(spawnFn.mock.calls[1][1]).toContain(ASR_PINNED_CTRANSLATE2);
+    expect(spawnFn.mock.calls[1][1]).toEqual(expect.arrayContaining([
+      ASR_PINNED_CTRANSLATE2,
+      "av>=11,<19",
+    ]));
     expect(spawnFn.mock.calls[2][1].slice(-2)).toEqual(["cpu", "int8"]);
 
     // cleanup
@@ -2124,8 +2250,8 @@ describe("runAsrInstallation with modelKey", () => {
     expect(finalState.kind).toBe("ready");
     expect(finalState.model).toBe("Systran/faster-whisper-small");
 
-    // Spawn was called (reinstalled)
-    expect(spawnFn).toHaveBeenCalled();
+    expect(spawnFn.mock.calls.find(([, args]) => args.includes("pip"))?.[1])
+      .toContain("av>=11,<19");
 
     try { fs.rmSync(tmpBase, { recursive: true, force: true }); } catch { /* ok */ }
   });

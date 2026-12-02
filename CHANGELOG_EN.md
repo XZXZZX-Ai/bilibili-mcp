@@ -4,6 +4,13 @@ All notable changes to the **Bilibili MCP Server** will be documented in this fi
 
 ---
 
+## [1.14.7] - 2026-12-02
+
+### Fixed
+- Constrained PyAV to `av>=11,<19` during local ASR runtime setup and validated the installed PyAV major version in the readiness probe (classifying incompatible versions as `runtime_version_mismatch`). This fixes Python 3.12+ environments (such as Ubuntu 24.04) pulling PyAV 19, which removed `av.open(metadata_errors=...)` and caused `faster-whisper==1.2.1` initialization checks to fail without registering `ready` state; affected installations can rerun `setup` to automatically downgrade PyAV and register readiness. Thanks to @bigsevenfox-hue for the thorough Ubuntu 24.04 report, root-cause analysis, and verification in #91.
+
+---
+
 ## [1.14.6] - 2026-10-29
 
 ### Fixed

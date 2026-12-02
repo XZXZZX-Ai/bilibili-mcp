@@ -9,7 +9,10 @@ import {
   ASR_CPU_EXECUTION_PROFILE,
   ASR_FAILURE_CATEGORIES,
   ASR_PINNED_CTRANSLATE2,
+  ASR_PINNED_PYAV,
   ASR_PINNED_RUNTIME,
+  ASR_PYAV_MAX_MAJOR_EXCLUSIVE,
+  ASR_PYAV_MIN_MAJOR,
   deriveAsrPaths,
   readAsrState,
   resolveDevicePreference,
@@ -334,6 +337,7 @@ export async function installRuntime(
       "--quiet",
       ASR_PINNED_RUNTIME,
       ASR_PINNED_CTRANSLATE2,
+      ASR_PINNED_PYAV,
     ),
   );
   if (result.code !== 0) {
@@ -494,13 +498,23 @@ export async function verifyModel(
   wav.write("data", 36, "ascii");
   wav.writeUInt32LE(sampleCount * 2, 40);
   const script = [
-    "import ctypes, importlib.metadata, sys",
+    "import ctypes, importlib.metadata, re, sys",
     "def fail(category, code):",
     "    print('FAILED:' + category, flush=True)",
     "    raise SystemExit(code)",
     "try:",
     "    model_path, probe_path, pinned_ct2, device, compute_type = sys.argv[1:6]",
     "    if importlib.metadata.version('ctranslate2') != pinned_ct2:",
+    "        fail('runtime_version_mismatch', 22)",
+    "    try:",
+    "        av_version = importlib.metadata.version('av') or ''",
+    // Match normalized Python release versions and capture the major component.
+    "        av_release = re.fullmatch(r'(?:[0-9]+!)?([0-9]+)(?:\\.[0-9]+)*'",
+    "                                 r'(?:(?:a|b|rc)[0-9]+)?(?:\\.post[0-9]+)?(?:\\.dev[0-9]+)?'",
+    "                                 r'(?:\\+[a-z0-9]+(?:\\.[a-z0-9]+)*)?', av_version)",
+    `        if av_release is None or not ${ASR_PYAV_MIN_MAJOR} <= int(av_release[1]) < ${ASR_PYAV_MAX_MAJOR_EXCLUSIVE}:`,
+    "            fail('runtime_version_mismatch', 22)",
+    "    except (importlib.metadata.PackageNotFoundError, ValueError):",
     "        fail('runtime_version_mismatch', 22)",
     "    if device == 'cuda':",
     "        try:",
