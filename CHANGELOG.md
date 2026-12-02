@@ -4,6 +4,13 @@
 
 ---
 
+## [1.14.7] - 2026-12-02
+
+### 修复
+- 在本地 ASR 运行时安装流程中将 PyAV 依赖限制为 `av>=11,<19`，并在设备就绪探针中校验 PyAV 版本范围（不兼容时归类为 `runtime_version_mismatch`），修复 Python 3.12+（如 Ubuntu 24.04）拉取移除 `metadata_errors` 参数的 PyAV 19 导致 `faster-whisper==1.2.1` 初始化验证失败且状态无法登记为 `ready` 的问题；已受影响的环境重跑 `setup` 即可自动降级 PyAV 并完成状态登记。感谢 @bigsevenfox-hue 在 #91 提供详细的 Ubuntu 24.04 复现、根因定位与验证方案。
+
+---
+
 ## [1.14.6] - 2026-10-29
 
 ### 修复
