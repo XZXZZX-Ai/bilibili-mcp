@@ -1,0 +1,27 @@
+# ADR 0005: Expand ASR to a Chinese-First ONNX Default and Open Local-First Providers
+
+Status: Accepted on 2026-12-10.
+
+## Context
+
+`bilibili-mcp`'s primary audience transcribes Mandarin and bilingual Chinese Bilibili videos, often on consumer laptops without NVIDIA CUDA GPUs. Shipping only `faster-whisper` leaves Chinese accuracy and CPU download/startup footprints suboptimal, while users who already maintain local speech models or local Whisper/ASR servers are forced into duplicate downloads.
+
+## Decision
+
+- Expand Managed Local ASR in Wave 3 with `sherpa-onnx` (PyAV audio decoding, no system FFmpeg or PyTorch requirement) using quantized `SenseVoiceSmall` (`int8`) with VAD as the default Chinese profile, plus optional higher-accuracy Chinese profiles (`FireRedASR2`, `Qwen3-ASR-0.6B`), while retaining `faster-whisper` for multilingual workloads and verified Windows NVIDIA CUDA setups.
+- Support Custom ASR Providers configured exclusively through local user setup/configuration:
+  1. Reuse of existing user-supplied local model directories without re-downloading.
+  2. OpenAI-compatible `/v1/audio/transcriptions` HTTP endpoints restricted to loopback (`localhost` / `127.0.0.1` / `::1`) by default, requiring explicit user opt-in to send Part audio to any remote host.
+- Preserve strict security separation: MCP tools remain read-only and may never install models, switch ASR engines, or mutate external endpoint URLs or API keys.
+
+## Considered Options
+
+- **Keep `faster-whisper` as the sole engine**: Rejected because Chinese CPU ergonomics and download size trail modern ONNX Chinese models.
+- **Replace `faster-whisper` entirely with `sherpa-onnx`**: Rejected because existing users rely on `faster-whisper` multilingual coverage and verified CUDA acceleration.
+- **Allow arbitrary remote ASR endpoints by default or via MCP tool parameters**: Rejected to prevent silent audio exfiltration and prompt-injected SSRF.
+
+## Consequences
+
+- `CONTEXT.md` separates `ASR Transcript` into `Managed Local ASR` and `Custom ASR Provider`, and tool outputs must report provenance honestly without claiming remote transcription ran locally.
+- Existing `faster-whisper` installations continue to work without forced migration.
+- Subprocess cancellation, temporary audio cleanup, and credential redaction invariants remain mandatory across every provider backend.

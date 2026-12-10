@@ -106,20 +106,33 @@ _Avoid_: Chapter, caption block
 
 **Human Subtitle**:
 A Bilibili-provided subtitle track that is not identified by Bilibili as an AI
-recognition track. It remains distinct from both a Bilibili AI Subtitle and a
-Local ASR Transcript.
+recognition track. It remains distinct from both a Bilibili AI Subtitle and an
+ASR Transcript.
 _Avoid_: Native subtitle, trusted subtitle
 
 **Bilibili AI Subtitle**:
 A Bilibili-provided AI recognition track identified by an `ai-*` language code
 (such as `ai-zh`, `ai-en`, `ai-ja`). It is Bilibili-origin evidence, but it is
 not a Human Subtitle and is not assumed to be human-checked.
-_Avoid_: Subtitle, Local ASR Transcript
+_Avoid_: Subtitle, ASR Transcript
 
-**Local ASR Transcript**:
-A transcript generated locally from the selected Part's audio by the managed
-ASR runtime. It is distinct from every Bilibili-provided subtitle track.
-_Avoid_: Bilibili AI Subtitle, fallback subtitle
+**ASR Transcript**:
+A transcript generated from the selected Part's audio by an automatic speech
+recognition provider rather than retrieved from a Bilibili subtitle track. It is
+produced either by Managed Local ASR or a Custom ASR Provider.
+_Avoid_: Bilibili AI Subtitle, fallback subtitle, Local ASR Transcript
+
+**Managed Local ASR**:
+An offline speech recognition runtime installed and managed locally through the
+user setup flow without sending Part audio to an external host.
+_Avoid_: Cloud ASR, background transcription daemon
+
+**Custom ASR Provider**:
+A user-configured speech recognition backend—either an existing user-supplied
+local model directory or an external OpenAI-compatible transcription endpoint—
+configured only through local user configuration and never mutated through MCP
+tools.
+_Avoid_: Managed Local ASR, MCP-configurable endpoint
 
 **ASR Fake-IP DNS Diagnosis**:
 A user-actionable network diagnosis produced only when every attempted Bilibili media candidate resolves exclusively to the standard `198.18.0.0/15` Fake-IP placeholder range. It does not authorize connecting to that range.

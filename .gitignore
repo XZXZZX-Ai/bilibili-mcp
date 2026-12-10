@@ -22,6 +22,7 @@ Thumbs.db
 .codex/runtime/
 .codex/skills/
 .agents/
+.smt-deploy.lock
 .harness/
 .scratch/
 

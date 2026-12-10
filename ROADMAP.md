@@ -1,10 +1,20 @@
 # 项目路线图
 
-最后更新：2026-09-04
+最后更新：2026-12-10
 
-本文件是 `@xzxzzx/bilibili-mcp` 的统一长期路线入口，汇总已经完成的开发路线、当前候选方向和未来规划。
+本文件是 `@xzxzzx/bilibili-mcp` 的统一长期路线入口，汇总已经完成的开发路线、当前激活的四波次优化路线和未来候选规划。
 
-本文件记录路线和边界。大型新功能的规格、开发计划与验收任务在 GitHub Issues 中维护，具体流程见 [AGENTS.md](AGENTS.md)。
+本文件记录路线和边界。内部波次的规格书与纵向切片任务清单维护在仓库本地 `docs/specs/` 目录，GitHub Issues 仅用于开源用户反馈与正式发版追踪，具体流程见 [AGENTS.md](AGENTS.md) 和 [docs/agents/issue-tracker.md](docs/agents/issue-tracker.md)。
+
+## 当前激活路线：V2 体验与架构优化（Wave 0–4，开发分支 `feat/v2-polish`）
+
+基线版本：`v1.14.7`（已完成二维码登录基础与菜单回显修复、旧重型 Harness 退役、PyAV 兼容约束）。本轮优化拆为 4 个可独立验收的波次（架构决策见 [ADR 0004](docs/adr/0004-lean-runtime-agnostic-workflow.md)、[ADR 0005](docs/adr/0005-chinese-first-open-asr-providers.md)、[ADR 0006](docs/adr/0006-ephemeral-transcript-cache-and-mcp-v2-path.md)）：
+
+- **Wave 0（已完成）· 轻量工作流与离线体检基线**：落地 `AGENTS.md`、`CODING_STANDARDS.md`、`PROJECT_STATUS.md`、离线隔离运行时体检 `scripts/verify-runtime.mjs` 与项目体检指南 `docs/agents/verify.md`。
+- **Wave 1（下一步）· 新手引导与诊断重塑**：全链路 MCP 报错与凭据提示改推扫码 `setup`；终端二维码支持按 `b` 打开零端口本地高清 HTML 预览页（用完自动删除）；手动 Cookie 改为白话 3 步指引 + 宽容粘贴（整段 Cookie / cURL / 三字段）并支持失败重试或切回扫码；简化 ASR 安装引导（自动探测 CPU/GPU、前置 Python 与磁盘检查、分阶段下载心跳、`HF_ENDPOINT` 自选提示、`setup --asr` 快捷入口）；状态感知的 `SUBTITLE_UNAVAILABLE` 与增强版 `check_bilibili_credentials`（暴露 `shadowed_sources` 与 `asr.status`）。
+- **Wave 2 · 日常 Agent 效率与韧性**：为全部 12 个工具补齐 MCP `ToolAnnotations`；将 `tools/list` 序列化体积从 ~25.8 KB 瘦身至 `<= 16,000` 字节硬上限；将 ASR NDJSON 分段进度桥接为 MCP `notifications/progress` 心跳；为 `get_video_transcript` 增加纯内存有界会话缓存与并发合流（绝不落盘）并去重 `get_video_info`；为 `-352`/412 风控增加熔断冷却；引入 `fast-check` 属性测试锁定解析与安全不变量。
+- **Wave 3 · 中文优先与开放语音生态**：在托管本地 ASR 中引入 `sherpa-onnx`（默认量化 `SenseVoiceSmall int8` + VAD，可选 `FireRedASR2` / `Qwen3-ASR-0.6B`），保留 `faster-whisper` 覆盖多语种与 Windows CUDA；支持复用已有本地模型目录与默认仅限本机 `localhost` 的 OpenAI 兼容 `/v1/audio/transcriptions` 接口（永不允许 MCP 工具修改配置）。
+- **Wave 4 · MCP SDK v2 与双模式 CLI/Skill**：4A 在 v1.x 维护期结束（~2027 年 1 月底）前迁移至 `@modelcontextprotocol/server` v2.x 双时代 stdio；4B 评估只读 CLI 内容命令、带完整溯源的非生成式本地资料导出（Markdown/JSON）、轻量伴生 Skill，以及紧凑弹幕与“稍后再看”。
 
 ## 产品方向
 
@@ -252,7 +262,7 @@
 ## 维护规则
 
 1. 本文件只维护路线级别的目标、顺序、边界和历史里程碑，不复制任务级实现步骤。
-2. GitHub Issues 是 PRD、规格和可执行任务的实时来源；开始工作前必须读取完整 Issue、依赖和评论。
+2. 内部开发波次的规格和可执行任务以仓库本地 `docs/specs/` 为实时来源；GitHub Issues 留给外部用户问题与发版追踪，处理外部 Issue 前必须读取完整正文、依赖和评论。
 3. 路线完成后，将其移入“历史路线”，并附上发布、Issue 或验证证据。
 4. `docs/superpowers/` 永久保持历史档案身份，不能因为被本文件引用而重新成为现行计划。
 5. 新方向只有在用户确认、形成必要 PRD/规格并创建边界明确的 Issue 后，才能进入执行。

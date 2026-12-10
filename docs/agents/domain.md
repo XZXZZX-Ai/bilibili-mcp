@@ -23,4 +23,4 @@ This is a single-context repository. Matt Pocock engineering skills should consu
 
 ## ADR Conflicts
 
-If a proposed change conflicts with an existing ADR, surface the conflict and stop for a user or Codex decision instead of silently overriding it.
+If a proposed change conflicts with an existing ADR, surface the conflict and stop for a user decision instead of silently overriding it.

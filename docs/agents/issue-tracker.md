@@ -1,29 +1,29 @@
-# Issue Tracker: GitHub
+# Issue Tracker: Local Markdown (Active Development) + GitHub (External)
 
-Issues, specifications, and tickets produced by Matt Pocock skills for this repository live as GitHub Issues in `XZXZZX-Ai/bilibili-mcp`. Use authenticated GitHub tooling or the `gh` CLI for live operations.
+Active specifications and vertical-slice tickets for internal development waves live as **Git-tracked local Markdown** under `docs/specs/<feature>/`. Public GitHub Issues in `XZXZZX-Ai/bilibili-mcp` are reserved strictly for external user bug reports, questions, and release tracking.
 
-## Conventions
+## Local Markdown Layout (for `to-spec`, `to-tickets`, `implement-spec`)
 
-- Create, read, comment on, label, and close issues with GitHub tooling from this repository.
-- Fetch the complete issue body, labels, dependencies, and relevant comments before acting on a ticket.
-- Use native GitHub sub-issues and blocking relationships when available. Otherwise record `Blocked by: #<number>` in the issue body.
-- For tickets produced by `to-tickets`, start when every blocker is closed and the ticket carries the `ready-for-agent` label. A small fix on its original issue can proceed with reproduction and acceptance criteria.
-- Do not close or modify parent issues unless the active skill explicitly requires it.
-- Do not include Cookie values, tokens, `.env` contents, or private credentials in issues or comments.
+```text
+docs/specs/<feature-slug>/
+├── spec.md                     # Produced by `to-spec`
+└── tickets/
+    ├── 01-<slice-slug>.md      # Produced by `to-tickets` (one ticket per file)
+    ├── 02-<slice-slug>.md
+    └── ...
+```
 
-## Pull Requests As A Triage Surface
+### Conventions
 
-**PRs as a request surface: no.**
+- **`to-spec`**: write or update `docs/specs/<feature-slug>/spec.md` using the spec template and terminology from `CONTEXT.md`.
+- **`to-tickets`**: write one file per tracer-bullet vertical slice under `docs/specs/<feature-slug>/tickets/<NN>-<slug>.md`, numbered from `01` in dependency order. Record blocking edges explicitly with `**Blocked by:**` and track state via `**Status:** ready-for-agent | in-progress | done`.
+- **`implement-spec` / `implement`**: work the frontier (tickets whose blockers are all `done`), sequentially on the active feature branch. Check off acceptance criteria and mark the ticket `**Status:** done` in the same local commit once verified.
+- **`code-review`**: resolve the **Spec** axis against `docs/specs/<feature-slug>/spec.md` (and the active ticket file) and the **Standards** axis against `CODING_STANDARDS.md`.
+- **Handoff summary**: keep [PROJECT_STATUS.md](../../PROJECT_STATUS.md) up to date at wave boundaries so any runtime (Antigravity, Claude Code, Codex) can resume immediately.
 
-External pull requests are not included in the Matt triage queue unless this file is explicitly changed later.
+## GitHub Issues (External Only)
 
-## Skill Operations
-
-- When a skill says "publish to the issue tracker", create a GitHub Issue.
-- When a skill says "fetch the relevant ticket", read the full GitHub Issue and its comments.
-- `to-spec` creates or updates the specification issue in its declared scope.
-- `to-tickets` creates dependency-aware child tickets after the user approves the breakdown.
-- `triage` changes only issues in the requested triage scope.
-- `wayfinder` may create one map issue and its decision tickets for the named effort.
-
-Remote writes remain bounded by the active user request and repository rules.
+- Do **not** mirror internal wave tickets to GitHub Issues unless the user explicitly asks to publish an issue.
+- For an external bug report or user request filed on GitHub, fetch the full issue body and comments via `gh` before acting; do not close, label, or comment remotely without user authorization.
+- **PRs as a request surface: no.** External pull requests are not part of an automated triage queue.
+- Never include Cookie values, tokens, `.env` contents, or private credentials in any spec, ticket, issue, or comment.
