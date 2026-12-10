@@ -158,6 +158,29 @@ model files that verifies Python availability, total required disk space, and
 target directory safety without mutating disk state.
 _Avoid_: Post-install check, auto-repair
 
+**Tool Schema Budget**:
+A fixed serialized byte ceiling on the MCP `tools/list` catalog so tool
+definitions stay compact and preserve Agent context headroom without breaking
+existing tool names or contracts.
+_Avoid_: Tool removal, arbitrary prompt trimming
+
+**Session Transcript Cache**:
+A strictly bounded, memory-only, credential-partitioned per-process cache of
+normalized Part transcript segments and in-flight shared reads. It never writes
+transcript content to disk and clears completely when the server process exits.
+_Avoid_: Persistent transcript store, global cross-account cache, local database
+
+**Upstream Risk Cooldown**:
+A brief, bounded, endpoint-family-scoped pause applied only after repeated
+unrecovered Bilibili anti-abuse signals (consecutive final `-352` or HTTP `412`
+failures within a short window after built-in endpoint fallback, silent
+`buvid`/WBI cache refresh, and an initial `retryable: false` warning) to stop
+uncooperative Agent retry loops without penalizing isolated glitches, while
+allowing local, cached, other-endpoint-family, and credential-check operations
+to continue and resetting immediately on credential reload or a successful
+recovery probe.
+_Avoid_: Permanent ban lock, single-error global lockout, hiding `-101` login expiry
+
 **ASR Fake-IP DNS Diagnosis**:
 A user-actionable network diagnosis produced only when every attempted Bilibili media candidate resolves exclusively to the standard `198.18.0.0/15` Fake-IP placeholder range. It does not authorize connecting to that range.
 _Avoid_: Generic DNS failure, proxy failure, CDN IP allowlist
