@@ -1,0 +1,174 @@
+import {
+  createAbortError,
+  runWithOperationSignal,
+  throwIfAborted,
+} from "../security/operation-context.js";
+import { credentialManager, type CredentialScope } from "../utils/credentials.js";
+import type { resolvePartCid } from "./navigation.js";
+import type { SubtitleBodyItem } from "./types.js";
+
+export type ResolvedPart = Awaited<ReturnType<typeof resolvePartCid>>;
+export type TranscriptTrack = {
+  segments: SubtitleBodyItem[];
+  dataSource: "subtitle" | "ai_subtitle" | "asr";
+  language?: string;
+};
+export type TranscriptResolution =
+  | { kind: "track"; track: TranscriptTrack }
+  | { kind: "absent"; reason: string };
+
+interface Entry {
+  part: ResolvedPart;
+  track: TranscriptTrack;
+  scope: CredentialScope;
+  bvid: string;
+  bytes: number;
+  expiresAt: number;
+}
+
+type Outcome = { result: TranscriptResolution } | { error: unknown };
+
+interface Flight {
+  controller: AbortController;
+  waiters: Set<(outcome: Outcome) => void>;
+}
+
+const MAX_ENTRIES = 32;
+const MAX_BYTES = 8 * 1024 * 1024;
+const TTL_MS = 30 * 60 * 1000;
+
+export class SessionTranscriptCache {
+  private entries = new Map<string, Entry>();
+  private flights = new Map<string, Flight>();
+  private bytes = 0;
+
+  constructor(private readonly now = Date.now) {}
+
+  private delete(key: string, entry: Entry): void {
+    this.entries.delete(key);
+    this.bytes -= entry.bytes;
+  }
+
+  private pruneExpired(): void {
+    const now = this.now();
+    for (const [key, entry] of this.entries) {
+      if (entry.expiresAt <= now) this.delete(key, entry);
+    }
+  }
+
+  getPart(scope: CredentialScope, bvid: string, page?: number): ResolvedPart | undefined {
+    this.pruneExpired();
+    for (const entry of this.entries.values()) {
+      if (entry.scope !== scope || entry.bvid !== bvid) continue;
+      const { part } = entry;
+      const matches = page === undefined
+        ? part.cid === part.videoData.cid
+        : part.pages.some((candidate) => candidate.page === page && candidate.cid === part.cid);
+      if (matches) return part;
+    }
+    return undefined;
+  }
+
+  get(key: string): TranscriptTrack | undefined {
+    const entry = this.entries.get(key);
+    if (!entry) return undefined;
+    if (entry.expiresAt <= this.now()) {
+      this.delete(key, entry);
+      return undefined;
+    }
+    this.entries.delete(key);
+    this.entries.set(key, entry);
+    return entry.track;
+  }
+
+  private store(
+    key: string,
+    entry: Omit<Entry, "bytes" | "expiresAt">,
+  ): void {
+    const bytes = Buffer.byteLength(JSON.stringify([key, entry]));
+    if (bytes > MAX_BYTES || entry.track.segments.length === 0) return;
+    this.pruneExpired();
+    const previous = this.entries.get(key);
+    if (previous) this.delete(key, previous);
+    for (const [oldestKey, oldest] of this.entries) {
+      if (this.entries.size < MAX_ENTRIES && this.bytes + bytes <= MAX_BYTES) break;
+      this.delete(oldestKey, oldest);
+    }
+    this.entries.set(key, { ...entry, bytes, expiresAt: this.now() + TTL_MS });
+    this.bytes += bytes;
+  }
+
+  resolve(
+    key: string,
+    scope: CredentialScope,
+    bvid: string,
+    part: ResolvedPart,
+    load: (signal: AbortSignal) => Promise<TranscriptResolution>,
+    signal?: AbortSignal,
+  ): Promise<TranscriptResolution> {
+    throwIfAborted(signal);
+    const cached = this.get(key);
+    if (cached) return Promise.resolve({ kind: "track", track: cached });
+
+    const flight = this.flights.get(key) ?? this.startFlight(key, scope, bvid, part, load);
+    return new Promise((resolve, reject) => {
+      const onOutcome = (outcome: Outcome) => {
+        signal?.removeEventListener("abort", onAbort);
+        if ("error" in outcome) reject(outcome.error);
+        else resolve(outcome.result);
+      };
+      const onAbort = () => {
+        flight.waiters.delete(onOutcome);
+        if (flight.waiters.size === 0 && this.flights.get(key) === flight) {
+          this.flights.delete(key);
+          flight.controller.abort(createAbortError());
+        }
+        reject(createAbortError());
+      };
+      flight.waiters.add(onOutcome);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  private startFlight(
+    key: string,
+    scope: CredentialScope,
+    bvid: string,
+    part: ResolvedPart,
+    load: (signal: AbortSignal) => Promise<TranscriptResolution>,
+  ): Flight {
+    const flight: Flight = { controller: new AbortController(), waiters: new Set() };
+    this.flights.set(key, flight);
+    const { signal } = flight.controller;
+    const finish = (outcome: Outcome) => {
+      if (this.flights.get(key) !== flight) return;
+      this.flights.delete(key);
+      for (const waiter of flight.waiters) waiter(outcome);
+      flight.waiters.clear();
+    };
+    void runWithOperationSignal(signal, async () => {
+      await Promise.resolve();
+      throwIfAborted(signal);
+      const result = await load(signal);
+      throwIfAborted(signal);
+      if (credentialManager.getCredentialScope() !== scope) throw createAbortError();
+      if (result.kind === "track") this.store(key, { scope, bvid, part, track: result.track });
+      return result;
+    }).then((result) => finish({ result }), (error: unknown) => finish({ error }));
+    return flight;
+  }
+
+  clear(): void {
+    this.entries.clear();
+    this.bytes = 0;
+    for (const flight of this.flights.values()) {
+      const error = createAbortError();
+      flight.controller.abort(error);
+      for (const waiter of flight.waiters) waiter({ error });
+      flight.waiters.clear();
+    }
+    this.flights.clear();
+  }
+}
+
+export const sessionTranscriptCache = new SessionTranscriptCache(() => Date.now());

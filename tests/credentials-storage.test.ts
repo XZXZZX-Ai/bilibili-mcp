@@ -23,6 +23,28 @@ beforeEach(() => {
 });
 
 describe("global_config hot reload", () => {
+  it("changes the non-secret cache scope on reload, set, and clear", async () => {
+    const { credentialManager: manager } = await import("../src/utils/credentials.js");
+    const anonymous = manager.getCredentialScope();
+    expect(anonymous.fingerprint).toBe("anon");
+    manager.saveToFile(original);
+    const first = manager.getCredentialScope();
+    expect(first.fingerprint).toMatch(/^acct:[a-f0-9]{32}$/);
+    expect(JSON.stringify(first)).not.toContain(original.sessdata);
+    expect(first.revision).toBeGreaterThan(anonymous.revision);
+    expect(manager.getCredentialScope()).toBe(first);
+    manager.saveToFile(replacement);
+    const second = manager.getCredentialScope();
+    expect(second.fingerprint).not.toBe(first.fingerprint);
+    expect(second.revision).toBeGreaterThan(first.revision);
+    manager.setCredentials(original);
+    const pinned = manager.getCredentialScope();
+    expect(pinned.fingerprint).toBe(first.fingerprint);
+    expect(pinned.revision).toBeGreaterThan(second.revision);
+    manager.clearCredentials();
+    expect(manager.getCredentialScope().revision).toBeGreaterThan(pinned.revision);
+  });
+
   it("detects creation, consecutive atomic replacements and deletion in one process", async () => {
     const { credentialManager: manager, GLOBAL_CONFIG_FILE } = await import("../src/utils/credentials.js");
     expect(manager.getCredentials()).toBeNull();

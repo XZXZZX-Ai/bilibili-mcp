@@ -25,6 +25,7 @@ import {
   getVideoTranscriptData,
 } from "../src/bilibili/subtitle.js";
 import { getVideoChaptersData } from "../src/bilibili/chapters.js";
+import { sessionTranscriptCache } from "../src/bilibili/session-transcript-cache.js";
 import { cacheManager } from "../src/utils/cache.js";
 
 function makeVideoData(overrides: Record<string, unknown> = {}) {
@@ -43,6 +44,7 @@ function makeVideoData(overrides: Record<string, unknown> = {}) {
 
 beforeEach(() => {
   cacheManager.clear();
+  sessionTranscriptCache.clear();
   mockGetVideoInfo.mockReset();
   mockGetVideoSubtitle.mockReset();
   mockGetSubtitleContent.mockReset();

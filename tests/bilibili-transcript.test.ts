@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mockGetVideoInfo = vi.fn();
 const mockGetVideoSubtitle = vi.fn();
@@ -28,8 +28,19 @@ import {
   getVideoTranscriptData,
 } from "../src/bilibili/subtitle.js";
 import type { TranscriptSearchOptions } from "../src/bilibili/types.js";
+import { sessionTranscriptCache } from "../src/bilibili/session-transcript-cache.js";
 import { cacheManager } from "../src/utils/cache.js";
-import { BilibiliAPIError, NoSubtitleError } from "../src/utils/errors.js";
+import { credentialManager } from "../src/utils/credentials.js";
+import { getOperationSignal } from "../src/security/operation-context.js";
+import { AsrError, BilibiliAPIError, NoSubtitleError } from "../src/utils/errors.js";
+
+afterEach(() => credentialManager.clearCredentials());
+
+function deferred<T>() {
+  let complete = (_value: T) => { throw new Error("Promise was not initialized"); };
+  const promise = new Promise<T>((resolve) => { complete = resolve; });
+  return { promise, resolve: complete };
+}
 
 function makeFakeSubtitles(subs: Array<Record<string, unknown>>) {
   return {
@@ -58,6 +69,7 @@ function defaultVideoData() {
 
 beforeEach(() => {
   cacheManager.clear();
+  sessionTranscriptCache.clear();
   mockGetVideoInfo.mockReset();
   mockGetVideoSubtitle.mockReset();
   mockGetSubtitleContent.mockReset();
@@ -128,6 +140,168 @@ function getTranscriptWithAsr(
     options.signal,
   );
 }
+
+describe("session transcript reuse", () => {
+  const bvid = "BV1T6PQzQErF";
+
+  it("shares raw subtitles with video-info and serves range and keyword requests offline", async () => {
+    expect((await getVideoInfoWithSubtitle(bvid)).video_info.subtitle_text).toBe("Hello\nWorld");
+    expect((await getVideoTranscriptData(bvid, undefined, false, undefined, true, 1.5)).transcript)
+      .toContain("World");
+    const searched = await getVideoTranscriptData(
+      bvid, undefined, false, undefined, false, 1.5, 2, { query: "world", max_matches: 10, context_segments: 1 },
+    );
+    expect(searched.matches).toHaveLength(1);
+    expect(mockResolvePartCid).toHaveBeenCalledTimes(1);
+    expect(mockGetVideoSubtitle).toHaveBeenCalledTimes(1);
+    expect(mockGetSubtitleContent).toHaveBeenCalledTimes(1);
+  });
+
+  it("reuses ASR only for modes that authorize it, preferring cached subtitles", async () => {
+    await getTranscriptWithAsr({ forceAsr: true });
+    expect((await getTranscriptWithAsr()).data_source).toBe("asr");
+    expect(mockGetVideoSubtitle).not.toHaveBeenCalled();
+    expect((await getVideoTranscriptData(bvid)).data_source).toBe("subtitle");
+    expect((await getTranscriptWithAsr()).data_source).toBe("subtitle");
+    expect((await getTranscriptWithAsr({ forceAsr: true })).data_source).toBe("asr");
+    expect(mockTranscribeVideoPart).toHaveBeenCalledTimes(1);
+  });
+
+  it("refreshes recency and evicts the least recently used entry at 32 Parts", async () => {
+    const read = (index: number) => getVideoTranscriptData("BV1T6PQzQ" + String(index).padStart(3, "0"));
+    for (let i = 0; i < 32; i++) await read(i);
+    expect(mockGetSubtitleContent).toHaveBeenCalledTimes(32);
+    await read(0);
+    await read(32);
+    await read(0);
+    expect(mockGetSubtitleContent).toHaveBeenCalledTimes(33);
+    await read(1);
+    expect(mockGetSubtitleContent).toHaveBeenCalledTimes(34);
+  });
+
+  it("uses a 30-minute TTL from insertion", async () => {
+    const time = vi.spyOn(Date, "now");
+    const now = Date.now();
+    try {
+      await getVideoTranscriptData(bvid);
+      time.mockReturnValue(now + 30 * 60 * 1000 - 1);
+      await getVideoTranscriptData(bvid);
+      expect(mockGetSubtitleContent).toHaveBeenCalledTimes(1);
+      time.mockReturnValue(now + 30 * 60 * 1000 + 1000);
+      await getVideoTranscriptData(bvid);
+      expect(mockGetSubtitleContent).toHaveBeenCalledTimes(2);
+    } finally {
+      time.mockRestore();
+    }
+  });
+
+  it("evicts by UTF-8 byte weight within the entry ceiling", async () => {
+    const text = "讲".repeat(9500);
+    const body = Array.from({ length: 50 }, (_, from) => ({ from, to: from + 1, content: text }));
+    mockGetSubtitleContent.mockResolvedValue({ body });
+    const read = (index: number) => getVideoTranscriptData(
+      "BV1T6PQzQ" + String(index).padStart(3, "0"),
+      undefined, false, undefined, false, 0, 0,
+    );
+    for (let i = 0; i < 6; i++) expect((await read(i)).transcript).toBe(text);
+    expect(mockGetSubtitleContent).toHaveBeenCalledTimes(6);
+    await read(5);
+    expect(mockGetSubtitleContent).toHaveBeenCalledTimes(6);
+    await read(0);
+    expect(mockGetSubtitleContent).toHaveBeenCalledTimes(7);
+  });
+
+  it("partitions both tool caches on credential changes", async () => {
+    const credentials = { sessdata: "synthetic-first", bili_jct: "synthetic", dedeuserid: "101", expiresAt: 4e12 };
+    credentialManager.setCredentials(credentials);
+    expect((await getVideoInfoWithSubtitle(bvid)).video_info.subtitle_text).toBe("Hello\nWorld");
+    credentialManager.setCredentials({ ...credentials, sessdata: "synthetic-second", dedeuserid: "202" });
+    mockGetSubtitleContent.mockResolvedValue({ body: [{ from: 0, to: 1, content: "Other account" }] });
+    expect((await getVideoInfoWithSubtitle(bvid)).video_info.subtitle_text).toBe("Other account");
+    expect((await getVideoTranscriptData(bvid)).transcript).toBe("Other account");
+    expect(mockGetSubtitleContent).toHaveBeenCalledTimes(2);
+  });
+
+  it("aborts the shared subtitle fetch when the last waiter detaches", async () => {
+    const started = deferred<AbortSignal | undefined>();
+    const stopped = deferred<void>();
+    mockGetSubtitleContent.mockImplementationOnce(() => {
+      const signal = getOperationSignal();
+      started.resolve(signal);
+      return new Promise((_resolve, reject) => {
+        signal?.addEventListener("abort", () => {
+          stopped.resolve();
+          reject(signal.reason);
+        }, { once: true });
+      });
+    });
+    const first = new AbortController();
+    const second = new AbortController();
+    const read = (signal: AbortSignal) => getVideoTranscriptData(
+      bvid, undefined, false, undefined, false, undefined, undefined,
+      undefined, false, false, false, signal,
+    );
+    const a = read(first.signal);
+    const b = read(second.signal);
+    const signal = await started.promise;
+    expect(signal).toBeInstanceOf(AbortSignal);
+    first.abort();
+    await expect(a).rejects.toHaveProperty("name", "AbortError");
+    expect(signal?.aborted).toBe(false);
+    second.abort();
+    await expect(b).rejects.toHaveProperty("name", "AbortError");
+    expect(signal?.aborted).toBe(true);
+    await stopped.promise;
+    expect(mockGetSubtitleContent).toHaveBeenCalledTimes(1);
+    await expect(getVideoTranscriptData(bvid)).resolves.toMatchObject({ transcript: "Hello\nWorld" });
+    expect(mockGetSubtitleContent).toHaveBeenCalledTimes(2);
+  });
+
+  it("coalesces same-Part ASR and detaches a canceled caller", async () => {
+    const started = deferred<AbortSignal>();
+    const output = deferred<{ segments: [{ from: number; to: number; content: string }] }>();
+    mockTranscribeVideoPart.mockImplementationOnce((_request, _deps, signal: AbortSignal) => {
+      started.resolve(signal);
+      return output.promise;
+    });
+    const first = new AbortController();
+    const a = getTranscriptWithAsr({ forceAsr: true, signal: first.signal });
+    const sharedSignal = await started.promise;
+    const b = getTranscriptWithAsr({ forceAsr: true });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    first.abort();
+    await expect(a).rejects.toHaveProperty("name", "AbortError");
+    expect(sharedSignal.aborted).toBe(false);
+    output.resolve({ segments: [{ from: 0, to: 1, content: "Shared ASR" }] });
+    await expect(b).resolves.toMatchObject({ data_source: "asr", transcript: "Shared ASR" });
+    expect(mockTranscribeVideoPart).toHaveBeenCalledTimes(1);
+  });
+  it("propagates the ASR slot limit across different Parts", async () => {
+    const pages = [...defaultPages(), { page: 2, cid: 67890, title: "Part 2", duration: 120 }];
+    mockResolvePartCid.mockImplementation(async (_url, page) => ({
+      cid: page === 2 ? 67890 : 12345,
+      pages,
+      videoData: defaultVideoData(),
+    }));
+    const started = deferred<void>();
+    const finish = deferred<{ segments: [{ from: number; to: number; content: string }] }>();
+    mockTranscribeVideoPart.mockImplementationOnce(() => {
+      started.resolve();
+      return finish.promise;
+    }).mockRejectedValueOnce(new AsrError("ASR_BUSY", "Another ASR job is active.", true));
+    const first = getTranscriptWithAsr({ forceAsr: true, page: 1 });
+    await started.promise;
+    try {
+      await expect(getTranscriptWithAsr({ forceAsr: true, page: 2 })).rejects.toHaveProperty("code", "ASR_BUSY");
+      expect(mockTranscribeVideoPart).toHaveBeenCalledTimes(2);
+      expect(mockTranscribeVideoPart.mock.calls.map(([request]) => request.cid)).toEqual([12345, 67890]);
+    } finally {
+      finish.resolve({ segments: [{ from: 0, to: 1, content: "First Part" }] });
+      await first;
+    }
+  });
+
+});
 
 describe("getVideoInfoWithSubtitle - transient subtitle errors", () => {
   it("keeps a temporary subtitle error visible and allows a later retry", async () => {
@@ -252,7 +426,7 @@ describe("getVideoTranscriptData - explicit ASR fallback", () => {
       bvid: "BV1T6PQzQErF",
       cid: 12345,
       durationSeconds: 120,
-    });
+    }, {}, expect.any(AbortSignal));
     expect(result).toMatchObject({
       data_source: "asr",
       language: "zh",
@@ -261,7 +435,7 @@ describe("getVideoTranscriptData - explicit ASR fallback", () => {
     });
   });
 
-  it("passes the same caller AbortSignal to ASR after confirmed subtitle absence", async () => {
+  it("passes a shared AbortSignal to ASR after confirmed subtitle absence", async () => {
     mockGetVideoSubtitle.mockResolvedValue(makeFakeSubtitles([]));
     const controller = new AbortController();
 
@@ -276,8 +450,9 @@ describe("getVideoTranscriptData - explicit ASR fallback", () => {
         durationSeconds: 120,
       },
       {},
-      controller.signal,
+      expect.any(AbortSignal),
     );
+    expect(mockTranscribeVideoPart.mock.calls[0]?.[2]).not.toBe(controller.signal);
   });
 
   it("uses ASR after a definitively empty subtitle body", async () => {

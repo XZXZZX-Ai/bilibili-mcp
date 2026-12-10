@@ -6,7 +6,7 @@
 import fs from "fs";
 import path from "path";
 import os from "os";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 export type CredentialSource = "env" | "global_config" | "none";
 
@@ -15,6 +15,11 @@ export interface BilibiliCredentials {
   bili_jct: string;
   dedeuserid: string;
   expiresAt: number;
+}
+
+export interface CredentialScope {
+  readonly fingerprint: string;
+  readonly revision: number;
 }
 
 type ConfigFileSignature = Pick<fs.Stats, "mtimeMs" | "size" | "ino" | "ctimeMs">;
@@ -56,6 +61,8 @@ export const GLOBAL_CONFIG_FILE = path.join(GLOBAL_CONFIG_DIR, "config.json");
 export class CredentialManager {
   private static instance: CredentialManager;
   private active: CachedCredentials | null = null;
+  private scopedCredentials: BilibiliCredentials | null = null;
+  private scope: CredentialScope = { fingerprint: "anon", revision: 0 };
   private pinnedCredentials: BilibiliCredentials | null = null;
   private fileCache: { signature: ConfigFileSignature; credentials: BilibiliCredentials | null } | null = null;
 
@@ -153,6 +160,7 @@ export class CredentialManager {
 
   setCredentials(credentials: BilibiliCredentials): void {
     this.pinnedCredentials = credentials;
+    this.updateScope(null);
   }
 
   private resolveCredentials(): CachedCredentials | null {
@@ -168,16 +176,33 @@ export class CredentialManager {
     return this.active;
   }
 
+  private updateScope(credentials: BilibiliCredentials | null): void {
+    this.scopedCredentials = credentials;
+    const fingerprint = credentials
+      ? "acct:" + createHash("sha256")
+        .update(JSON.stringify([credentials.dedeuserid, credentials.sessdata]))
+        .digest("hex")
+        .slice(0, 32)
+      : "anon";
+    this.scope = { fingerprint, revision: this.scope.revision + 1 };
+  }
+
+  getCredentialScope(): CredentialScope {
+    this.getCredentials();
+    return this.scope;
+  }
+
   getCredentials(): BilibiliCredentials | null {
     const active = this.resolveCredentials();
-    if (!active) return null;
-    if (Date.now() > active.credentials.expiresAt) {
+    let credentials = active?.credentials ?? null;
+    if (active && Date.now() > active.credentials.expiresAt) {
       console.warn("Credentials have expired");
       if (active.source === "memory") this.pinnedCredentials = null;
       this.active = null;
-      return null;
+      credentials = null;
     }
-    return active.credentials;
+    if (credentials !== this.scopedCredentials) this.updateScope(credentials);
+    return credentials;
   }
 
   isExpired(): boolean {
@@ -216,6 +241,7 @@ export class CredentialManager {
   }
 
   clearCredentials(): void {
+    this.updateScope(null);
     this.active = null;
     this.pinnedCredentials = null;
     this.fileCache = null;

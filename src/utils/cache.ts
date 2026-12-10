@@ -3,6 +3,7 @@
  * 使用LRU缓存实现视频信息和评论的缓存
  */
 import QuickLRU from 'quick-lru';
+import type { SubtitleData } from '../bilibili/subtitle.js';
 import { config } from '../config.js';
 import { SECURITY_LIMITS } from "../security/limits.js";
 
@@ -193,4 +194,4 @@ export class CacheManager<VideoValue = unknown, CommentValue = unknown> {
 }
 
 // 导出单例实例
-export const cacheManager = new CacheManager();
+export const cacheManager = new CacheManager<SubtitleData>();

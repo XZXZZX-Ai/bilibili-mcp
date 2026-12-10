@@ -20,6 +20,7 @@ vi.mock("../src/bilibili/client.js", () => ({
 }));
 
 import { getVideoInfoWithSubtitle } from "../src/bilibili/subtitle.js";
+import { sessionTranscriptCache } from "../src/bilibili/session-transcript-cache.js";
 import { cacheManager } from "../src/utils/cache.js";
 
 function body(pairs: Array<[number, number, string]>): SubtitleBodyItem[] {
@@ -143,6 +144,7 @@ describe("getVideoInfoWithSubtitle duration sentinel end-to-end (issue #80)", ()
 
   beforeEach(() => {
     cacheManager.clear();
+    sessionTranscriptCache.clear();
     mockGetVideoSubtitle.mockReset();
     mockGetSubtitleContent.mockReset();
     mockCheckLoginStatus.mockReset();
