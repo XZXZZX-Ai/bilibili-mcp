@@ -426,7 +426,7 @@ describe("getVideoTranscriptData - explicit ASR fallback", () => {
       bvid: "BV1T6PQzQErF",
       cid: 12345,
       durationSeconds: 120,
-    }, {}, expect.any(AbortSignal));
+    }, {}, expect.any(AbortSignal), expect.any(Function));
     expect(result).toMatchObject({
       data_source: "asr",
       language: "zh",
@@ -451,6 +451,7 @@ describe("getVideoTranscriptData - explicit ASR fallback", () => {
       },
       {},
       expect.any(AbortSignal),
+      expect.any(Function),
     );
     expect(mockTranscribeVideoPart.mock.calls[0]?.[2]).not.toBe(controller.signal);
   });

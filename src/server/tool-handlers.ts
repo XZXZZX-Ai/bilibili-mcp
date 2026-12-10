@@ -1,3 +1,4 @@
+import type { AsrProgressObserver } from "../asr/progress.js";
 import { buildLocalAsrSummary } from "../asr/state.js";
 import { getVideoChaptersData } from "../bilibili/chapters.js";
 import { getVideoCommentsData } from "../bilibili/comments.js";
@@ -70,6 +71,7 @@ export async function handleToolCall(
   name: string,
   args: ToolArgs,
   signal?: AbortSignal,
+  onProgress?: AsrProgressObserver,
 ) {
   if (name.length > 128 || !KNOWN_TOOL_NAMES.has(name)) {
     throw new Error("Unknown MCP tool");
@@ -201,9 +203,7 @@ export async function handleToolCall(
           excludeAiSubtitles,
           forceAsr,
         ] as const;
-        const result = signal === undefined
-          ? await getVideoTranscriptData(...transcriptArgs)
-          : await getVideoTranscriptData(...transcriptArgs, signal);
+        const result = await getVideoTranscriptData(...transcriptArgs, signal, onProgress);
         return toStructuredContent(
           result as unknown as Record<string, unknown>,
         );

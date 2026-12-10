@@ -6,6 +6,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import fs from "fs";
 import { logger } from "./utils/logger.js";
+import { createAsrProgressObserver } from "./server/asr-progress.js";
 import { toolSchemas } from "./server/tool-schemas.js";
 import { handleToolCall } from "./server/tool-handlers.js";
 import {
@@ -36,17 +37,22 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
   tools: toolSchemas,
 }));
 
-// 注册工具调用处理器
 server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
-  const { name, arguments: args } = request.params;
+  const { name, arguments: args, _meta } = request.params;
+  const token = _meta?.progressToken;
+  const onProgress = name === "get_video_transcript" &&
+    (typeof token === "string" || (typeof token === "number" && Number.isFinite(token)))
+    ? createAsrProgressObserver(token, extra.sendNotification, extra.signal)
+    : undefined;
 
   try {
     return await runWithOperationSignal(
       extra?.signal,
       async () => await handleToolCall(
         name,
-        args as Record<string, unknown> | undefined,
+        args,
         extra?.signal,
+        onProgress,
       ),
     );
   } catch (error) {

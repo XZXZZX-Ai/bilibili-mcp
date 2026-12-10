@@ -1,6 +1,7 @@
 // 字幕处理逻辑
 import { CREDENTIAL_EXPIRED_RECOVERY_EN } from "../utils/credential-guidance.js";
 import { getVideoSubtitle, getSubtitleContent, checkLoginStatus, matchPartIdentity, resolvePartCid } from "./client.js";
+import type { AsrProgressObserver } from "../asr/progress.js";
 import { transcribeVideoPart } from "../asr/transcription.js";
 import { extractBVId } from "../utils/bvid.js";
 import { cacheManager } from "../utils/cache.js";
@@ -377,6 +378,7 @@ export async function getVideoTranscriptData(
   excludeAiSubtitles?: boolean,
   forceAsr?: boolean,
   callerSignal?: AbortSignal,
+  onProgress?: AsrProgressObserver,
 ): Promise<VideoTranscriptData> {
   const signal = getOperationSignal(callerSignal);
   throwIfAborted(signal);
@@ -501,7 +503,7 @@ export async function getVideoTranscriptData(
 
   const resolved = await sessionTranscriptCache.resolve(
     asrKey, scope, bvid, part,
-    async (sharedSignal) => {
+    async (sharedSignal, report) => {
       const durationSeconds = trustedPartDurationSeconds(cid, pages, videoData);
       if (durationSeconds === undefined || !Number.isFinite(durationSeconds) || durationSeconds <= 0) {
         throw new AsrError(
@@ -509,13 +511,14 @@ export async function getVideoTranscriptData(
           "The selected Part has no trustworthy duration metadata.",
         );
       }
-      const asr = await transcribeVideoPart({ bvid, cid, durationSeconds }, {}, sharedSignal);
+      const asr = await transcribeVideoPart({ bvid, cid, durationSeconds }, {}, sharedSignal, report);
       if (!asr) {
         return { kind: "absent", reason: "Bilibili returned no valid audio-only representation" };
       }
       return { kind: "track", track: { ...asr, dataSource: "asr" } };
     },
     signal,
+    onProgress,
   );
   ensureCredentialScope(scope);
   if (resolved.kind === "absent") {

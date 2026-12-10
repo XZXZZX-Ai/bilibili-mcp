@@ -1,3 +1,4 @@
+import { ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
@@ -114,6 +115,38 @@ describe("managed ASR output protocol", () => {
 });
 
 describe("ASR child isolation and lifecycle", () => {
+  it("reports model heartbeat and complete NDJSON lines before the process exits", async () => {
+    vi.useFakeTimers();
+    try {
+      const child = new ChildProcess();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      const onProgress = vi.fn();
+      const output = runManagedAsrRuntime("fixture-python", "fixture-model", "fixture-audio", {
+        executionProfile: CPU_PROFILE,
+        spawnFn: () => child,
+        durationSeconds: 60,
+        onProgress,
+      });
+
+      expect(onProgress).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(onProgress).toHaveBeenCalledTimes(2);
+      child.stdout.write('{"type":"meta","language":"zh"}\n{"type":"segment","start":0,');
+      expect(onProgress.mock.calls.map(([event]) => event.stage)).toEqual(["model_load", "model_load", "transcribing"]);
+      child.stdout.write('"end":2,"text":"synthetic private text"}\n');
+      expect(onProgress).toHaveBeenLastCalledWith({
+        stage: "transcribing", segmentCount: 1, endSeconds: 2, durationSeconds: 60,
+      });
+      child.stdout.write('{"type":"done","count":1}\n');
+      child.emit("close", 0);
+      await expect(output).resolves.toMatchObject({ segments: [{ from: 0, to: 2 }] });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("passes model/audio only through argv with shell disabled and a filtered environment", async () => {
     const child = new EventEmitter() as EventEmitter & {
       stdout: PassThrough;
@@ -310,8 +343,10 @@ describe("temporary audio download", () => {
       });
     });
 
-    await downloadPlaybackAudio([candidate], destination, fetchFn);
+    const onProgress = vi.fn();
+    await downloadPlaybackAudio([candidate], destination, fetchFn, undefined, undefined, undefined, onProgress);
 
+    expect(onProgress.mock.calls).toEqual([[{ stage: "download", receivedBytes: 3, totalBytes: 3 }]]);
     expect(await fs.promises.readFile(destination)).toEqual(Buffer.from([1, 2, 3]));
   });
 

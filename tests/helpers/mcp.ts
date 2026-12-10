@@ -1,3 +1,4 @@
+import type { ProgressNotification } from "@modelcontextprotocol/sdk/types.js";
 import { server } from "../../src/server.js";
 
 type ServerWithRequestHandlers = {
@@ -8,7 +9,7 @@ export function getMcpHandler<TRequest, TResponse>(
   method: string,
 ): (
   request: TRequest,
-  extra?: { signal?: AbortSignal },
+  extra?: { signal?: AbortSignal; sendNotification?: (notification: ProgressNotification) => Promise<void> },
 ) => Promise<TResponse> {
   const handlers = (server as unknown as ServerWithRequestHandlers)
     ._requestHandlers;
@@ -24,6 +25,6 @@ export function getMcpHandler<TRequest, TResponse>(
 
   return handler as (
     request: TRequest,
-    extra?: { signal?: AbortSignal },
+    extra?: { signal?: AbortSignal; sendNotification?: (notification: ProgressNotification) => Promise<void> },
   ) => Promise<TResponse>;
 }

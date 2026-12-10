@@ -1,3 +1,4 @@
+import { StringDecoder } from "node:string_decoder";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -39,13 +40,13 @@ import {
   type AsrFailureCategory,
   type AsrState,
 } from "./state.js";
+import { ASR_PROGRESS_INTERVAL_MS, type AsrProgressObserver } from "./progress.js";
 
 export const MAX_ASR_AUDIO_BYTES = 128 * 1024 * 1024;
 export const MAX_ASR_REDIRECTS = 3;
 export const ASR_DOWNLOAD_TIMEOUT_MS = 120_000;
 export const ASR_TRANSCRIPTION_TIMEOUT_MS = 30 * 60 * 1_000;
 export const MAX_ASR_STDOUT_BYTES = 2 * 1024 * 1024;
-export const MAX_ASR_STDERR_BYTES = 2 * 1024;
 export const MAX_ASR_SEGMENTS = 10_000;
 export const MAX_ASR_TRANSCRIPT_CHARS = 500_000;
 export const ASR_TEMP_PREFIX = "bilibili-mcp-asr-";
@@ -239,10 +240,11 @@ async function readBoundedBody(
   response: Response,
   destination: string,
   aggregateBudget: { remainingBytes: number },
+  onProgress?: AsrProgressObserver,
 ): Promise<void> {
   const contentLength = response.headers.get("content-length");
-  if (contentLength !== null) {
-    const expected = Number(contentLength);
+  const expected = contentLength === null ? undefined : Number(contentLength);
+  if (expected !== undefined) {
     if (!Number.isFinite(expected) || expected < 0) {
       throw new AsrError(
         "ASR_AUDIO_UNAVAILABLE",
@@ -292,6 +294,7 @@ async function readBoundedBody(
         );
       }
       await handle.writeFile(value);
+      onProgress?.({ stage: "download", receivedBytes: received, totalBytes: expected });
     }
   } finally {
     await handle.close();
@@ -377,6 +380,7 @@ export async function downloadPlaybackAudio(
   timeoutMs: number = ASR_DOWNLOAD_TIMEOUT_MS,
   callerSignal?: AbortSignal,
   maxBytes: number = MAX_ASR_AUDIO_BYTES,
+  onProgress?: AsrProgressObserver,
 ): Promise<void> {
   const signal = getOperationSignal(callerSignal);
   throwIfAborted(signal);
@@ -423,7 +427,7 @@ export async function downloadPlaybackAudio(
       try {
         await fs.promises.rm(destination, { force: true });
         const response = await fetchAudioResponse(candidate.url, controller.signal, fetchFn);
-        await readBoundedBody(response, destination, aggregateBudget);
+        await readBoundedBody(response, destination, aggregateBudget, onProgress);
         return;
       } catch (error) {
         await fs.promises.rm(destination, { force: true });
@@ -589,6 +593,47 @@ function killManagedRuntimeTree(child: ReturnType<typeof spawn>): void {
   child.kill("SIGKILL");
 }
 
+function observeRuntimeProgress(
+  onProgress: AsrProgressObserver,
+  durationSeconds: number | undefined,
+) {
+  const startedAt = Date.now();
+  const heartbeat = () => onProgress({ stage: "model_load", elapsedMs: Date.now() - startedAt });
+  heartbeat();
+  const timer = setInterval(heartbeat, ASR_PROGRESS_INTERVAL_MS);
+  const stop = () => clearInterval(timer);
+  const decoder = new StringDecoder("utf8");
+  let remainder = "";
+  let sawMeta = false;
+  let segmentCount = 0;
+
+  const scan = (chunk: Buffer) => {
+    const lines = (remainder + decoder.write(chunk)).split("\n");
+    remainder = lines.pop() ?? "";
+    for (const line of lines) {
+      let record: unknown;
+      try {
+        record = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (!record || typeof record !== "object" || !("type" in record)) continue;
+      if (!sawMeta && record.type === "meta") {
+        sawMeta = true;
+        stop();
+        onProgress({ stage: "transcribing", segmentCount, endSeconds: 0, durationSeconds });
+      } else if (sawMeta && record.type === "segment" && "end" in record &&
+        typeof record.end === "number" && Number.isFinite(record.end) && record.end >= 0
+      ) {
+        segmentCount += 1;
+        onProgress({ stage: "transcribing", segmentCount, endSeconds: record.end, durationSeconds });
+      }
+    }
+  };
+
+  return { scan, stop };
+}
+
 export async function runManagedAsrRuntime(
   pythonExecutable: string,
   modelPath: string,
@@ -598,6 +643,8 @@ export async function runManagedAsrRuntime(
     spawnFn?: typeof spawn;
     timeoutMs?: number;
     signal?: AbortSignal;
+    durationSeconds?: number;
+    onProgress?: AsrProgressObserver;
   },
 ): Promise<AsrTranscriptionResult> {
   const executionProfile = resolveExecutionProfile(
@@ -637,7 +684,9 @@ export async function runManagedAsrRuntime(
     );
     const stdout: Buffer[] = [];
     let stdoutBytes = 0;
-    let stderr = "";
+    const progress = options.onProgress
+      ? observeRuntimeProgress(options.onProgress, options.durationSeconds)
+      : undefined;
     let timedOut = false;
     let overflowed = false;
     let aborted = false;
@@ -656,12 +705,14 @@ export async function runManagedAsrRuntime(
 
     const onAbort = () => {
       aborted = true;
+      progress?.stop();
       killManagedRuntimeTree(child);
     };
     signal?.addEventListener("abort", onAbort, { once: true });
 
     const timer = setTimeout(() => {
       timedOut = true;
+      progress?.stop();
       killManagedRuntimeTree(child);
     }, options.timeoutMs ?? ASR_TRANSCRIPTION_TIMEOUT_MS);
 
@@ -669,16 +720,17 @@ export async function runManagedAsrRuntime(
       stdoutBytes += chunk.byteLength;
       if (stdoutBytes > MAX_ASR_STDOUT_BYTES) {
         overflowed = true;
+        progress?.stop();
         killManagedRuntimeTree(child);
         return;
       }
       stdout.push(Buffer.from(chunk));
+      if (!aborted && !timedOut) progress?.scan(chunk);
     });
-    child.stderr?.on("data", (chunk: Buffer) => {
-      stderr = (stderr + chunk.toString("utf8")).slice(-MAX_ASR_STDERR_BYTES);
-    });
+    child.stderr?.resume();
     child.once("error", (error) => {
       clearTimeout(timer);
+      progress?.stop();
       signal?.removeEventListener("abort", onAbort);
       finishReject(new AsrError(
         "ASR_TRANSCRIPTION_FAILED",
@@ -688,6 +740,7 @@ export async function runManagedAsrRuntime(
     });
     child.once("close", (code) => {
       clearTimeout(timer);
+      progress?.stop();
       signal?.removeEventListener("abort", onAbort);
       if (aborted || signal?.aborted) {
         finishReject(createAbortError());
@@ -706,7 +759,6 @@ export async function runManagedAsrRuntime(
         return;
       }
       if (code !== 0) {
-        void stderr;
         finishReject(new AsrError(
           "ASR_TRANSCRIPTION_FAILED",
           `Managed ASR exited unsuccessfully (code ${code ?? "unknown"}).`,
@@ -864,6 +916,7 @@ export async function transcribeVideoPart(
   request: AsrTranscriptionRequest,
   dependencies: AsrTranscriptionDependencies = {},
   callerSignal?: AbortSignal,
+  onProgress?: AsrProgressObserver,
 ): Promise<AsrTranscriptionResult | null> {
   const signal = getOperationSignal(callerSignal);
   throwIfAborted(signal);
@@ -902,6 +955,8 @@ export async function transcribeVideoPart(
         pinnedHttpsFetch,
         ASR_DOWNLOAD_TIMEOUT_MS,
         operationSignal,
+        MAX_ASR_AUDIO_BYTES,
+        onProgress,
       )
     );
   const runRuntime = dependencies.runRuntime ??
@@ -916,11 +971,12 @@ export async function transcribeVideoPart(
         pythonExecutable,
         modelPath,
         audioPath,
-        { executionProfile, signal: operationSignal },
+        { executionProfile, signal: operationSignal, durationSeconds: request.durationSeconds, onProgress },
       )
     );
   const migrateLegacyState = dependencies.migrateLegacyState ?? migrateLegacyAsrState;
   let tempDir: string | undefined;
+  let result: AsrTranscriptionResult;
 
   try {
     assertDuration(request.durationSeconds);
@@ -969,9 +1025,10 @@ export async function transcribeVideoPart(
     tempDir = await createTempDir(ASR_TEMP_PREFIX);
     throwIfAborted(signal);
     const audioPath = path.join(tempDir, "audio.m4a");
+    onProgress?.({ stage: "download", receivedBytes: 0 });
     await downloadAudio(playback.candidates, audioPath, signal);
     throwIfAborted(signal);
-    return await runRuntime(
+    result = await runRuntime(
       managedPythonExecutable(paths.venv),
       paths.model,
       audioPath,
@@ -987,4 +1044,6 @@ export async function transcribeVideoPart(
       activeTranscriptions -= 1;
     }
   }
+  onProgress?.({ stage: "complete" });
+  return result;
 }

@@ -168,6 +168,8 @@ describe("handler validation and transcript output", () => {
       false,
       false,
       false,
+      undefined,
+      undefined,
     );
   });
 
@@ -340,6 +342,8 @@ describe("handler validation and transcript output", () => {
       false,
       true,
       true,
+      undefined,
+      undefined,
     );
   });
 
@@ -478,7 +482,8 @@ describe("handler validation and transcript output", () => {
     mockGetVideoTranscriptData.mockImplementationOnce(
       (...args: unknown[]) =>
         new Promise((_resolve, reject) => {
-          const signal = args.at(-1) as AbortSignal;
+          const signal = args.at(-2);
+          if (!(signal instanceof AbortSignal)) throw new Error("Expected abort signal");
           signal.addEventListener(
             "abort",
             () => reject(new DOMException("aborted", "AbortError")),
@@ -503,7 +508,7 @@ describe("handler validation and transcript output", () => {
     controller.abort();
     const result = await pending;
 
-    expect(mockGetVideoTranscriptData.mock.calls[0].at(-1)).toBe(
+    expect(mockGetVideoTranscriptData.mock.calls[0].at(-2)).toBe(
       controller.signal,
     );
     expect(result.isError).toBe(true);

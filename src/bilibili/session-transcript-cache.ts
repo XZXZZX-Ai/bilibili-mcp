@@ -1,3 +1,4 @@
+import type { AsrProgressEvent, AsrProgressObserver } from "../asr/progress.js";
 import {
   createAbortError,
   runWithOperationSignal,
@@ -28,9 +29,15 @@ interface Entry {
 
 type Outcome = { result: TranscriptResolution } | { error: unknown };
 
+interface Waiter {
+  settle: (outcome: Outcome) => void;
+  onProgress?: AsrProgressObserver;
+}
+
 interface Flight {
   controller: AbortController;
-  waiters: Set<(outcome: Outcome) => void>;
+  waiters: Set<Waiter>;
+  latestProgress?: AsrProgressEvent;
 }
 
 const MAX_ENTRIES = 32;
@@ -103,8 +110,9 @@ export class SessionTranscriptCache {
     scope: CredentialScope,
     bvid: string,
     part: ResolvedPart,
-    load: (signal: AbortSignal) => Promise<TranscriptResolution>,
+    load: (signal: AbortSignal, report: AsrProgressObserver) => Promise<TranscriptResolution>,
     signal?: AbortSignal,
+    onProgress?: AsrProgressObserver,
   ): Promise<TranscriptResolution> {
     throwIfAborted(signal);
     const cached = this.get(key);
@@ -112,21 +120,23 @@ export class SessionTranscriptCache {
 
     const flight = this.flights.get(key) ?? this.startFlight(key, scope, bvid, part, load);
     return new Promise((resolve, reject) => {
-      const onOutcome = (outcome: Outcome) => {
+      const settle = (outcome: Outcome) => {
         signal?.removeEventListener("abort", onAbort);
         if ("error" in outcome) reject(outcome.error);
         else resolve(outcome.result);
       };
+      const waiter: Waiter = { settle, onProgress };
       const onAbort = () => {
-        flight.waiters.delete(onOutcome);
+        flight.waiters.delete(waiter);
         if (flight.waiters.size === 0 && this.flights.get(key) === flight) {
           this.flights.delete(key);
           flight.controller.abort(createAbortError());
         }
         reject(createAbortError());
       };
-      flight.waiters.add(onOutcome);
+      flight.waiters.add(waiter);
       signal?.addEventListener("abort", onAbort, { once: true });
+      if (flight.latestProgress) onProgress?.(flight.latestProgress);
     });
   }
 
@@ -135,7 +145,7 @@ export class SessionTranscriptCache {
     scope: CredentialScope,
     bvid: string,
     part: ResolvedPart,
-    load: (signal: AbortSignal) => Promise<TranscriptResolution>,
+    load: (signal: AbortSignal, report: AsrProgressObserver) => Promise<TranscriptResolution>,
   ): Flight {
     const flight: Flight = { controller: new AbortController(), waiters: new Set() };
     this.flights.set(key, flight);
@@ -143,13 +153,16 @@ export class SessionTranscriptCache {
     const finish = (outcome: Outcome) => {
       if (this.flights.get(key) !== flight) return;
       this.flights.delete(key);
-      for (const waiter of flight.waiters) waiter(outcome);
+      for (const waiter of flight.waiters) waiter.settle(outcome);
       flight.waiters.clear();
     };
     void runWithOperationSignal(signal, async () => {
       await Promise.resolve();
       throwIfAborted(signal);
-      const result = await load(signal);
+      const result = await load(signal, (event) => {
+        flight.latestProgress = event;
+        for (const waiter of flight.waiters) waiter.onProgress?.(event);
+      });
       throwIfAborted(signal);
       if (credentialManager.getCredentialScope() !== scope) throw createAbortError();
       if (result.kind === "track") this.store(key, { scope, bvid, part, track: result.track });
@@ -164,7 +177,7 @@ export class SessionTranscriptCache {
     for (const flight of this.flights.values()) {
       const error = createAbortError();
       flight.controller.abort(error);
-      for (const waiter of flight.waiters) waiter({ error });
+      for (const waiter of flight.waiters) waiter.settle({ error });
       flight.waiters.clear();
     }
     this.flights.clear();
