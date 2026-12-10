@@ -64,18 +64,21 @@ Please help me install the Bilibili MCP server: @xzxzzx/bilibili-mcp.
    npx -y @xzxzzx/bilibili-mcp@latest setup
    npx -y @xzxzzx/bilibili-mcp@latest check
 
-   I must enter setup values locally; do not collect or display Cookies.
+   Have me press Enter in my local terminal to choose QR login, then scan and
+   confirm with the mobile Bilibili App. If I can't scan, guide me to paste
+   into the hidden manual Cookie prompt. Keep Cookies, QR codes, and login URLs local.
    check confirms only that local credentials can be loaded. It does not
    validate the Bilibili login.
    If you need machine-readable local status, use:
    npx -y @xzxzzx/bilibili-mcp@latest doctor --json
 
    After credentials are configured, setup asks whether to install the optional
-   local ASR model. This is a local-only operation — do not answer for me or
-   handle model files; let me follow the prompt, type y to continue or press
+   local ASR model. Let me follow the prompt myself without handling model files
+   on my behalf. I can type y to continue or press
    Enter to skip [y/N]. After choosing to install, three model options are
-   shown; I select on my own or press Enter for the recommended small, then
-   choose auto, cpu, or cuda (default: auto).
+   shown. I can choose a model or press Enter for the recommended small.
+   The device defaults to auto. To install or repair ASR later, setup --asr
+   skips sign-in. Use --asr-device <auto|cpu|cuda> to override the device preference.
    After installation, I may explicitly set fallback_to_asr=true on
    get_video_transcript when I need no-subtitle fallback. Default calls never
    run ASR, and MCP calls never download or switch models.
@@ -84,16 +87,19 @@ Please help me install the Bilibili MCP server: @xzxzzx/bilibili-mcp.
    config file, never reading credential values from stdin/argv and never prompting. Without
    --asr-model it confirms loadability and exits successfully (exit 0); adding
    --asr-model <tiny|base|small> installs that model, and
-   --asr-device <auto|cpu|cuda> selects the device preference (default: auto;
-   both options require --non-interactive).
+   --asr-device <auto|cpu|cuda> selects the device preference (default: auto).
+   For credential-free standalone installation, use
+   setup --asr --non-interactive --asr-model <tiny|base|small>.
 
-6. After configuration, restart or reconnect this MCP server so it reloads
-   the credentials.
+6. Confirm the client connects after first adding or changing the MCP server
+   configuration. Signing in again with setup refreshes global_config without
+   a client restart as long as env doesn't shadow it.
 
-7. After reconnecting, you must call check_bilibili_credentials.
+7. Once connected, call check_bilibili_credentials for Live Session Verification.
    Report credential success only when configured=true and logged_in=true.
-   Otherwise, follow next_steps. Call check_mcp_update separately only when
-   a version check is needed.
+   Otherwise, follow next_steps. If shadowed_sources includes global_config,
+   have me update or remove the overriding environment variables, then
+   reconnect and check again. Call check_mcp_update for a version check.
 
 8. In the final report, include only the client used, configuration location,
    MCP connection state, configured / logged_in state, and version-check
@@ -103,7 +109,7 @@ Please help me install the Bilibili MCP server: @xzxzzx/bilibili-mcp.
 ## Client configuration
 
 > [!NOTE]
-> Client locations and structures differ, so use only the matching section. Never put real Cookie values in client configuration, `env`, or `args`. After adding the server, complete [credential setup and verification](#credential-setup-and-verification), then restart or reconnect the MCP server.
+> Client locations and structures differ, so use only the matching section. Never put real Cookie values in client configuration, `env`, or `args`. After adding the server, complete [credential setup and verification](#credential-setup-and-verification).
 
 **Quick jump**
 
@@ -1321,12 +1327,10 @@ Use Cookies from your own Bilibili login for reliable video search, subtitles, t
 ### Finding credential fields in your browser
 
 1. Sign in to your own account at [https://www.bilibili.com](https://www.bilibili.com).
-2. Open browser DevTools (`F12`) and locate Cookies:
-   - Chrome / Edge: **Application** → **Storage** → **Cookies** → `https://www.bilibili.com`
-   - Firefox: **Storage** → **Cookies** → `https://www.bilibili.com`
-3. Copy only the exact values of `SESSDATA`, `bili_jct`, and `DedeUserID`.
-4. If you can't find them, refresh the logged-in Bilibili page and confirm the selected domain is `https://www.bilibili.com`.
-5. Paste the values only into the local hidden-input `setup` prompts. Never paste them into chat, screenshots, client config, Issues, PRs, logs, or examples.
+2. Press `F12` to open your browser's developer tools and go to **Network**. If the list is empty, refresh the page. Select a Bilibili request and copy its `Cookie` request header, or right-click the request and choose **Copy as cURL**.
+3. Choose manual Cookie entry in your local `setup`, paste into the hidden prompt, and press Enter. Your input stays hidden. If it's still waiting, press Enter again to finish with a blank line.
+
+The hidden prompt accepts a full Cookie with or without `Cookie:`, single-line or multiline cURL, a JSON object or exported Cookie array, and individual field values. It lists recognized and missing field names and asks only for the missing `SESSDATA`, `bili_jct`, or `DedeUserID` fields. Find individual values in your browser's Cookie storage. If the input is invalid or Live Session Verification fails, press `r` to paste again, `q` to switch to QR, or Enter to exit. Existing credentials are kept. Paste only into the local hidden prompt. Keep Cookie values out of chat, screenshots, client config, issues, pull requests, logs, and examples.
 
 ### Recommended: interactive local setup
 
@@ -1335,15 +1339,15 @@ npx -y @xzxzzx/bilibili-mcp@latest setup
 npx -y @xzxzzx/bilibili-mcp@latest check
 ```
 
-- `setup` collects `SESSDATA`, `bili_jct`, and `DedeUserID` interactively in your local terminal without echoing the input. When no credentials are configured it guides you through setup; when already configured it shows current state.
-- `config` also provides interactive configuration but skips the already-configured check; use it when you need to force reconfiguration.
-- Credentials are saved in the local global config, not in the repository or MCP client configuration.
-- `check` confirms only that the current process can load credentials; it does not prove that the Bilibili login is still valid.
+- In an interactive terminal, `setup` offers QR login by default. Press Enter, scan with the mobile Bilibili App, and confirm on your phone. If existing credentials are valid, choose to sign in again to reach the QR menu.
+- `config` remains available for manual setup. It uses the same hidden paste and still accepts fields one at a time. Use `setup` for in-place retry or switching to QR.
+- Credentials are saved in `~/.bilibili-mcp/config.json` (`global_config`). A running MCP server picks up changes the next time it reads credentials. If `env` is clear of overrides, signing in again requires no MCP client restart.
+- `check` confirms that the current process can load credentials. Use `check_bilibili_credentials` for Live Session Verification.
 - After credentials are configured, `setup` asks whether to install an optional local ASR speech-recognition model (defaults to No `[y/N]`).
 
-**QR garbled in the legacy Windows console**: in the classic Windows PowerShell console (not Windows Terminal), the QR may render as hollow boxes with broken finder patterns because the console font lacks block characters, making it unscannable. Newer versions detect the legacy console and automatically switch to a font-independent color-cell rendering. On older versions, or if rendering is still broken, verified manual steps (tested on a single Windows machine; the individual effects of font vs. code page were not isolated): Ctrl+C to cancel → run `chcp 65001` → right-click the console title bar → Properties → Font → select Consolas → re-run `setup` to generate a fresh QR, then scan and confirm on your phone. A printed QR is not necessarily a scannable one; if it still fails, use the manual Cookie login method instead.
+If the QR is hard to scan, press `b` while waiting to open a high-resolution preview in your local browser. It opens automatically when the terminal is too small. Press `b` again to reopen the same QR. The temporary HTML file renders an inline SVG QR code and uses no listening port, external assets, scripts, or plain-text login URL. The CLI cleans up the preview after success, expiry, failure, or Ctrl+C. If the browser fails to open in a small terminal, enlarge the window and retry or switch to manual Cookie entry.
 
-`doctor --json` is a local-only diagnostic tool with exit codes `0/1/2` (ok / needs setup or credentials not loadable / internal error). It makes no network requests and cannot replace `check_bilibili_credentials` for live login validation. Agents or non-interactive environments can use:
+`doctor --json` runs a Local Readiness Check on credential configuration and ASR state without network requests. Exit codes `0/1/2` mean credentials can be loaded, setup is needed or credentials cannot be loaded, or an internal error, respectively. Agents and non-interactive environments can use this command.
 
 ```bash
 npx -y @xzxzzx/bilibili-mcp@latest doctor --json
@@ -1358,26 +1362,34 @@ bilibili-mcp check
 
 ### Optional ASR speech-recognition model
 
-After credentials are configured, `setup` asks whether to install an optional local ASR model (defaults to No `[y/N]`).
+After configuring credentials, `setup` asks whether to install Managed Local ASR (defaults to No `[y/N]`). Use `setup --asr` to install, repair, or switch models directly. It skips credential loading and verification.
 
-- After choosing Yes, three model choices are displayed:
+```bash
+npx -y @xzxzzx/bilibili-mcp@latest setup --asr
+```
+
+The standalone entry point requires a version with `--asr` support. To try it from source, build and run `node dist/cli.js setup --asr`. This opens the model menu directly. With plain `setup`, the menu appears after you choose to install or reconfigure ASR.
+
+- Three models are available:
   - `1. tiny` (~78.2 MB) — Speed-first: suited to quick extraction and initial review of long videos, with relatively lower accuracy
   - `2. base` (~148 MB) — Balanced: balances speed, quality, and resource use
   - `3. small` (~486 MB) — Quality-first: higher runtime and memory use; [recommended], selected on Enter
 - Enter `1/2/3` or `tiny/base/small` to choose; invalid input re-prompts without starting installation.
-- Then choose `auto/cpu/cuda`; Enter defaults to `auto`. `auto` fully checks the GPU first and explains a sanitized failure before verifying CPU fallback; `cpu` skips the GPU; explicit `cuda` fails without fallback.
-- Non-interactive form: `setup --non-interactive --asr-model <tiny|base|small> --asr-device <auto|cpu|cuda>`. Omitting `--asr-device` also defaults to `auto`.
+- After model selection, `auto` checks the GPU first, reports a sanitized reason on failure, and verifies CPU fallback. Advanced users can override it with `--asr-device <auto|cpu|cuda>`. Selecting `cpu` skips the GPU check. Selecting `cuda` raises an error if verification fails.
+- Without an interactive terminal, run `setup --asr --non-interactive --asr-model <tiny|base|small>`. The model is required and `--asr-device` is optional. The existing `setup --non-interactive --asr-model <tiny|base|small>` form still works with loadable credentials.
 - Runtime is fixed at `faster-whisper==1.2.1` and `ctranslate2==4.8.0`, plus runtime library overhead.
-- Requires Python 3.9+ on the machine. Set the `BILIBILI_ASR_PYTHON` environment variable to override the Python executable.
+- The read-only ASR Preflight runs within seconds before installation. It checks Python 3.9+ (set `BILIBILI_ASR_PYTHON` to override the executable), directory safety and write access, and combined disk space for the virtual environment and model. A failed check gives remediation, exits nonzero, and leaves the installation directory untouched.
+- Node.js periodically reports the current installation stage and elapsed time, plus the active source and byte progress during downloads. The installer subprocess output cap stays at 64 KiB.
+- By default, dependency installation tries Tsinghua TUNA and Alibaba Cloud PyPI mirrors before official PyPI. Model downloads try ModelScope before official Hugging Face. Set `PIP_INDEX_URL` or `HF_ENDPOINT` to try a custom HTTPS mirror first. Mirror URLs must have no embedded credentials. Installation supports HTTP or HTTPS proxies (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`) and `NO_PROXY`.
+- Model downloads use one connection at a time. After an interruption, rerun setup to resume over HTTP `Range` using progress in `.download-cache/`. Every newly downloaded file must match the official pinned revision's full file size and SHA-256 digest before activation. Speech recognition itself runs fully offline, with installation mirrors and proxy settings excluded from the transcription process. MCP still needs a connection to fetch the source audio from Bilibili.
 - Installation lives in the user-managed `~/.bilibili-mcp/asr/` directory; it does not mutate the system Python.
 - One active model per directory; a failed model switch or explicit CUDA check does not replace the previously verified model and Profile.
 - Readiness uses the chosen local model and a generated fixed short WAV to load the model, run minimal transcription, and fully consume the result; the WAV is then removed and no Bilibili request is made. System FFmpeg is not required (PyAV bundles the relevant libraries).
 - For legacy v1 ASR installations, `doctor --json` shows `migration_pending`. The first request that actually runs ASR verifies the installed model, saves the device profile, and continues that same request. If migration fails, rerun `setup` to verify the installation.
 - The project does not install or modify NVIDIA drivers, CUDA, cuBLAS, cuDNN, the system `PATH`, `LD_LIBRARY_PATH`, or global Python. After a GPU failure, keep the verified CPU profile or repair the environment and rerun `setup`; every rerun checks readiness again.
 - A failed new install leaves no ready state; an existing ready configuration remains unchanged on failure.
-- The `doctor --json` `asr.status`, `asr.model`, `device`, `compute_type`, `device_readiness`, and `failure_category` fields are informational only; they do not affect credential exit codes.
-- MCP calls never download or switch models; they use only the current model reported ready by `doctor --json`.
-- `get_video_transcript` runs ASR only with explicit `fallback_to_asr: true` after subtitles are definitively unavailable. Native subtitles and Cookie/API/network failures never trigger it.
+- `doctor --json` and `check_bilibili_credentials` return the same read-only `asr` summary with `status`, `model`, `device`, `compute_type`, `device_readiness`, `migration_status`, and `failure_category`. Reading the summary performs no device probes and starts no subprocess. The `doctor --json` exit code still reflects the credential check or an internal error.
+- MCP uses the currently installed model. Set `fallback_to_asr: true` to transcribe when no usable subtitle remains, or `force_asr: true` to transcribe the selected Part directly. The `SUBTITLE_UNAVAILABLE` error offers next steps based on credentials, ASR readiness, Bilibili AI Subtitle exclusion, and description fallback eligibility. See the [tool reference](./tool-reference.en.md#11-behavior-and-error-handling).
 - ASR processes one resolved Part, capped at two hours and 128 MiB of temporary audio, with one active job and no queue.
 - The Cookie goes only to Bilibili's playback API, never the temporary CDN or Python child. Signed URLs are not logged or returned, and the unique temp directory is removed after success, failure, or timeout.
 
@@ -1405,9 +1417,9 @@ Obtain Cookies only from your own Bilibili login session. Never paste real value
 
 ### Reconnect and validate the login
 
-1. After configuring credentials, restart the client or reconnect `bilibili-mcp` so the new process reloads them.
+1. When first adding the server or changing its runtime environment, follow your client guide to start or reconnect `bilibili-mcp`. When `env` doesn't shadow `global_config`, the connected server picks up refreshed credentials automatically.
 2. Call `get_credential_setup_instructions` when field guidance is needed.
-3. You must call `check_bilibili_credentials` to validate the login. Success requires both `configured: true` and `logged_in: true`.
+3. Call `check_bilibili_credentials` for Live Session Verification. Success requires both `configured: true` and `logged_in: true`. If `shadowed_sources` includes `global_config`, the process's `env` credentials are causing Credential Shadowing. Update or remove the credentials supplied to the server, including variables loaded from a project `.env`, then reconnect and check again.
 4. Call `check_mcp_update` separately when you need a version check; a version check does not validate the login.
 
 ## Optional runtime configuration

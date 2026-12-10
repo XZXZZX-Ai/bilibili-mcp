@@ -1,6 +1,6 @@
 # Project Status & Cross-Agent Handoff
 
-Last updated: 2026-12-10
+Last updated: 2026-12-11
 Active branch: `feat/v2-polish` (branched from `master` at `7f921df` / `v1.14.7`)
 Active tracker: `docs/specs/` (local Markdown per [docs/agents/issue-tracker.md](docs/agents/issue-tracker.md))
 
@@ -17,8 +17,10 @@ Active tracker: `docs/specs/` (local Markdown per [docs/agents/issue-tracker.md]
 
 - [x] **Wave 0 · Lean Workflow & Offline Runtime Verification Baseline**
   - `AGENTS.md`, `CODING_STANDARDS.md`, `CONTEXT.md`, ADRs `0004–0006`, `scripts/verify-runtime.mjs`, `docs/agents/verify.md`, `.claude/skills/verify/SKILL.md`.
-- [ ] **Wave 1 · Onboarding & Guidance Overhaul** *(In Progress — spec & tickets ready under `docs/specs/wave-1-onboarding/`)*
-  - QR-first `setup` guidance across all MCP errors/tools + `global_config` stat-based hot reload; terminal QR + `b` / narrow-window zero-port inline-SVG local temp HTML preview (auto-deleted); plain-language manual Cookie 3-step guide + universal hidden paste (Cookie / cURL / JSON / 3-field) with retry/switch to QR; `setup --asr` + progressive `auto` default + read-only `ASR Preflight` + safe Node heartbeat + China-direct mirrors (ModelScope / domestic PyPI) with HTTP `Range` resume & official SHA-256 verification; state-aware `SUBTITLE_UNAVAILABLE` & enhanced `check_bilibili_credentials` (`shadowed_sources` + read-only `asr`); local root cleanup.
+- [x] **Wave 1 · Onboarding & Guidance Overhaul** *(Completed & offline-verified on `feat/v2-polish`: Tickets 01–07 done, `npm run verify:local` 54 files / 1,454 tests + `npm run test:fake-ip` 124 tests + `.scratch/verify-proof-wave1.json` passed; 5-minute pre-release manual checklist remains before any push/publish.)*
+  - QR-first `setup` with `global_config` hot reload, zero-port QR browser preview, and hidden manual Cookie paste with recovery.
+  - Standalone `setup --asr` with automatic device selection, read-only ASR Preflight, installation progress, China-direct mirrors, HTTP `Range` resume, and official SHA-256 verification.
+  - State-aware `SUBTITLE_UNAVAILABLE`, credential and ASR diagnostics, bilingual public docs, and local root cleanup/archiving.
 - [ ] **Wave 2 · Daily Agent Efficiency & Resilience**
   - `ToolAnnotations` on all 12 tools; shrink `tools/list` serialized payload to `<= 16,000` bytes (~4,000 tokens); bridge ASR NDJSON segments to MCP `notifications/progress`; bounded in-memory session memoization + single-flight for `get_video_transcript` & deduplicated `get_video_info`; `-352`/412 circuit breaker cooldown; `fast-check` property tests for core security/parsing invariants.
 - [ ] **Wave 3 · Chinese-First & Open ASR Ecosystem**
@@ -29,9 +31,9 @@ Active tracker: `docs/specs/` (local Markdown per [docs/agents/issue-tracker.md]
 
 ## Next Action
 
-Implement `docs/specs/wave-1-onboarding/tickets/01` through `07` sequentially on `feat/v2-polish` (verifying every slice with dual-axis review and `npm run verify:local`).
+Start Wave 2 on `feat/v2-polish` by drafting its specification and tickets under `docs/specs/wave-2-efficiency/`.
 
 ## Release Gate (Always Manual)
 
 - Local commits on `feat/v2-polish` are authorized per verified slice.
-- `git push`, PR creation, tagging, and npm publishing require explicit user approval **after** completing the pre-release 5-minute manual checklist (real Bilibili QR login, manual Cookie paste, and live Chinese ASR verification).
+- `git push`, PR creation, tagging, and npm publishing require explicit user approval **after** completing the [pre-release 5-minute manual checklist](docs/agents/verify.md#4-pre-release-5-minute-manual-human-checklist-live-bilibili-boundary) (real Bilibili QR login, manual Cookie paste, and live Chinese ASR verification).

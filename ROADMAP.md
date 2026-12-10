@@ -1,6 +1,6 @@
 # 项目路线图
 
-最后更新：2026-12-10
+最后更新：2026-12-11
 
 本文件是 `@xzxzzx/bilibili-mcp` 的统一长期路线入口，汇总已经完成的开发路线、当前激活的四波次优化路线和未来候选规划。
 
@@ -11,7 +11,7 @@
 基线版本：`v1.14.7`（已完成二维码登录基础与菜单回显修复、旧重型 Harness 退役、PyAV 兼容约束）。本轮优化拆为 4 个可独立验收的波次（架构决策见 [ADR 0004](docs/adr/0004-lean-runtime-agnostic-workflow.md)、[ADR 0005](docs/adr/0005-chinese-first-open-asr-providers.md)、[ADR 0006](docs/adr/0006-ephemeral-transcript-cache-and-mcp-v2-path.md)）：
 
 - **Wave 0（已完成）· 轻量工作流与离线体检基线**：落地 `AGENTS.md`、`CODING_STANDARDS.md`、`PROJECT_STATUS.md`、离线隔离运行时体检 `scripts/verify-runtime.mjs` 与项目体检指南 `docs/agents/verify.md`。
-- **Wave 1（细化完成，待规格书与实现）· 新手引导与诊断重塑**：全链路 MCP 报错、指引与文档统一改推扫码 `setup`（保留旧命令/字段向后兼容）；为本机 `global_config` 增加基于文件状态的凭据无感热重载（重登免重启客户端）；终端扫码支持正常窗按 `b`、小窗直接提供零端口纯内联 SVG 浏览器高清预览（用完即删）；手动 Cookie 升级为白话 3 步指引 + 万能隐身粘贴（兼容整段 Cookie / 多行 cURL / JSON / 三字段、缺啥补啥、失败原地重试或切回扫码）；独立 `setup --asr` 入口 + 渐进式披露默认自动选设备 + 秒级安装前体检 + 不触碰 64 KB 熔断的 Node 侧安全心跳；ASR 下载机制升级为**国内直连源首选（魔搭 ModelScope + 国内正规 PyPI，支持自动回退 Hugging Face/官方 PyPI 及用户自配 `https://` `HF_ENDPOINT`/`PIP_INDEX_URL`/代理，平时转录继续 100% 断网）+ 真正可用的单连接断点续传 + 全文件官方 SHA-256 指纹验真**（不做多源多线程切片抢下）；状态感知的 `SUBTITLE_UNAVAILABLE` 与增强版 `check_bilibili_credentials`（暴露 `shadowed_sources` 与只读 `asr` 摘要）；清理过期旧 `.env.expired-20260908` 并将本机旧调试残渣归档至 `.scratch/`。
+- **Wave 1 · 新手引导与诊断重塑（已完成，位于 `feat/v2-polish`，离线门禁全绿，待发版前人工核验）**。扫码 `setup` 成为首选，保留 `config` 兼容。`env` 未遮蔽 `global_config` 时，重登会自动加载新凭据。终端支持按 `b` 和小窗自动打开零端口内联 SVG 二维码预览，手动 Cookie 可隐藏粘贴并原地恢复。托管本地 ASR 支持独立 `setup --asr`、默认 `auto`、只读预检、Node.js 安装进度、国内镜像及官方回退、单连接 HTTP `Range` 续传和官方 SHA-256 全文件校验，语音识别全程离线。MCP 提供凭据遮蔽、只读 ASR 摘要和状态感知的 `SUBTITLE_UNAVAILABLE` 指引；并已完成本地过期 `.env` 清理、历史残渣归档与全量离线终验。
 - **Wave 2 · 日常 Agent 效率与韧性**：为全部 12 个工具补齐 MCP `ToolAnnotations`；将 `tools/list` 序列化体积从 ~25.8 KB 瘦身至 `<= 16,000` 字节硬上限；将 ASR NDJSON 分段进度桥接为 MCP `notifications/progress` 心跳；为 `get_video_transcript` 增加纯内存有界会话缓存与并发合流（绝不落盘）并去重 `get_video_info`；为 `-352`/412 风控增加熔断冷却；引入 `fast-check` 属性测试锁定解析与安全不变量。
 - **Wave 3 · 中文优先与开放语音生态**：在托管本地 ASR 中基于统一多引擎架构实测选型并接入轻量纯 CPU 中文方案（候选含 `sherpa-onnx` 下的 `SenseVoiceSmall int8`、`FireRedASR2`、`Qwen3-ASR-0.6B`、`Fun-ASR-Nano`，以及 2026 年底新出的 `Cohere Transcribe 2.0 Nano`、`Microsoft VibeVoice-ASR-BitNet`），完整保留 `faster-whisper` 兼容既有用户与 Windows CUDA；支持复用已有本地模型目录与默认仅限本机 `localhost` 的 OpenAI 兼容 `/v1/audio/transcriptions` 接口（是否放开需显式二次确认的外部云端 API 留待 Wave 3 专项安全评审最终确认，永不允许 MCP 工具修改配置）。
 - **Wave 4 · MCP SDK v2 与双模式 CLI/Skill**：4A 在 v1.x 维护期结束（~2027 年 1 月底）前迁移至 `@modelcontextprotocol/server` v2.x 双时代 stdio，并同步评估 **Skills over MCP（SEP-2640 / `io.modelcontextprotocol/skills`）**；4B 评估只读 CLI 内容命令、带完整溯源的非生成式本地资料导出（Markdown/JSON）、与 SEP-2640 统一的伴生 Skill，以及紧凑弹幕与“稍后再看”。

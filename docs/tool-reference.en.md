@@ -18,7 +18,7 @@ This page preserves detailed behavior, parameters, examples, error contracts, an
 | View audience reactions | `get_video_comments` | Popular comments, timestamped highlights, optional replies |
 | See video Chapters | `get_video_chapters` | Chapter titles, start/end seconds; empty list when absent |
 | Guide users through Cookie setup | `get_credential_setup_instructions` | Safe setup steps, recommended commands, security notes |
-| Check whether Cookies are configured/logged in | `check_bilibili_credentials` | configured, source, logged_in, next_steps, next_steps_zh |
+| Check credentials, login, and local ASR readiness | `check_bilibili_credentials` | `configured`, `source`, `logged_in`, `shadowed_sources`, `asr`, `next_steps`, `next_steps_zh` |
 | Check whether the MCP package needs an update | `check_mcp_update` | current_version, latest_version, update_available, notes_zh, update commands |
 
 ## Tool capabilities and behavior
@@ -135,9 +135,9 @@ This page preserves detailed behavior, parameters, examples, error contracts, an
 
 ### 10. Credential Helper Tools
 
-- `get_credential_setup_instructions`: Returns safe setup commands for Bilibili Cookie configuration. AI agents installing this MCP can call this tool to guide users through setup.
-- `check_bilibili_credentials`: Checks whether credentials are configured and logged in without returning Cookie values. Returns next steps when credentials are missing or invalid.
-- `check_mcp_update`: Checks the local package version against npm latest and returns safe update guidance for `npx @latest` or global installs.
+- `get_credential_setup_instructions` recommends `npx -y @xzxzzx/bilibili-mcp@latest setup` to sign in locally by QR with the mobile Bilibili App, with manual Cookie entry as an option. See the [QR preview and manual paste guide](./client-setup.en.md#credential-setup-and-verification).
+- `check_bilibili_credentials` checks credentials and login, reports Credential Shadowing, and summarizes Managed Local ASR readiness. See the [response fields](#check_bilibili_credentials).
+- `check_mcp_update` compares the installed version with npm latest and gives update guidance. Use `update_commands.npx_setup` to sign in. Existing workflows can still use `update_commands.npx_config`.
 
 ### 11. Behavior and Error Handling
 
@@ -156,12 +156,19 @@ This page preserves detailed behavior, parameters, examples, error contracts, an
 
 #### Credential Sources
 
-- Credentials should be supplied via `.env` file, environment variables, or the credential helper.
+- `setup` saves the login to `~/.bilibili-mcp/config.json` (`global_config`). When `env` doesn't shadow it, a running MCP server picks up changes the next time it reads credentials, with no client restart required.
+- The MCP process's `env` credentials take priority, including variables loaded from a project `.env` by the source entry point or an explicit loader. If `shadowed_sources` includes `global_config`, update or remove the overriding credentials, reconnect, and check again.
 - Supported environment variables: `BILIBILI_SESSDATA`, `BILIBILI_BILI_JCT`, `BILIBILI_DEDEUSERID`.
 - **Never** hard-code Cookie values in source code, scripts, docs, tests, logs, or examples.
 - If Cookie values were previously exposed in repository history, rotate them immediately via Bilibili account settings.
 
 #### Expected Error Codes
+
+For `get_video_transcript`, `SUBTITLE_UNAVAILABLE` provides bilingual `next_steps` based on local state.
+
+- With no configured credentials, sign in by QR using `npx -y @xzxzzx/bilibili-mcp@latest setup`. With credentials configured and Managed Local ASR ready or eligible for migration, retry with `fallback_to_asr: true`. If ASR is unready, run `npx -y @xzxzzx/bilibili-mcp@latest setup --asr` in a local terminal to install or repair it. See [preflight, mirrors, resume, and offline transcription](./client-setup.en.md#optional-asr-speech-recognition-model).
+- If `exclude_ai_subtitles: true` was set, the error notes that Bilibili AI Subtitles were excluded and suggests retrying with `false`.
+- When description fallback is off and the request has no keyword search, timestamp output, or time-range filters, the error can also suggest `fallback_to_description: true` to retrieve the video description.
 
 All MCP tool error responses use a unified structured payload. The backward-compatible `error`, `message`, `code`, and `next_steps` fields remain, alongside explicit bilingual fields:
 
@@ -198,9 +205,9 @@ Supported error codes:
 | Code | Meaning | Caller Action |
 |------|---------|---------------|
 | `VALIDATION_ERROR` | Invalid input parameter | Fix the `bvid_or_url` or other parameter |
-| `COOKIE_EXPIRED` | Cookie expired or not logged in | User should refresh/rotate Bilibili credentials |
-| `SUBTITLE_UNAVAILABLE` | No subtitles available for this video | For `get_video_transcript`, retry with `fallback_to_description: true` |
-| `ASR_NOT_READY` | Local ASR is not ready | Run local `setup`, then confirm ready with `doctor --json` |
+| `COOKIE_EXPIRED` | Cookie expired or not logged in | Sign in by QR with `npx -y @xzxzzx/bilibili-mcp@latest setup`. If you use `env`, update the credentials there |
+| `SUBTITLE_UNAVAILABLE` | No usable subtitles for this video | Follow the `next_steps` for your current state |
+| `ASR_NOT_READY` | Local ASR is not ready | Run local `setup --asr`, then confirm readiness with `doctor --json` |
 | `ASR_AUDIO_UNAVAILABLE` | Safe temporary audio is unavailable | Retry later; Bilibili playback URLs are temporary |
 | `ASR_FAKE_IP_DNS` | Proxy DNS returned standard Fake-IP for Bilibili audio media domains | Explain the three safe choices and wait for the user's explicit choice; do not retry automatically |
 | `ASR_LIMIT_EXCEEDED` | Part, audio, or output exceeds a safety bound | Choose a shorter Part or use native subtitles |
@@ -225,7 +232,7 @@ The AI agent should explain the cause, list these choices, and wait for the user
 
 1. **Recommended: keep TUN and rule mode.** Edit the current active proxy config and add the exact rules `+.bilivideo.com` and `+.bilivideo.cn` to `fake-ip-filter`. Save and reload the config or restart the proxy kernel, then retry ASR. Only these domains will return a real IP; other TUN behavior and routing rules remain unchanged.
 2. **Use real-public-IP DNS mode.** Switch to `redir-host` or an equivalent mode. This changes the proxy client's DNS behavior; apply and reload the setting, then retry ASR.
-3. **Leave the network unchanged.** Use Human Subtitle, Bilibili AI Subtitle, or the video description. Local ASR Transcript will be unavailable.
+3. **Leave the network unchanged.** Use Human Subtitle, Bilibili AI Subtitle, or the video description. An ASR Transcript will be unavailable for this request.
 
 The agent must not automatically close TUN, edit the proxy config, use public DoH to bypass the user's DNS policy, or blindly retry without a settings change. Never allowlist `198.18.0.0/15` in the MCP server.
 
@@ -261,7 +268,16 @@ Request:
 }
 ```
 
-Returns: `configured`, `source` (`env` / `global_config` / `none`), `logged_in`, backward-compatible `next_steps`, and bilingual `next_steps_en` / `next_steps_zh`; never returns Cookie values.
+The response contains these fields and never includes Cookie values.
+
+| Field | Meaning |
+|---|---|
+| `configured`, `source` | The Local Readiness Check reports the detected source (`env` / `global_config` / `none`). A source other than `none` sets `configured` to `true`, even if the credentials have expired. |
+| `shadowed_sources` | Lists shadowed sources. It contains `["global_config"]` when `env` masks a loadable global config, and is otherwise empty. |
+| `asr` | The same read-only Local Readiness Check summary as in `doctor --json`. It includes `status` (`not_installed` / `incomplete` / `ready`), `model`, `device`, `compute_type`, `device_readiness`, `migration_status`, and `failure_category`. Reading it requires no network or subprocess. |
+| `logged_in` | When a source is detected, Live Session Verification calls Bilibili with the available credentials, if any. With no detected source, this is `false` and the online check is skipped. |
+| `next_steps`, `next_steps_en`, `next_steps_zh` | The backward-compatible `next_steps` and bilingual guidance. Shadowing guidance can appear even when `logged_in: true`. |
+| `security_notes`, `security_notes_en`, `security_notes_zh` | Credential security guidance. |
 
 ### `check_mcp_update`
 
@@ -434,7 +450,7 @@ Request:
 
 Returns: `bvid`, `title`, `language`, `transcript` (newline-joined), `data_source` (`subtitle`, `ai_subtitle`, `asr`, or `description`), `page`.
 
-> `preferred_lang` accepts only `zh-Hans`, `zh-CN`, `zh-Hant`, `en`, `ja`, `ko`, or `ai-zh`. Explicit `ai-zh` is not rewritten to another language; unsupported values return `VALIDATION_ERROR`. The tool returns `SUBTITLE_UNAVAILABLE` when no subtitles exist. Set `fallback_to_description: true` to fall back. `data_source: "ai_subtitle"` means Bilibili's AI track was selected — it is AI transcription, may be inaccurate, and is not equivalent to a human-checked citation.
+> `preferred_lang` accepts only `zh-Hans`, `zh-CN`, `zh-Hant`, `en`, `ja`, `ko`, or `ai-zh`. Explicit `ai-zh` is not rewritten to another language; unsupported values return `VALIDATION_ERROR`. By default, the tool returns `SUBTITLE_UNAVAILABLE` when no usable subtitles remain. Follow the `next_steps` for your current state. `data_source: "ai_subtitle"` means the selected track is a Bilibili AI Subtitle whose text may contain recognition errors.
 
 **Explicit ASR fallback example**:
 
@@ -450,7 +466,7 @@ Returns: `bvid`, `title`, `language`, `transcript` (newline-joined), `data_sourc
 }
 ```
 
-Native subtitles always win. Only a definitively subtitle-free Video with a model reported ready by `doctor --json` can return `data_source: "asr"`. ASR segments reuse the same ranges, keyword/context search, `source_url`, and `timestamp_url` pipeline. `force_asr: true` bypasses subtitle selection and always uses the local ASR (without requiring `fallback_to_asr`).
+With `fallback_to_asr` enabled, the tool tries Managed Local ASR once it confirms no usable subtitle remains. With `force_asr: true`, it skips subtitle selection and tries to transcribe the selected Part directly. Both modes require a usable local model and support ready installations and legacy installations eligible for migration. An ASR Transcript returns `data_source: "asr"` and uses the same range, keyword, context, `source_url`, and `timestamp_url` fields.
 
 **Excluding AI subtitles example**:
 

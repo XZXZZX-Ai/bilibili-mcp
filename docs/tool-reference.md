@@ -18,7 +18,7 @@
 | 想看观众反馈和热门评论 | `get_video_comments` | 热门评论、时间戳评论、可选回复 |
 | 想看视频章节/进度条分段 | `get_video_chapters` | 章节标题、起止时间；无章节时返回空列表 |
 | 让 agent 引导用户配置 Cookie | `get_credential_setup_instructions` | 安全配置步骤、推荐命令、注意事项 |
-| 检查 Cookie 是否已配置/登录 | `check_bilibili_credentials` | configured、source、logged_in、next_steps、next_steps_zh |
+| 检查凭据、登录及本地 ASR 状态 | `check_bilibili_credentials` | `configured`、`source`、`logged_in`、`shadowed_sources`、`asr`、`next_steps`、`next_steps_zh` |
 | 检查 MCP 包是否需要更新 | `check_mcp_update` | current_version、latest_version、update_available、notes_zh、更新命令 |
 
 ## 工具能力与行为边界
@@ -136,9 +136,9 @@
 
 ### 10. 凭证助手工具
 
-- `get_credential_setup_instructions`: 返回安全的 Bilibili Cookie 配置命令和说明。AI agent 安装此 MCP 后可调用此工具引导用户完成配置。
-- `check_bilibili_credentials`: 检查凭证是否已配置并处于登录状态，不返回任何 Cookie 值。配置缺失或失效时返回下一步操作指引。
-- `check_mcp_update`: 检查本地包版本与 npm latest 是否一致，并返回 `npx @latest` 或全局安装的安全更新指引。
+- `get_credential_setup_instructions` 首选 `npx -y @xzxzzx/bilibili-mcp@latest setup`，引导用户在本机用手机 B站 App 扫码，也提供手动 Cookie 入口。详见[扫码预览和手动粘贴指引](./client-setup.md#凭证配置与验证)。
+- `check_bilibili_credentials` 检查当前凭据和登录状态，并报告凭据遮蔽（Credential Shadowing）和托管本地 ASR（Managed Local ASR）就绪摘要。详见[返回字段](#check_bilibili_credentials)。
+- `check_mcp_update` 检查本地包版本与 npm latest 是否一致，并返回更新指引。用 `update_commands.npx_setup` 登录，`update_commands.npx_config` 保留给兼容旧流程。
 
 ### 11. 行为说明与错误处理
 
@@ -157,10 +157,17 @@
 
 #### Cookie 凭据来源
 
-- Cookie 凭据应通过 `.env` 文件、环境变量或凭据管理工具提供。
+- `setup` 将登录保存到 `~/.bilibili-mcp/config.json`（`global_config`）。未被 `env` 遮蔽时，运行中的 MCP server 会在下一次读取凭据时自动加载更新，无需重启客户端。
+- MCP 进程加载的 `env` 凭据优先，包括通过源码入口或显式加载的项目 `.env`。若 `shadowed_sources` 含 `global_config`，更新或移除覆盖它的凭据，再重连并检查。
 - 支持的环境变量：`BILIBILI_SESSDATA`、`BILIBILI_BILI_JCT`、`BILIBILI_DEDEUSERID`。
 - **切勿**在源码、脚本、文档、测试、日志或示例中硬编码 Cookie 值。
 - 如果 Cookie 值曾出现在仓库历史中，应尽快到 Bilibili 账号设置中轮换/失效旧 Cookie。
+
+对 `get_video_transcript`，`SUBTITLE_UNAVAILABLE` 的双语 `next_steps` 随本地状态变化。
+
+- 凭据未配置时，先运行 `npx -y @xzxzzx/bilibili-mcp@latest setup` 扫码。凭据已配置时，如果托管本地 ASR 就绪或旧安装可迁移，设置 `fallback_to_asr: true` 后重试。如果 ASR 未就绪，在本地终端运行 `npx -y @xzxzzx/bilibili-mcp@latest setup --asr` 安装或修复。详见[安装预检、镜像、续传与离线转录](./client-setup.md#可选-asr-语音识别模型安装)。
+- 设置了 `exclude_ai_subtitles: true` 时，错误会说明本次排除了 Bilibili AI 字幕，并提示可改为 `false` 后重试。
+- 调用还未开启简介回退，且没有关键词搜索、时间戳输出或时段过滤时，可按提示设置 `fallback_to_description: true` 获取视频简介。
 
 <details>
 <summary><strong>查看结构化错误格式与错误码</strong></summary>
@@ -200,9 +207,9 @@
 | 错误码 | 含义 | 调用方建议 |
 |--------|------|-----------|
 | `VALIDATION_ERROR` | 输入参数不合法 | 检查并修正 `bvid_or_url` 或其他参数 |
-| `COOKIE_EXPIRED` | Cookie 已失效或未登录 | 用户应更新/轮换 Bilibili 凭据 |
-| `SUBTITLE_UNAVAILABLE` | 视频无可用的字幕 | 对 `get_video_transcript` 可重试并设置 `fallback_to_description: true` |
-| `ASR_NOT_READY` | 本地 ASR 未就绪 | 在本地运行 `setup`，并用 `doctor --json` 确认 ready |
+| `COOKIE_EXPIRED` | Cookie 已失效或未登录 | 运行 `npx -y @xzxzzx/bilibili-mcp@latest setup` 扫码重登。若使用 `env`，更新它提供的凭据 |
+| `SUBTITLE_UNAVAILABLE` | 视频无可用的字幕 | 按当前状态返回的 `next_steps` 操作 |
+| `ASR_NOT_READY` | 本地 ASR 未就绪 | 在本地运行 `setup --asr`，并用 `doctor --json` 确认就绪 |
 | `ASR_AUDIO_UNAVAILABLE` | 无法安全获取临时纯音频 | 稍后重试；Bilibili 播放地址是临时的 |
 | `ASR_FAKE_IP_DNS` | 代理 DNS 为 Bilibili 音频媒体域名返回标准 Fake-IP | 向用户解释三个安全方案，并等待用户明确选择；不要自动重试 |
 | `ASR_LIMIT_EXCEEDED` | 分集、音频或输出超过安全限制 | 选择更短的 Part 或使用原生字幕 |
@@ -227,7 +234,7 @@ AI Agent 应先解释原因，列出以下选择，然后等待用户明确选�
 
 1. **推荐：保留 TUN 和规则模式。** 编辑当前生效的代理配置，把精确规则 `+.bilivideo.com` 和 `+.bilivideo.cn` 加入 `fake-ip-filter`。保存并重新加载配置，或重启代理内核，然后重试 ASR。此方案仅让这些域名返回真实 IP，其他 TUN 行为和路由规则保持不变。
 2. **改用真实公网 IP DNS 模式。** 切换到 `redir-host` 或等效模式。这会改变代理客户端的 DNS 行为；应用并重新加载设置后，再重试 ASR。
-3. **不改变网络。** 改用 Human Subtitle（人工字幕）、Bilibili AI 字幕或视频简介；此时无法获得 Local ASR Transcript（本地 ASR 转录）。
+3. **不改变网络。** 改用 Human Subtitle（人工字幕）、Bilibili AI 字幕或视频简介。该次请求无法获得 ASR 转录（ASR Transcript）。
 
 Agent 不得自动关闭 TUN、修改代理配置、使用公共 DoH 绕过用户的 DNS 策略，或在设置未改变时盲目重试。不要在 MCP 服务中放行 `198.18.0.0/15`。
 
@@ -265,7 +272,16 @@ Agent 不得自动关闭 TUN、修改代理配置、使用公共 DoH 绕过用�
 }
 ```
 
-返回内容：`configured`、`source`（`env` / `global_config` / `none`）、`logged_in`、兼容旧调用方的 `next_steps`，以及双语 `next_steps_en` / `next_steps_zh`；不会返回任何 Cookie 值。
+返回字段如下，响应不会包含 Cookie 值。
+
+| 字段 | 含义 |
+|---|---|
+| `configured`、`source` | 本机就绪检查（Local Readiness Check）报告检测到的凭据来源（`env` / `global_config` / `none`）。只要来源不是 `none`，`configured` 就为 `true`，凭据仍可能已过期。 |
+| `shadowed_sources` | 被遮蔽的来源列表。可加载的 `global_config` 被 `env` 覆盖时为 `["global_config"]`，其余情况为空。 |
+| `asr` | 与 `doctor --json` 相同的只读本机就绪摘要。包含 `status`（`not_installed` / `incomplete` / `ready`）、`model`、`device`、`compute_type`、`device_readiness`、`migration_status`、`failure_category`。读取时无网络请求或子进程。 |
+| `logged_in` | 检测到来源时，向 Bilibili 发起实时会话验证（Live Session Verification）。有可用凭据时随请求发送。无来源时为 `false`，跳过网络验证。 |
+| `next_steps`、`next_steps_en`、`next_steps_zh` | 兼容原有 `next_steps` 和双语指引字段。即使 `logged_in: true`，若检测到遮蔽也会给出处理指引。 |
+| `security_notes`、`security_notes_en`、`security_notes_zh` | 凭据安全提醒。 |
 
 ### `check_mcp_update`
 
@@ -438,7 +454,7 @@ Series 使用相同模式但 `section` 为 `"series"`，且必须使用 Series �
 
 返回内容：`bvid`、`title`、`language`、`transcript`（按行合并）、`data_source`（`subtitle`、`ai_subtitle`、`asr` 或 `description`）、`page`（分集编号）。
 
-> `preferred_lang` 仅接受 `zh-Hans`、`zh-CN`、`zh-Hant`、`en`、`ja`、`ko`、`ai-zh`；显式传入 `ai-zh` 不会被改写为其他语言，未知值返回 `VALIDATION_ERROR`。默认无字幕时返回 `SUBTITLE_UNAVAILABLE`。如需降级，设置 `fallback_to_description: true`。`data_source: "ai_subtitle"` 表示选中了 Bilibili AI 识别字幕——它是 AI 转录，可能不准确，不能当作人工校验过的引用。
+> `preferred_lang` 仅接受 `zh-Hans`、`zh-CN`、`zh-Hant`、`en`、`ja`、`ko`、`ai-zh`；显式传入 `ai-zh` 不会被改写为其他语言，未知值返回 `VALIDATION_ERROR`。默认无可用字幕时返回 `SUBTITLE_UNAVAILABLE`，请按当前状态返回的 `next_steps` 操作。`data_source: "ai_subtitle"` 表示选中了 Bilibili AI 识别字幕——它是 AI 转录，可能不准确，不能当作人工校验过的引用。
 
 **显式 ASR 回退示例**：
 
@@ -454,7 +470,7 @@ Series 使用相同模式但 `section` 为 `"series"`，且必须使用 Series �
 }
 ```
 
-原生字幕始终优先。只有确认没有可用字幕且 `doctor --json` 报告 ready 时，结果才返回 `data_source: "asr"`；ASR 段继续使用相同的区间、关键词、上下文、`source_url` 和 `timestamp_url` 管线。`force_asr: true` 可绕过字幕选择、无条件使用本地 ASR（无需同时设置 `fallback_to_asr`）。
+启用 `fallback_to_asr` 后，确认无可用字幕时才会尝试使用托管本地 ASR。`force_asr: true` 跳过字幕选择，直接尝试转录所选 Part。两种方式都需要可用的本地模型，支持就绪安装和可迁移的旧安装。ASR 转录以 `data_source: "asr"` 返回，使用同一套区间、关键词、上下文、`source_url` 和 `timestamp_url` 字段。
 
 **排除 AI 字幕示例**：
 

@@ -63,27 +63,32 @@ bilibili-mcp --help
    npx -y @xzxzzx/bilibili-mcp@latest setup
    npx -y @xzxzzx/bilibili-mcp@latest check
 
-   setup 的输入必须由我在本地终端完成；不要代收或显示 Cookie。
+   让我在本地终端按 Enter 选择扫码，用手机 B站 App 扫码并确认。无法扫码时，
+   让我选择手动 Cookie 并在本地隐藏提示符粘贴。不要代收或显示 Cookie、二维码或登录链接。
    check 只确认本机凭证已加载，不等于已经验证 Bilibili 登录。
    如果你需要机器可读的本地状态，使用：
    npx -y @xzxzzx/bilibili-mcp@latest doctor --json
 
    完成凭证配置后，setup 会询问是否安装可选的本地 ASR 模型。
-   这是纯本地操作——不要替我选择，也不要代收模型文件；让我自己按提示
+   让我在本机自行选择，不要代收模型文件。按提示
    输入 y 继续，或直接回车跳过 [y/N]。选择安装后会显示三个模型选项，
-   自行选择或按 Enter 选择推荐的 small；随后选择 auto、cpu 或 cuda（默认 auto）。
+   自行选择或按 Enter 选择推荐的 small，设备默认 auto。以后可用 setup --asr 跳过登录，
+   直接安装或修复 ASR，需要时用 --asr-device <auto|cpu|cuda> 覆盖设备偏好。
    安装完成后，可在明确需要无字幕回退时调用 get_video_transcript 并设置
    fallback_to_asr=true；默认调用不会运行 ASR，也不会在 MCP 内下载或切换模型。
    自动化/无终端场景：bilibili-mcp setup --non-interactive 使用已有的环境变量或
    全局配置文件凭据，绝不从 stdin/argv 读取凭据值、绝不提示；无 --asr-model 时仅确认凭据可加载
    即成功退出（exit 0），加 --asr-model <tiny|base|small> 可安装指定模型，
-   --asr-device <auto|cpu|cuda> 可选择设备偏好（默认 auto；两者必须与 --non-interactive 同用）。
+   --asr-device <auto|cpu|cuda> 可选择设备偏好（默认 auto）。独立安装用
+   setup --asr --non-interactive --asr-model <tiny|base|small>，无需凭据。
 
-6. 配置完成后，重启或重连这个 MCP server，使其重新加载凭证。
+6. 首次安装或改动 server 配置后，确认客户端已连接。若 env 未遮蔽 global_config，
+   用 setup 重登后新凭据会自动生效，无需重启。
 
-7. 重连后必须调用 check_bilibili_credentials。
+7. 连接可用时调用 check_bilibili_credentials，检查实时会话。
    只有 configured=true 且 logged_in=true，才报告凭证验证成功；
-   否则按照 next_steps 指引我处理。需要检查版本时，再调用
+   否则按照 next_steps 指引我处理。若 shadowed_sources 包含 global_config，
+   让我更新或移除覆盖它的环境变量，重连后再查。需要检查版本时，再调用
    check_mcp_update。
 
 8. 最后只报告：使用的客户端、修改的配置位置、MCP 连接状态、
@@ -93,7 +98,7 @@ bilibili-mcp --help
 ## 客户端配置
 
 > [!NOTE]
-> 各客户端的配置位置和结构不同，请只使用对应小节。不要把真实 Cookie 写进客户端配置、`env` 或 `args`；安装 server 后继续完成[凭证配置与验证](#凭证配置与验证)，再重启或重连 MCP server。
+> 各客户端的配置位置和结构不同，请只使用对应小节。不要把真实 Cookie 写进客户端配置、`env` 或 `args`。添加 server 后继续完成[凭证配置与验证](#凭证配置与验证)。
 
 **快速跳转**
 
@@ -1311,12 +1316,10 @@ nanobot 的 MCP 配置兼容 Claude Desktop / Cursor 风格；也支持远程 MC
 ### 从浏览器获取凭证字段
 
 1. 用自己的账号登录 [https://www.bilibili.com](https://www.bilibili.com)。
-2. 打开浏览器开发者工具（`F12`），找到 Cookies：
-   - Chrome / Edge：**Application** → **Storage** → **Cookies** → `https://www.bilibili.com`
-   - Firefox：**Storage** → **Cookies** → `https://www.bilibili.com`
-3. 只复制 `SESSDATA`、`bili_jct` 和 `DedeUserID` 的精确值。
-4. 如果找不到，刷新已登录的 Bilibili 页面，确认选中的域是 `https://www.bilibili.com`。
-5. 将值只粘贴到本地 `setup` 的隐藏输入提示符中。绝不粘贴到聊天、截图、客户端配置、Issue、PR、日志或示例代码中。
+2. 按 `F12` 打开开发者工具，切到“网络”（Network）。列表为空就刷新页面，再选一个 Bilibili 请求，复制请求头里的 `Cookie`，或右键选择“复制为 cURL”。
+3. 在本地 `setup` 中选择“手动 Cookie”，粘贴到隐藏提示符并按 Enter。输入不回显，若还在等待，再按一次 Enter 用空行结束。
+
+隐藏输入支持整段 Cookie（也可带 `Cookie:`）、单行或多行 cURL、JSON 对象或扩展导出的 Cookie 数组，以及单字段值。程序只列出已识别和缺少的字段名，并逐项补齐缺少的 `SESSDATA`、`bili_jct` 或 `DedeUserID`。单字段可在浏览器开发者工具的 Cookie 存储中找到。遇到输入无效或实时会话验证失败时，按 `r` 重新粘贴、`q` 切回扫码或 Enter 退出，原凭据会保留。请只在本地隐藏提示符粘贴，避免把 Cookie 放到聊天、截图、客户端配置、Issue、PR、日志或示例代码中。
 
 ### 推荐：本地交互式配置
 
@@ -1325,15 +1328,15 @@ npx -y @xzxzzx/bilibili-mcp@latest setup
 npx -y @xzxzzx/bilibili-mcp@latest check
 ```
 
-- `setup` 在本地终端交互式收集 `SESSDATA`、`bili_jct` 和 `DedeUserID`，输入不会回显。未配置凭证时自动引导配置，已配置时显示当前状态。
-- `config` 同样提供交互式配置，但不会检测已有凭证；适合需要强制重配的场景。
-- 凭证保存在本机全局配置中，不会写入项目或 MCP 客户端配置。
-- `check` 只确认当前进程能够加载凭证，不代表 Bilibili 登录仍然有效。
+- `setup` 在交互终端默认提供扫码登录。按 Enter，用手机 B站 App 扫码并确认。已有有效凭据时，可选择“重新登录”再进入扫码菜单。
+- `config` 保留为兼容的手动配置命令，复用隐藏粘贴并支持逐项输入。需要原地重试或切回扫码时，请用 `setup`。
+- 新凭据保存到 `~/.bilibili-mcp/config.json`（`global_config`）。运行中的 MCP server 会在下一次读取凭据时检测并加载更新。只要 `env` 未遮蔽该来源，重登无需重启 MCP 客户端。
+- `check` 只确认当前进程能够加载凭据。实时会话验证由 `check_bilibili_credentials` 执行。
 - 凭证配置完成后，`setup` 会询问是否安装可选的本地 ASR 语音识别模型（默认为否 `[y/N]`）。
 
-**Windows 传统控制台二维码显示异常**：在传统 Windows PowerShell 控制台（非 Windows Terminal）中，二维码可能因字体不支持块字符而渲染成空心方框、定位图形破碎，导致手机 App 无法扫描。新版本检测到传统控制台时会自动改用不依赖字体的纯色块渲染；使用旧版本或渲染仍然异常时，已验证可用的手动步骤（单台 Windows 实测，字体与代码页的单独影响未分离验证）：Ctrl+C 取消当前扫码 → 执行 `chcp 65001` → 控制台标题栏右键 → 属性 → 字体，选择 Consolas → 重新运行 `setup` 生成新二维码，再扫码并在手机上确认。注意二维码已经打印并不代表可扫描；仍无法扫码时改用“手动 Cookie”登录方式。
+二维码难以扫描时，在等待扫码期间按 `b` 打开本机浏览器高清预览。窗口容不下二维码时会自动打开。`b` 可重新打开同一次扫码的二维码。预览使用仅含内联 SVG 二维码的临时 HTML 文件，不监听端口、不加载外部资源、不含脚本或明文登录 URL。扫码成功、过期、失败或按 Ctrl+C 取消时会自动清理。小窗里浏览器打不开时，可放大窗口重试或切换手动 Cookie。
 
-`doctor --json` 是纯本地诊断工具，退出码 `0/1/2` 分别表示正常/需要配置或凭证不可加载/内部错误。它不发起网络请求，不能替代 `check_bilibili_credentials` 的实时登录验证。Agent 或非交互环境可使用：
+`doctor --json` 执行本机就绪检查（Local Readiness Check），读取本机凭据配置和 ASR 状态，全程无网络请求。退出码 `0/1/2` 分别表示凭据可加载、需要配置或凭据不可加载、内部错误。Agent 或非交互环境可使用：
 
 ```bash
 npx -y @xzxzzx/bilibili-mcp@latest doctor --json
@@ -1348,26 +1351,34 @@ bilibili-mcp check
 
 ### 可选 ASR 语音识别模型安装
 
-完成凭证配置后，`setup` 会询问是否安装可选的本地 ASR 模型（默认为否 `[y/N]`）。
+`setup` 会在凭据配置完成后询问是否安装托管本地 ASR（Managed Local ASR，默认否 `[y/N]`）。单独安装、修复或切换模型时，用 `setup --asr` 直接进入 ASR 配置，跳过凭据加载和验证。
 
-- 选择 Yes 后，会显示三个可选模型：
+```bash
+npx -y @xzxzzx/bilibili-mcp@latest setup --asr
+```
+
+独立入口需要支持 `--asr` 的版本。从源码试用时，构建后运行 `node dist/cli.js setup --asr`。独立入口直接显示模型菜单，普通 `setup` 在选择安装或重新配置后才显示该菜单。
+
+- 有三个可选模型：
   - `1. tiny`（约 78.2 MB）— 速度优先：适合快速提取和长视频初筛，准确率相对较低
   - `2. base`（约 148 MB）— 均衡：兼顾速度、质量和资源占用
   - `3. small`（约 486 MB）— 质量优先：耗时和内存占用更高；[推荐]，Enter 默认选择
 - 输入数字 `1/2/3` 或名称 `tiny/base/small` 选择；无效输入会重新提示，不会启动安装。
-- 随后选择 `auto/cpu/cuda`，Enter 默认 `auto`。`auto` 优先完整验证 GPU，失败时说明脱敏原因并验证 CPU 回退；`cpu` 跳过 GPU；显式 `cuda` 失败不回退。
-- 非交互形式为 `setup --non-interactive --asr-model <tiny|base|small> --asr-device <auto|cpu|cuda>`；省略 `--asr-device` 时同样默认 `auto`。
+- 选完模型后默认使用 `auto`，先验证 GPU，失败时报告脱敏原因并验证 CPU。高级用户可用 `--asr-device <auto|cpu|cuda>` 覆盖。`cpu` 跳过 GPU 检查，显式 `cuda` 验证失败时直接报错。
+- 无交互终端时可运行 `setup --asr --non-interactive --asr-model <tiny|base|small>`，可选加 `--asr-device`，必须指定模型。已有凭据时，旧形式 `setup --non-interactive --asr-model <tiny|base|small>` 也继续可用。
 - runtime 固定为 `faster-whisper==1.2.1` 与 `ctranslate2==4.8.0`，加上运行时库的总磁盘开销。
-- 需要本机装有 Python 3.9+。可通过设置 `BILIBILI_ASR_PYTHON` 环境变量指定 Python 可执行文件。
+- 安装前先做秒级只读预检（ASR Preflight），检查 Python 3.9+（可通过 `BILIBILI_ASR_PYTHON` 指定）、目标目录是否安全可写，以及虚拟环境和模型所需的合计空间。失败会给出修复提示并以非零状态退出，安装目录无写入。
+- 较长的安装阶段由 Node.js 定期显示阶段和耗时，下载时还显示源与字节进度。安装子进程输出仍受 64 KiB 上限约束。
+- 默认先试清华 TUNA 和阿里云 PyPI 镜像，失败再试官方 PyPI。模型默认先用魔搭 ModelScope，失败回退官方 Hugging Face。可用 `PIP_INDEX_URL` 或 `HF_ENDPOINT` 优先尝试自定义 HTTPS 镜像，镜像 URL 不可内嵌凭据。安装支持 HTTP 或 HTTPS 代理（`HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`）及 `NO_PROXY`。
+- 模型下载每次使用一个连接。中断后重跑可利用 `.download-cache/` 中的进度，通过 HTTP `Range` 续传。每个新下载文件都按官方固定版本校验完整大小和 SHA-256 指纹，校验通过才会启用。语音识别本身全程离线，安装镜像和代理设置不会传入识别进程。MCP 从 Bilibili 获取源音频仍需联网。
 - 安装内容存放在用户管理的 `~/.bilibili-mcp/asr/` 中；不修改系统 Python。
 - 同一目录只保留一个活跃模型；切换模型或显式 CUDA 验证失败时，原来已验证的模型与 Profile 不会被替换。
 - readiness 使用所选本地模型和程序生成的固定短 WAV，真实加载模型、执行最小转写并完整消费结果；临时 WAV 随后清理，不访问 Bilibili。系统 FFmpeg 不需要另装（PyAV 已捆绑相关库）。
 - 对于旧版 ASR v1 安装，`doctor --json` 会显示 `migration_pending`。首次实际运行 ASR 时会验证已安装的模型并保存设备配置，然后继续同一次请求。迁移失败时运行 `setup` 重新验证。
 - 项目不会安装或修改 NVIDIA 驱动、CUDA、cuBLAS、cuDNN、系统 `PATH`、`LD_LIBRARY_PATH` 或全局 Python。GPU 失败时可继续使用已验证 CPU，或自行修复环境后重新运行 `setup`；每次重跑都会重新验证。
 - 新安装失败不会留下 ready 状态；已有 ready 配置在失败时保持不变。
-- `doctor --json` 的 `asr.status`、`asr.model`、`device`、`compute_type`、`device_readiness` 与 `failure_category` 字段为纯信息字段，不影响凭证退出状态。
-- MCP 调用不会下载或切换模型；仅使用 `doctor --json` 显示 ready 的当前模型。
-- `get_video_transcript` 只有显式设置 `fallback_to_asr: true` 且确认无可用字幕时才运行 ASR；原生字幕、Cookie/API/网络错误都不会触发。
+- `doctor --json` 与 `check_bilibili_credentials` 返回同一结构的只读 `asr` 摘要，包含 `status`、`model`、`device`、`compute_type`、`device_readiness`、`migration_status` 和 `failure_category`。读取摘要不会探测设备或启动子进程，`doctor --json` 的退出码仍由凭据检查和内部错误决定。
+- MCP 使用当前已安装的模型。确认无可用字幕时可显式开启 `fallback_to_asr: true`，也可用 `force_asr: true` 直接转录所选 Part。无可用字幕时，`SUBTITLE_UNAVAILABLE` 会按凭据、ASR 就绪状态、是否排除 Bilibili AI 字幕及视频简介回退条件给出下一步。详见[工具参考](./tool-reference.md#11-行为说明与错误处理)。
 - ASR 只处理一个已解析 Part，单 Part 最长 2 小时、临时音频最多 128 MiB，同时只允许一个转录任务且不排队。
 - Cookie 只用于 Bilibili 播放 API，不发送给临时 CDN 或 Python；签名地址不写入结果/日志，临时目录在成功、失败和超时后清理。
 
@@ -1395,9 +1406,9 @@ BILIBILI_DEDEUSERID=<your_dedeuserid>
 
 ### 重连并验证登录
 
-1. 完成凭证配置后，重启客户端或重连 `bilibili-mcp`，让新进程重新加载凭证。
+1. 首次添加 server 或修改其运行环境后，按客户端指南启动或重连 `bilibili-mcp`。如果 `env` 未遮蔽 `global_config`，已连接的 server 会自动读取刷新后的凭据。
 2. 需要字段说明时，调用 `get_credential_setup_instructions`。
-3. 必须调用 `check_bilibili_credentials` 验证登录。只有 `configured: true` 且 `logged_in: true` 才表示成功。
+3. 调用 `check_bilibili_credentials` 做实时会话验证（Live Session Verification）。只有 `configured: true` 且 `logged_in: true` 才表示当前凭据登录成功。若 `shadowed_sources` 包含 `global_config`，当前进程的 `env` 凭据已造成凭据遮蔽（Credential Shadowing）。更新或移除注入 server 的凭据（包括通过项目 `.env` 加载的变量），重连后再检查。
 4. 需要确认版本时，再调用 `check_mcp_update`；版本检查不能替代登录验证。
 
 ## 可选运行时配置

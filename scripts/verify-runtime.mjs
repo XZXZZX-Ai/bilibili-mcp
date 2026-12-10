@@ -303,6 +303,12 @@ async function main() {
     if (asrNoTty.code !== 1 || !asrNoTty.stderr.includes("TTY")) {
       throw new Error("Expected interactive CLI setup --asr to require a TTY");
     }
+    const asrMissingModel = await runNodeCommand(
+      DIST_CLI, ["setup", "--asr", "--non-interactive"], isolatedDir, env,
+    );
+    if (asrMissingModel.code !== 1 || !asrMissingModel.stderr.includes("--asr-model <tiny|base|small>")) {
+      throw new Error("Expected non-interactive CLI setup --asr to require --asr-model");
+    }
     const asrPreflight = await runNodeCommand(
       DIST_CLI, ["setup", "--asr", "--non-interactive", "--asr-model", "tiny"], isolatedDir,
       { ...env, BILIBILI_ASR_PYTHON: path.join(isolatedDir, "missing-python.exe") },
@@ -313,7 +319,7 @@ async function main() {
     ) {
       throw new Error("Expected CLI setup --asr to fail at Python preflight without creating the installation directory");
     }
-    for (const check of [asrHelp, asrNoTty, asrPreflight]) {
+    for (const check of [asrHelp, asrNoTty, asrMissingModel, asrPreflight]) {
       assertNoSecretLeak(check.stdout + check.stderr, "CLI setup --asr");
     }
 
@@ -346,6 +352,7 @@ async function main() {
         cliDoctorExitCode: doctorResult.code,
         cliSetupNonInteractiveExitCode: setupNonInteractive.code,
         cliSetupAsrNoTtyExitCode: asrNoTty.code,
+        cliSetupAsrMissingModelExitCode: asrMissingModel.code,
         cliSetupAsrPreflightExitCode: asrPreflight.code,
         mcpIndexServer: `${indexHandshake.serverName}@${indexHandshake.serverVersion}`,
         mcpCliServer: `${cliHandshake.serverName}@${cliHandshake.serverVersion}`,
