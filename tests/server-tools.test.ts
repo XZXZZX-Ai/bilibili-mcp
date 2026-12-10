@@ -13,6 +13,7 @@ function getListToolsResult() {
     {
       tools: Array<{
         name: string;
+        annotations?: unknown;
         inputSchema: Record<string, unknown>;
         outputSchema?: Record<string, unknown>;
       }>;
@@ -28,6 +29,18 @@ describe("MCP tool list baseline", () => {
   beforeAll(async () => {
     toolsResult = await getListToolsResult();
   });
+  it("fits the tool budget and declares read-only annotations for every tool", () => {
+    expect(Buffer.byteLength(JSON.stringify(toolsResult.tools))).toBeLessThanOrEqual(16_000);
+    expect(toolsResult.tools).toHaveLength(12);
+    for (const { name, annotations } of toolsResult.tools) {
+      expect(annotations, name).toEqual({
+        readOnlyHint: true,
+        destructiveHint: false,
+        openWorldHint: name !== "get_credential_setup_instructions",
+      });
+    }
+  });
+
   it("exposes all 12 tools", () => {
     const names = toolsResult.tools.map((t) => t.name);
     expect(names).toHaveLength(12);
@@ -112,8 +125,6 @@ describe("MCP tool list baseline", () => {
         enum: ["zh-Hans", "zh-CN", "zh-Hant", "en", "ja", "ko", "ai-zh"],
       });
       expect(prop.description).toContain("ai-zh");
-      expect(prop.description).toContain("未知值会被拒绝");
-      expect(prop.description).toContain("unsupported values are rejected");
     });
 
     it("accepts optional page with integer type and minimum 1", () => {
@@ -183,10 +194,7 @@ describe("MCP tool list baseline", () => {
         minimum: 1,
         maximum: 50,
       });
-      expect(prop.description).toContain("主评论");
-      expect(prop.description).toContain("main-comment");
       expect(prop.description).toContain("comments[]");
-      expect(prop.description).toContain("超过 limit");
     });
 
     it("accepts optional sort with enum hot/time", () => {
@@ -245,8 +253,6 @@ describe("MCP tool list baseline", () => {
         enum: ["zh-Hans", "zh-CN", "zh-Hant", "en", "ja", "ko", "ai-zh"],
       });
       expect(prop.description).toContain("ai-zh");
-      expect(prop.description).toContain("未知值会被拒绝");
-      expect(prop.description).toContain("unsupported values are rejected");
     });
 
     it("accepts optional fallback_to_description (boolean)", () => {
@@ -436,6 +442,7 @@ describe("MCP tool list baseline", () => {
         "list_bilibili_favorite_videos",
         "get_bilibili_creator_content",
       ];
+      expect(textTools).toHaveLength(9);
       for (const name of textTools) {
         const schema = toolsResult.tools.find(
           (t) => t.name === name,
@@ -506,13 +513,13 @@ describe("MCP tool list baseline", () => {
             minLength: 1,
             maxLength: 100,
             description:
-              "Bilibili 视频搜索关键词。trim 后必须非空，最多 100 字符。",
+              "Nonblank Video keyword after trimming.",
           },
           limit: {
             type: "integer",
             minimum: 1,
             maximum: 10,
-            description: "可选，候选视频数量。默认 5，最大 10。",
+            description: "Default 5.",
           },
         },
         required: ["query"],
@@ -568,13 +575,13 @@ describe("MCP tool list baseline", () => {
             minLength: 1,
             maxLength: 100,
             description:
-              "Bilibili 创作者搜索关键词。trim 后必须非空，最多 100 字符。",
+              "Nonblank Creator keyword after trimming.",
           },
           limit: {
             type: "integer",
             minimum: 1,
             maximum: 10,
-            description: "可选，候选 Creator 数量。默认 5，最大 10。",
+            description: "Default 5.",
           },
         },
         required: ["query"],
@@ -653,7 +660,7 @@ describe("MCP tool list baseline", () => {
             maxLength: 256,
             pattern: "^[A-Za-z0-9_-]+$",
             description:
-              "Opaque continuation token returned by a previous successful call. Omit on the first call. The token encodes only a versioned Folder ID and page number; it never contains credentials, account IDs, Folder titles, or Video data.",
+              "Opaque next_cursor from the previous call. Omit initially.",
           },
         },
         required: [],
@@ -725,20 +732,20 @@ describe("MCP tool list baseline", () => {
             minimum: 1,
             maximum: Number.MAX_SAFE_INTEGER,
             description:
-              "Bilibili Creator 数字 mid（正整数安全整数），如 2088259175。",
+              "Numeric Creator mid.",
           },
           section: {
             type: "string",
             enum: ["overview", "videos", "collections", "series", "dynamics"],
             description:
-              "要读取的内容段：overview 返回档案；videos 返回视频目录；collections 与 series 返回容器或成员；dynamics 返回一页动态证据。",
+              "Creator profile, Videos, containers or members, or Dynamics.",
           },
           container_id: {
             type: "integer",
             minimum: 1,
             maximum: Number.MAX_SAFE_INTEGER,
             description:
-              "可选，仅用于 collections 或 series：选择一个上游容器并读取其视频成员。省略时列出该段的容器。",
+              "Only for collections or series. Omit to list containers.",
           },
           cursor: {
             type: "string",
@@ -746,7 +753,7 @@ describe("MCP tool list baseline", () => {
             maxLength: 256,
             pattern: "^[A-Za-z0-9_-]+$",
             description:
-              "Opaque continuation token returned by a previous successful paged call. Omit on the first call; never pass a cursor for overview. It binds Creator and section plus a page/container or Dynamic offset; it never contains credentials or response data.",
+              "Opaque next_cursor for the same Creator, section and container. Omit initially and for overview.",
           },
         },
         required: ["mid", "section"],
@@ -917,7 +924,22 @@ describe("MCP tool list baseline", () => {
         additionalProperties: false,
       };
 
-      expect(schema.outputSchema).toEqual({
+      const { $defs, ...outputSchema } = schema.outputSchema ?? {};
+      expect($defs).toBeDefined();
+      const expand = (_key: string, value: unknown): unknown => {
+        if (!value || typeof value !== "object" || !("$ref" in value)) return value;
+        const { $ref } = value;
+        if (typeof $ref !== "string" || !$ref.startsWith("#/$defs/")) {
+          throw new Error("Expected a local schema reference");
+        }
+        const name = $ref.slice("#/$defs/".length);
+        if (!$defs || typeof $defs !== "object" || !Object.hasOwn($defs, name)) {
+          throw new Error("Missing schema definition");
+        }
+        return JSON.parse(JSON.stringify(Reflect.get($defs, name)), expand);
+      };
+      const expanded: unknown = JSON.parse(JSON.stringify(outputSchema), expand);
+      expect(expanded).toEqual({
         type: "object",
         properties: {
           mid: {
@@ -1049,213 +1071,68 @@ describe("MCP tool list baseline", () => {
         additionalProperties: false,
       });
 
-      const variants = (schema.outputSchema as Record<string, unknown>)
-        .oneOf as Array<{
-        properties: Record<string, { enum: string[] }>;
-        required: string[];
-        not: { anyOf: Array<{ required: string[] }> };
-      }>;
-      expect(
-        variants.map((variant) => ({
-          section: variant.properties.section.enum[0],
-          mode: variant.properties.mode?.enum[0],
-          required: variant.required,
-          forbidden: variant.not.anyOf.map((rule) => rule.required[0]),
-        })),
-      ).toEqual([
+      expect(schema.outputSchema?.oneOf).toEqual([
         {
-          section: "overview",
-          mode: undefined,
+          properties: { section: { enum: ["overview"] } },
           required: [
-            "mid",
-            "section",
             "name",
             "bio",
             "avatar_url",
             "level",
             "video_count",
-            "live_state",
-          ],
-          forbidden: [
-            "mode",
-            "page",
-            "videos_total",
-            "videos",
-            "collections",
-            "series",
-            "selected_collection",
-            "selected_series",
-            "members",
-            "dynamics",
-            "skipped_count",
-            "next_cursor",
           ],
         },
         {
-          section: "videos",
-          mode: undefined,
+          properties: { section: { enum: ["videos"] } },
           required: [
-            "mid",
-            "section",
             "page",
             "videos",
             "skipped_count",
-            "live_state",
-          ],
-          forbidden: [
-            "mode",
-            "name",
-            "bio",
-            "avatar_url",
-            "follower_count",
-            "level",
-            "video_count",
-            "collections",
-            "series",
-            "selected_collection",
-            "selected_series",
-            "members",
-            "dynamics",
           ],
         },
         {
-          section: "collections",
-          mode: "containers",
+          properties: { section: { enum: ["collections"] }, mode: { enum: ["containers"] } },
           required: [
-            "mid",
-            "section",
             "mode",
             "page",
             "collections",
             "skipped_count",
-            "live_state",
-          ],
-          forbidden: [
-            "name",
-            "bio",
-            "avatar_url",
-            "follower_count",
-            "level",
-            "video_count",
-            "videos_total",
-            "videos",
-            "series",
-            "selected_collection",
-            "selected_series",
-            "members",
-            "dynamics",
           ],
         },
         {
-          section: "collections",
-          mode: "members",
+          properties: { section: { enum: ["collections"] }, mode: { enum: ["members"] } },
           required: [
-            "mid",
-            "section",
             "mode",
             "page",
             "selected_collection",
             "members",
             "skipped_count",
-            "live_state",
-          ],
-          forbidden: [
-            "name",
-            "bio",
-            "avatar_url",
-            "follower_count",
-            "level",
-            "video_count",
-            "videos_total",
-            "videos",
-            "collections",
-            "series",
-            "selected_series",
-            "dynamics",
           ],
         },
         {
-          section: "series",
-          mode: "containers",
+          properties: { section: { enum: ["series"] }, mode: { enum: ["containers"] } },
           required: [
-            "mid",
-            "section",
             "mode",
             "page",
             "series",
             "skipped_count",
-            "live_state",
-          ],
-          forbidden: [
-            "name",
-            "bio",
-            "avatar_url",
-            "follower_count",
-            "level",
-            "video_count",
-            "videos_total",
-            "videos",
-            "collections",
-            "selected_collection",
-            "selected_series",
-            "members",
-            "dynamics",
           ],
         },
         {
-          section: "series",
-          mode: "members",
+          properties: { section: { enum: ["series"] }, mode: { enum: ["members"] } },
           required: [
-            "mid",
-            "section",
             "mode",
             "page",
             "selected_series",
             "members",
             "skipped_count",
-            "live_state",
-          ],
-          forbidden: [
-            "name",
-            "bio",
-            "avatar_url",
-            "follower_count",
-            "level",
-            "video_count",
-            "videos_total",
-            "videos",
-            "collections",
-            "series",
-            "selected_collection",
-            "dynamics",
           ],
         },
         {
-          section: "dynamics",
-          mode: undefined,
+          properties: { section: { enum: ["dynamics"] } },
           required: [
-            "mid",
-            "section",
             "dynamics",
             "skipped_count",
-            "live_state",
-          ],
-          forbidden: [
-            "mode",
-            "name",
-            "bio",
-            "avatar_url",
-            "follower_count",
-            "level",
-            "video_count",
-            "page",
-            "videos_total",
-            "videos",
-            "collections",
-            "series",
-            "selected_collection",
-            "selected_series",
-            "members",
           ],
         },
       ]);

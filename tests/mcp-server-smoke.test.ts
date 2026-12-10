@@ -182,6 +182,17 @@ describe("MCP stdio entrypoint", () => {
         "get_bilibili_creator_content",
       ]);
 
+      expect(Buffer.byteLength(JSON.stringify(tools))).toBeLessThanOrEqual(16_000);
+      for (const tool of tools) {
+        expect(tool).toMatchObject({
+          annotations: {
+            readOnlyHint: true,
+            destructiveHint: false,
+            openWorldHint: tool.name !== "get_credential_setup_instructions",
+          },
+        });
+      }
+
       send({
         jsonrpc: "2.0",
         id: 3,

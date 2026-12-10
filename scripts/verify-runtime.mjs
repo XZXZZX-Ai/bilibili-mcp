@@ -8,17 +8,17 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..
 const DIST_INDEX = path.join(REPO_ROOT, "dist", "index.js");
 const DIST_CLI = path.join(REPO_ROOT, "dist", "cli.js");
 const COMMAND_TIMEOUT_MS = 15_000;
-const MIN_EXPECTED_TOOLS = 12;
+const EXPECTED_TOOLS = 12;
 
 function parseArgs(argv) {
-  let maxToolsBytes = null;
+  let maxToolsBytes = 16_000;
   let proofPath = null;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--max-tools-bytes") {
       const raw = argv[i + 1];
-      if (!raw || !/^\d+$/.test(raw)) {
+      if (!raw || !/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw)) || Number(raw) < 1) {
         throw new Error("--max-tools-bytes requires a positive integer");
       }
       maxToolsBytes = Number.parseInt(raw, 10);
@@ -192,10 +192,10 @@ function runMcpStdioHandshake(entryPath, isolatedDir, env) {
         finish(new Error(`Invalid initialize response from ${path.basename(entryPath)}: ${JSON.stringify(initResponse)}`));
         return;
       }
-      if (!Array.isArray(listResponse?.result?.tools) || listResponse.result.tools.length < MIN_EXPECTED_TOOLS) {
+      if (!Array.isArray(listResponse?.result?.tools) || listResponse.result.tools.length !== EXPECTED_TOOLS) {
         finish(
           new Error(
-            `Expected at least ${MIN_EXPECTED_TOOLS} tools from ${path.basename(entryPath)}, got ${listResponse?.result?.tools?.length ?? 0}`,
+            `Expected ${EXPECTED_TOOLS} tools from ${path.basename(entryPath)}, got ${listResponse?.result?.tools?.length ?? 0}`,
           ),
         );
         return;
@@ -233,6 +233,15 @@ function summarizeTools(tools) {
     .map((tool) => {
       if (!tool.name || !tool.description) {
         throw new Error(`Tool missing name or description: ${JSON.stringify(tool).slice(0, 120)}`);
+      }
+      const { annotations } = tool;
+      const openWorld = tool.name !== "get_credential_setup_instructions";
+      if (
+        annotations?.readOnlyHint !== true ||
+        annotations.destructiveHint !== false ||
+        annotations.openWorldHint !== openWorld
+      ) {
+        throw new Error(`Invalid annotations for ${tool.name}`);
       }
       return {
         name: tool.name,
@@ -330,13 +339,16 @@ async function main() {
     assertNoSecretLeak(cliHandshake.stderr, "MCP dist/cli.js stderr");
 
     const toolAudit = summarizeTools(indexHandshake.tools);
-    if (cliHandshake.tools.length !== indexHandshake.tools.length) {
+    if (JSON.stringify(cliHandshake.tools) !== JSON.stringify(indexHandshake.tools)) {
       throw new Error(
-        `Entrypoint tool count mismatch: dist/index.js=${indexHandshake.tools.length} vs dist/cli.js=${cliHandshake.tools.length}`,
+        "Entrypoint tool catalogs differ",
       );
     }
 
-    if (maxToolsBytes !== null && toolAudit.totalBytes > maxToolsBytes) {
+    if (toolAudit.annotatedCount !== toolAudit.toolCount) {
+      throw new Error("Every tool must declare annotations");
+    }
+    if (toolAudit.totalBytes > maxToolsBytes) {
       throw new Error(
         `tools/list serialized size ${toolAudit.totalBytes} bytes exceeds ceiling ${maxToolsBytes} bytes`,
       );
