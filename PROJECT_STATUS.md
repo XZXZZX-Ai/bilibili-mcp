@@ -17,8 +17,8 @@ Active tracker: `docs/specs/` (local Markdown per [docs/agents/issue-tracker.md]
 
 - [x] **Wave 0 · Lean Workflow & Offline Runtime Verification Baseline**
   - `AGENTS.md`, `CODING_STANDARDS.md`, `CONTEXT.md`, ADRs `0004–0006`, `scripts/verify-runtime.mjs`, `docs/agents/verify.md`, `.claude/skills/verify/SKILL.md`.
-- [ ] **Wave 1 · Onboarding & Guidance Overhaul** *(Next)*
-  - QR-first `setup` guidance across all MCP errors/tools; terminal QR + `b` high-res local temp HTML preview (zero port, auto-deleted); plain-language manual Cookie 3-step guide + tolerant paste (full Cookie / cURL / 3-field) with retry/switch to QR; simplified ASR setup (auto CPU/GPU default, Python/disk preflight, staged download heartbeat, `HF_ENDPOINT` opt-in hint, `setup --asr`); state-aware `SUBTITLE_UNAVAILABLE` & `check_bilibili_credentials` (`shadowed_sources` + `asr.status`).
+- [ ] **Wave 1 · Onboarding & Guidance Overhaul** *(In Progress — spec & tickets ready under `docs/specs/wave-1-onboarding/`)*
+  - QR-first `setup` guidance across all MCP errors/tools + `global_config` stat-based hot reload; terminal QR + `b` / narrow-window zero-port inline-SVG local temp HTML preview (auto-deleted); plain-language manual Cookie 3-step guide + universal hidden paste (Cookie / cURL / JSON / 3-field) with retry/switch to QR; `setup --asr` + progressive `auto` default + read-only `ASR Preflight` + safe Node heartbeat + China-direct mirrors (ModelScope / domestic PyPI) with HTTP `Range` resume & official SHA-256 verification; state-aware `SUBTITLE_UNAVAILABLE` & enhanced `check_bilibili_credentials` (`shadowed_sources` + read-only `asr`); local root cleanup.
 - [ ] **Wave 2 · Daily Agent Efficiency & Resilience**
   - `ToolAnnotations` on all 12 tools; shrink `tools/list` serialized payload to `<= 16,000` bytes (~4,000 tokens); bridge ASR NDJSON segments to MCP `notifications/progress`; bounded in-memory session memoization + single-flight for `get_video_transcript` & deduplicated `get_video_info`; `-352`/412 circuit breaker cooldown; `fast-check` property tests for core security/parsing invariants.
 - [ ] **Wave 3 · Chinese-First & Open ASR Ecosystem**
@@ -29,7 +29,7 @@ Active tracker: `docs/specs/` (local Markdown per [docs/agents/issue-tracker.md]
 
 ## Next Action
 
-Invoke `/to-spec` (or start Wave 1 spec & vertical-slice breakdown under `docs/specs/wave-1-onboarding/` with `to-spec` + `to-tickets`), then implement tickets sequentially on `feat/v2-polish`.
+Implement `docs/specs/wave-1-onboarding/tickets/01` through `07` sequentially on `feat/v2-polish` (verifying every slice with dual-axis review and `npm run verify:local`).
 
 ## Release Gate (Always Manual)
 

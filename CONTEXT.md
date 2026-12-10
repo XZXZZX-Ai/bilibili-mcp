@@ -134,6 +134,30 @@ configured only through local user configuration and never mutated through MCP
 tools.
 _Avoid_: Managed Local ASR, MCP-configurable endpoint
 
+**Local Readiness Check**:
+An offline diagnostic inspection of local configuration, credential loadability,
+and ASR artifacts that makes no network calls and never proves live Bilibili
+login validity.
+_Avoid_: Live login check, online health probe
+
+**Live Session Verification**:
+An online check against Bilibili using the effective credentials to confirm
+whether the authenticated session is currently accepted, without exposing raw
+Cookie values.
+_Avoid_: Local config check, offline credential check
+
+**Credential Shadowing**:
+A state in which a higher-precedence credential source (such as process
+environment variables) masks a lower-precedence source (such as the global
+config file), causing newly saved logins not to take effect.
+_Avoid_: Expired Cookie, missing config
+
+**ASR Preflight**:
+A read-only check run before creating a runtime environment or downloading
+model files that verifies Python availability, total required disk space, and
+target directory safety without mutating disk state.
+_Avoid_: Post-install check, auto-repair
+
 **ASR Fake-IP DNS Diagnosis**:
 A user-actionable network diagnosis produced only when every attempted Bilibili media candidate resolves exclusively to the standard `198.18.0.0/15` Fake-IP placeholder range. It does not authorize connecting to that range.
 _Avoid_: Generic DNS failure, proxy failure, CDN IP allowlist

@@ -8,10 +8,10 @@ Status: Accepted on 2026-12-10.
 
 ## Decision
 
-- Expand Managed Local ASR in Wave 3 with `sherpa-onnx` (PyAV audio decoding, no system FFmpeg or PyTorch requirement) using quantized `SenseVoiceSmall` (`int8`) with VAD as the default Chinese profile, plus optional higher-accuracy Chinese profiles (`FireRedASR2`, `Qwen3-ASR-0.6B`), while retaining `faster-whisper` for multilingual workloads and verified Windows NVIDIA CUDA setups.
+- Expand Managed Local ASR in Wave 3 behind a provider abstraction, benchmarking lightweight zero-PyTorch CPU-friendly Chinese profiles before freezing the final Wave 3 default menu: `sherpa-onnx` (PyAV audio decoding, no system FFmpeg or PyTorch) with `SenseVoiceSmall` (`int8`) + VAD, `FireRedASR2`, `Qwen3-ASR-0.6B`, and `Fun-ASR-Nano`, plus newly released late-2026 CPU-capable candidates (`Cohere Transcribe 2.0 Nano`, Apache-2.0; `Microsoft VibeVoice-ASR-BitNet`, MIT / `ggml`), while retaining `faster-whisper` for multilingual workloads and verified Windows NVIDIA CUDA setups.
 - Support Custom ASR Providers configured exclusively through local user setup/configuration:
   1. Reuse of existing user-supplied local model directories without re-downloading.
-  2. OpenAI-compatible `/v1/audio/transcriptions` HTTP endpoints restricted to loopback (`localhost` / `127.0.0.1` / `::1`) by default, requiring explicit user opt-in to send Part audio to any remote host.
+  2. OpenAI-compatible `/v1/audio/transcriptions` HTTP endpoints restricted to loopback (`localhost` / `127.0.0.1` / `::1`) by default; whether to also allow user-configured external/cloud APIs (requiring explicit privacy, billing, and content-handling opt-in) will undergo a dedicated security and compliance sign-off at Wave 3 kickoff.
 - Preserve strict security separation: MCP tools remain read-only and may never install models, switch ASR engines, or mutate external endpoint URLs or API keys.
 
 ## Considered Options
