@@ -17,13 +17,47 @@ export interface BilibiliCredentials {
   expiresAt: number;
 }
 
+type ConfigFileSignature = Pick<fs.Stats, "mtimeMs" | "size" | "ino" | "ctimeMs">;
+
+type CachedCredentials = {
+  source: "memory" | "env" | "global_config";
+  credentials: BilibiliCredentials;
+};
+
+const COOKIE_VALUE_PATTERN = /^[\x21\x23-\x2B\x2D-\x3A\x3C-\x5B\x5D-\x7E]+$/;
+
+export function isCookieValue(value: unknown): value is string {
+  return typeof value === "string" && COOKIE_VALUE_PATTERN.test(value);
+}
+
+function parseFileCredentials(raw: string): BilibiliCredentials | null {
+  const parsed: unknown = JSON.parse(raw);
+  if (typeof parsed !== "object" || parsed === null) return null;
+  if (
+    !("sessdata" in parsed) || !isCookieValue(parsed.sessdata) ||
+    !("bili_jct" in parsed) || !isCookieValue(parsed.bili_jct) ||
+    !("dedeuserid" in parsed) || !isCookieValue(parsed.dedeuserid) ||
+    !("expiresAt" in parsed) || typeof parsed.expiresAt !== "number" || !Number.isFinite(parsed.expiresAt)
+  ) {
+    return null;
+  }
+  return {
+    sessdata: parsed.sessdata,
+    bili_jct: parsed.bili_jct,
+    dedeuserid: parsed.dedeuserid,
+    expiresAt: parsed.expiresAt,
+  };
+}
+
 /** 全局配置文件路径: ~/.bilibili-mcp/config.json */
 export const GLOBAL_CONFIG_DIR = path.join(os.homedir(), ".bilibili-mcp");
 export const GLOBAL_CONFIG_FILE = path.join(GLOBAL_CONFIG_DIR, "config.json");
 
 export class CredentialManager {
   private static instance: CredentialManager;
-  private credentials: BilibiliCredentials | null = null;
+  private active: CachedCredentials | null = null;
+  private pinnedCredentials: BilibiliCredentials | null = null;
+  private fileCache: { signature: ConfigFileSignature; credentials: BilibiliCredentials | null } | null = null;
 
   private constructor() {}
 
@@ -34,9 +68,6 @@ export class CredentialManager {
     return CredentialManager.instance;
   }
 
-  /**
-   * 从环境变量加载凭证
-   */
   loadFromEnv(): BilibiliCredentials | null {
     const sessdata = process.env.BILIBILI_SESSDATA;
     const bili_jct = process.env.BILIBILI_BILI_JCT;
@@ -46,32 +77,42 @@ export class CredentialManager {
       return null;
     }
 
-    this.credentials = {
+    const cached = this.active?.source === "env" ? this.active.credentials : null;
+    if (cached?.sessdata === sessdata && cached.bili_jct === bili_jct && cached.dedeuserid === dedeuserid) {
+      return cached;
+    }
+
+    return {
       sessdata,
       bili_jct,
       dedeuserid,
-      expiresAt: Date.now() + 30 * 24 * 60 * 60 * 1000, // 30天过期
+      expiresAt: Date.now() + 30 * 24 * 60 * 60 * 1000,
     };
-
-    return this.credentials;
   }
 
-  /**
-   * 从全局配置文件加载凭证 (~/.bilibili-mcp/config.json)
-   */
   loadFromFile(): BilibiliCredentials | null {
     try {
-      if (!fs.existsSync(GLOBAL_CONFIG_FILE)) {
+      const stat = fs.statSync(GLOBAL_CONFIG_FILE);
+      if (!stat.isFile()) {
+        this.fileCache = null;
         return null;
       }
-      const raw = fs.readFileSync(GLOBAL_CONFIG_FILE, "utf-8");
-      const parsed = JSON.parse(raw) as BilibiliCredentials;
-      if (!parsed.sessdata || !parsed.bili_jct || !parsed.dedeuserid) {
-        return null;
+      const { mtimeMs, size, ino, ctimeMs } = stat;
+      const cached = this.fileCache;
+      if (
+        cached &&
+        cached.signature.mtimeMs === mtimeMs &&
+        cached.signature.size === size &&
+        cached.signature.ino === ino &&
+        cached.signature.ctimeMs === ctimeMs
+      ) {
+        return cached.credentials;
       }
-      this.credentials = parsed;
-      return this.credentials;
+      const credentials = parseFileCredentials(fs.readFileSync(GLOBAL_CONFIG_FILE, "utf8"));
+      this.fileCache = { signature: { mtimeMs, size, ino, ctimeMs }, credentials };
+      return credentials;
     } catch {
+      this.fileCache = null;
       return null;
     }
   }
@@ -110,78 +151,57 @@ export class CredentialManager {
     }
   }
 
-  /**
-   * 设置凭证
-   */
   setCredentials(credentials: BilibiliCredentials): void {
-    this.credentials = credentials;
+    this.pinnedCredentials = credentials;
   }
 
-  /**
-   * 获取凭证（优先级：内存 > 环境变量 > 全局配置文件）
-   */
+  private resolveCredentials(): CachedCredentials | null {
+    const env = this.loadFromEnv();
+    if (env) {
+      this.active = { source: "env", credentials: env };
+    } else if (this.pinnedCredentials) {
+      this.active = { source: "memory", credentials: this.pinnedCredentials };
+    } else {
+      const file = this.loadFromFile();
+      this.active = file ? { source: "global_config", credentials: file } : null;
+    }
+    return this.active;
+  }
+
   getCredentials(): BilibiliCredentials | null {
-    if (!this.credentials) {
-      this.loadFromEnv();
-    }
-
-    if (!this.credentials) {
-      this.loadFromFile();
-    }
-
-    if (!this.credentials) {
-      return null;
-    }
-
-    if (this.isExpired()) {
+    const active = this.resolveCredentials();
+    if (!active) return null;
+    if (Date.now() > active.credentials.expiresAt) {
       console.warn("Credentials have expired");
-      this.credentials = null;
+      if (active.source === "memory") this.pinnedCredentials = null;
+      this.active = null;
       return null;
     }
-
-    return this.credentials;
+    return active.credentials;
   }
 
-  /**
-   * 检查凭证是否过期
-   */
   isExpired(): boolean {
-    if (!this.credentials) {
-      return true;
-    }
-    return Date.now() > this.credentials.expiresAt;
+    const credentials = this.resolveCredentials()?.credentials;
+    return !credentials || Date.now() > credentials.expiresAt;
   }
 
-  /**
-   * 检查凭证是否即将过期（7天内）
-   */
   isExpiringSoon(): boolean {
-    if (!this.credentials) {
-      return true;
-    }
+    const credentials = this.resolveCredentials()?.credentials;
     const sevenDays = 7 * 24 * 60 * 60 * 1000;
-    return Date.now() > this.credentials.expiresAt - sevenDays;
+    return !credentials || Date.now() > credentials.expiresAt - sevenDays;
   }
 
-  /**
-   * 刷新凭证过期时间
-   */
   refreshExpiration(): void {
-    if (this.credentials) {
-      this.credentials.expiresAt = Date.now() + 30 * 24 * 60 * 60 * 1000;
+    const credentials = this.resolveCredentials()?.credentials;
+    if (credentials) {
+      credentials.expiresAt = Date.now() + 30 * 24 * 60 * 60 * 1000;
     }
   }
 
   getCredentialSource(): CredentialSource {
-    if (this.hasEnvCredentials()) {
-      return "env";
-    }
-
-    if (this.hasFileCredentials()) {
-      return "global_config";
-    }
-
-    return "none";
+    const source = this.resolveCredentials()?.source;
+    if (source === "memory") return this.loadFromFile() ? "global_config" : "none";
+    return source ?? "none";
   }
 
   /**
@@ -189,55 +209,20 @@ export class CredentialManager {
    * 用于诊断“重新登录后仍使用旧凭证”这类来源冲突。
    */
   getShadowedSources(): Exclude<CredentialSource, "none">[] {
-    const present: Exclude<CredentialSource, "none">[] = [];
-    if (this.hasEnvCredentials()) {
-      present.push("env");
-    }
-    if (this.hasFileCredentials()) {
-      present.push("global_config");
-    }
-    const effective = this.getCredentialSource();
-    if (effective === "none") {
-      return present;
-    }
-    const effectiveIndex = present.indexOf(effective);
-    return effectiveIndex < 0 ? present : present.slice(effectiveIndex + 1);
+    const source = this.resolveCredentials()?.source;
+    return source === "env" && this.loadFromFile()
+      ? ["global_config"]
+      : [];
   }
 
-  private hasEnvCredentials(): boolean {
-    return Boolean(
-      process.env.BILIBILI_SESSDATA &&
-      process.env.BILIBILI_BILI_JCT &&
-      process.env.BILIBILI_DEDEUSERID
-    );
-  }
-
-  private hasFileCredentials(): boolean {
-    if (!fs.existsSync(GLOBAL_CONFIG_FILE)) {
-      return false;
-    }
-    try {
-      const raw = fs.readFileSync(GLOBAL_CONFIG_FILE, "utf-8");
-      const parsed = JSON.parse(raw) as Partial<BilibiliCredentials>;
-      return Boolean(parsed.sessdata && parsed.bili_jct && parsed.dedeuserid);
-    } catch {
-      return false;
-    }
-  }
-
-  /**
-   * 清除凭证
-   */
   clearCredentials(): void {
-    this.credentials = null;
+    this.active = null;
+    this.pinnedCredentials = null;
+    this.fileCache = null;
   }
 
-  /**
-   * 检查是否已登录
-   */
   isLoggedIn(): boolean {
-    const creds = this.getCredentials();
-    return creds !== null && !this.isExpired();
+    return this.getCredentials() !== null;
   }
 
   /**

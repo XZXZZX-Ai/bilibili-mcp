@@ -12,7 +12,7 @@ import {
   setupCredentials,
   type DoctorStatus,
 } from "../src/cli.js";
-import { credentialManager } from "../src/utils/credentials.js";
+import { credentialManager, GLOBAL_CONFIG_FILE } from "../src/utils/credentials.js";
 import { ASR_PINNED_RUNTIME, ASR_PINNED_MODEL, ASR_PINNED_REVISION, ASR_MODEL_SPECS, readAsrState, deriveAsrPaths, type AsrModelKey } from "../src/asr/state.js";
 
 const ENV_KEYS = [
@@ -42,6 +42,28 @@ function restoreEnv(saved: Record<string, string | undefined>) {
 function clearCredentialEnv() {
   for (const key of ENV_KEYS) {
     delete process.env[key];
+  }
+}
+
+function mockDoctorCredentialFile(expiresAt?: number) {
+  const stat = fs.statSync.bind(fs);
+  const read = fs.readFileSync.bind(fs);
+  const fixtureStat = stat(new URL("../package.json", import.meta.url));
+  vi.spyOn(fs, "statSync").mockImplementation((file, options) => {
+    if (file !== GLOBAL_CONFIG_FILE) return stat(file, options);
+    if (expiresAt === undefined) throw new Error("synthetic missing credential file");
+    return fixtureStat;
+  });
+  if (expiresAt !== undefined) {
+    vi.spyOn(fs, "readFileSync").mockImplementation((file, options) => {
+      if (file !== GLOBAL_CONFIG_FILE) return read(file, options);
+      return JSON.stringify({
+        sessdata: "file-sessdata",
+        bili_jct: "file-jct",
+        dedeuserid: "file-uid",
+        expiresAt,
+      });
+    });
   }
 }
 
@@ -95,8 +117,6 @@ describe("CLI help and commands", () => {
 });
 
 describe("config credential replacement", () => {
-  const originalUserProfile = process.env.USERPROFILE;
-  const originalHome = process.env.HOME;
   let tempHome: string;
   let savedExitCode: typeof process.exitCode;
 
@@ -106,35 +126,54 @@ describe("config credential replacement", () => {
     tempHome = fs.mkdtempSync(
       path.join(os.tmpdir(), "bilibili-mcp-cli-config-test-"),
     );
-    process.env.USERPROFILE = tempHome;
-    process.env.HOME = tempHome;
+    vi.spyOn(os, "homedir").mockReturnValue(tempHome);
+    for (const key of ENV_KEYS) vi.stubEnv(key, undefined);
   });
 
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
     vi.resetModules();
-    if (originalUserProfile === undefined) {
-      delete process.env.USERPROFILE;
-    } else {
-      process.env.USERPROFILE = originalUserProfile;
-    }
-    if (originalHome === undefined) {
-      delete process.env.HOME;
-    } else {
-      process.env.HOME = originalHome;
-    }
     process.exitCode = savedExitCode;
     fs.rmSync(tempHome, { recursive: true, force: true });
   });
 
+  it("check recommends QR setup and describes when a client restart is unnecessary", async () => {
+    vi.resetModules();
+    const { createCli } = await import("../src/cli.js");
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    await createCli().parseAsync(["node", "bilibili-mcp", "check"]);
+    const output = log.mock.calls.flat().join("\n");
+    expect(output).toContain("配置状态：未配置");
+    expect(output).toContain("npx -y @xzxzzx/bilibili-mcp@latest setup");
+    expect(output).toMatch(/扫码/);
+    expect(output).toMatch(/无需重启 MCP 客户端.*环境变量/);
+  });
+
+  it("check-update prints the QR setup command and hot-reload guidance", async () => {
+    const fetchMock = vi.fn(async () => Response.json({ version: "9.9.9" }));
+    vi.stubGlobal("fetch", fetchMock);
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+
+    await createCli().parseAsync(["node", "bilibili-mcp", "check-update"]);
+
+    expect(fetchMock).toHaveBeenCalledOnce();
+    const output = log.mock.calls.flat().join("\n");
+    expect(output).toContain("npx -y @xzxzzx/bilibili-mcp@latest setup");
+    expect(output).toMatch(/扫码/);
+    expect(output).toMatch(/无需重启 MCP 客户端.*环境变量/);
+  });
+
   it.each([
-    ["SESSDATA", ["   ", "synthetic-replacement-csrf", "20002"]],
-    ["bili_jct", ["synthetic-replacement-session", "\t", "20002"]],
+    ["SESSDATA is blank", ["   ", "synthetic-replacement-csrf", "20002"]],
+    ["bili_jct is blank", ["synthetic-replacement-session", "\t", "20002"]],
     [
-      "DedeUserID",
+      "DedeUserID is blank",
       ["synthetic-replacement-session", "synthetic-replacement-csrf", "\n"],
     ],
-  ])("keeps existing credentials when %s is blank", async (_field, answers) => {
+    ["SESSDATA has a delimiter", ["synthetic-secret; injected=value", "synthetic-replacement-csrf", "20002"]],
+  ])("keeps existing credentials when %s", async (_case, answers) => {
     vi.resetModules();
     const credentialsModule = await import("../src/utils/credentials.js");
     const cliModule = await import("../src/cli.js");
@@ -153,7 +192,7 @@ describe("config credential replacement", () => {
       askHiddenFn.mockResolvedValueOnce(answer);
     }
     const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
-    vi.spyOn(console, "error").mockImplementation(() => {});
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 
     const result = await cliModule.configureCredentials(askHiddenFn);
 
@@ -166,6 +205,8 @@ describe("config credential replacement", () => {
       existingCredentials,
     );
     expect(logSpy.mock.calls.flat().join("\n")).not.toContain("凭证配置成功");
+    expect(errorSpy.mock.calls.flat().join("\n")).toContain("配置未保存");
+    expect(JSON.stringify([...logSpy.mock.calls, ...errorSpy.mock.calls])).not.toMatch(/synthetic-secret|synthetic-replacement|20002/);
   });
 
   it("trims and persists a complete synthetic credential set in the isolated home", async () => {
@@ -192,7 +233,11 @@ describe("config credential replacement", () => {
       bili_jct: "synthetic-new-csrf",
       dedeuserid: "30003",
     });
-    expect(logSpy.mock.calls.flat().join("\n")).toContain("凭证配置成功");
+    const output = logSpy.mock.calls.flat().join("\n");
+    expect(output).toContain("凭证配置成功");
+    expect(output).toContain("npx -y @xzxzzx/bilibili-mcp@latest setup");
+    expect(output).toMatch(/无需重启 MCP 客户端.*环境变量/);
+    expect(output).not.toMatch(/synthetic-new-session|synthetic-new-csrf|30003/);
   });
 });
 
@@ -204,6 +249,7 @@ describe("buildDoctorStatus", () => {
     clearCredentialEnv();
     credentialManager.clearCredentials();
     vi.spyOn(fs, "existsSync").mockReturnValue(false);
+    mockDoctorCredentialFile();
   });
 
   afterEach(() => {
@@ -253,15 +299,7 @@ describe("buildDoctorStatus", () => {
   });
 
   it("returns locally_ready when file credentials are configured and loadable", () => {
-    vi.spyOn(fs, "existsSync").mockReturnValue(true);
-    vi.spyOn(fs, "readFileSync").mockReturnValue(
-      JSON.stringify({
-        sessdata: "file-sessdata",
-        bili_jct: "file-jct",
-        dedeuserid: "file-uid",
-        expiresAt: Date.now() + 86400000,
-      }),
-    );
+    mockDoctorCredentialFile(Date.now() + 86400000);
 
     const status = buildDoctorStatus();
 
@@ -273,15 +311,7 @@ describe("buildDoctorStatus", () => {
 
   it("returns needs_credentials when file exists but getCredentials returns null (expired)", () => {
     // File exists (source is not "none") but getCredentials returns null due to expiry
-    vi.spyOn(fs, "existsSync").mockReturnValue(true);
-    vi.spyOn(fs, "readFileSync").mockReturnValue(
-      JSON.stringify({
-        sessdata: "old-sessdata",
-        bili_jct: "old-jct",
-        dedeuserid: "old-uid",
-        expiresAt: Date.now() - 86400000, // already expired
-      }),
-    );
+    mockDoctorCredentialFile(Date.now() - 86400000);
 
     const status = buildDoctorStatus();
 
@@ -336,7 +366,7 @@ describe("buildDoctorStatus", () => {
     vi.restoreAllMocks();
     clearCredentialEnv();
     credentialManager.clearCredentials();
-    vi.spyOn(fs, "existsSync").mockReturnValue(false);
+    mockDoctorCredentialFile();
     expect(buildDoctorStatus().credentials.source).toBe("none");
 
     vi.restoreAllMocks();
@@ -351,15 +381,7 @@ describe("buildDoctorStatus", () => {
     vi.restoreAllMocks();
     clearCredentialEnv();
     credentialManager.clearCredentials();
-    vi.spyOn(fs, "existsSync").mockReturnValue(true);
-    vi.spyOn(fs, "readFileSync").mockReturnValue(
-      JSON.stringify({
-        sessdata: "f",
-        bili_jct: "f",
-        dedeuserid: "f",
-        expiresAt: Date.now() + 86400000,
-      }),
-    );
+    mockDoctorCredentialFile(Date.now() + 86400000);
     expect(buildDoctorStatus().credentials.source).toBe("global_config");
   });
 
@@ -368,7 +390,7 @@ describe("buildDoctorStatus", () => {
     process.env.BILIBILI_SESSDATA = "env-val";
     process.env.BILIBILI_BILI_JCT = "env-val";
     process.env.BILIBILI_DEDEUSERID = "env-val";
-    vi.spyOn(fs, "existsSync").mockReturnValue(true);
+    mockDoctorCredentialFile(Date.now() + 86400000);
 
     const status = buildDoctorStatus();
     expect(status.credentials.source).toBe("env");
@@ -379,15 +401,7 @@ describe("buildDoctorStatus", () => {
     process.env.BILIBILI_SESSDATA = "env-val";
     process.env.BILIBILI_BILI_JCT = "env-val";
     process.env.BILIBILI_DEDEUSERID = "env-val";
-    vi.spyOn(fs, "existsSync").mockReturnValue(true);
-    vi.spyOn(fs, "readFileSync").mockReturnValue(
-      JSON.stringify({
-        sessdata: "f",
-        bili_jct: "f",
-        dedeuserid: "f",
-        expiresAt: Date.now() + 86400000,
-      }),
-    );
+    mockDoctorCredentialFile(Date.now() + 86400000);
 
     const status = buildDoctorStatus();
     expect(status.credentials.source).toBe("env");
@@ -400,15 +414,7 @@ describe("buildDoctorStatus", () => {
     vi.restoreAllMocks();
     clearCredentialEnv();
     credentialManager.clearCredentials();
-    vi.spyOn(fs, "existsSync").mockReturnValue(true);
-    vi.spyOn(fs, "readFileSync").mockReturnValue(
-      JSON.stringify({
-        sessdata: "f",
-        bili_jct: "f",
-        dedeuserid: "f",
-        expiresAt: Date.now() + 86400000,
-      }),
-    );
+    mockDoctorCredentialFile(Date.now() + 86400000);
     const status = buildDoctorStatus();
     expect(status.credentials.source).toBe("global_config");
     expect(status.credentials.shadowed_sources).toEqual([]);
@@ -524,6 +530,7 @@ describe("doctor exit codes", () => {
     clearCredentialEnv();
     credentialManager.clearCredentials();
     vi.spyOn(fs, "existsSync").mockReturnValue(false);
+    mockDoctorCredentialFile();
   });
 
   afterEach(() => {
@@ -1101,6 +1108,7 @@ describe("buildDoctorStatus Phase 2 model field", () => {
     clearCredentialEnv();
     credentialManager.clearCredentials();
     vi.spyOn(fs, "existsSync").mockReturnValue(false);
+    mockDoctorCredentialFile();
   });
 
   afterEach(() => {
@@ -1194,6 +1202,7 @@ describe("buildDoctorStatus ASR Execution Profile", () => {
     clearCredentialEnv();
     credentialManager.clearCredentials();
     vi.spyOn(fs, "existsSync").mockReturnValue(false);
+    mockDoctorCredentialFile();
   });
 
   afterEach(() => {

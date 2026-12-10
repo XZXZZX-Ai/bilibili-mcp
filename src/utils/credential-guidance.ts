@@ -27,15 +27,28 @@ export interface CredentialStatus {
   security_notes_zh: string[];
 }
 
+export const CREDENTIAL_SETUP_COMMAND = "npx -y @xzxzzx/bilibili-mcp@latest setup";
+const credentialCheckCommand = "npx -y @xzxzzx/bilibili-mcp@latest check";
+export const CREDENTIAL_SETUP_EN = "Scan the QR code with the Bilibili app, or use the manual Cookie option.";
+export const CREDENTIAL_SETUP_ZH = "推荐用哔哩哔哩 App 扫码，也可以手动输入 Cookie。";
+export const CREDENTIAL_RELOAD_EN = "Credentials saved to the local global_config take effect automatically without restarting the MCP client, unless environment variables override them.";
+export const CREDENTIAL_RELOAD_ZH = "保存在本机 global_config 的凭据会自动生效，无需重启 MCP 客户端，除非被环境变量覆盖。";
+export const CREDENTIAL_EXPIRED_EN = "Current Bilibili credentials are expired or not logged in.";
+export const CREDENTIAL_EXPIRED_RECOVERY_EN = `Run ${CREDENTIAL_SETUP_COMMAND}. ${CREDENTIAL_SETUP_EN} ${CREDENTIAL_RELOAD_EN} If you use environment variables, update them. Then run ${credentialCheckCommand}.`;
+
 const credentialNextStepsEn = [
-  "Run: npx -y @xzxzzx/bilibili-mcp@latest config",
-  "Then run: npx -y @xzxzzx/bilibili-mcp@latest check",
+  `Run: ${CREDENTIAL_SETUP_COMMAND}`,
+  CREDENTIAL_SETUP_EN,
+  CREDENTIAL_RELOAD_EN,
+  `Then run: ${credentialCheckCommand}`,
   "Do not paste Cookie values into MCP client config files.",
 ];
 
 const credentialNextStepsZh = [
-  "运行：npx -y @xzxzzx/bilibili-mcp@latest config",
-  "然后运行：npx -y @xzxzzx/bilibili-mcp@latest check",
+  `运行：${CREDENTIAL_SETUP_COMMAND}`,
+  CREDENTIAL_SETUP_ZH,
+  CREDENTIAL_RELOAD_ZH,
+  `然后运行：${credentialCheckCommand}`,
   "不要把 Cookie 值粘贴到 MCP 客户端配置文件中。",
 ];
 
@@ -55,16 +68,11 @@ export function buildCredentialSetupInstructions(): CredentialSetupInstructions 
   return {
     title: "Bilibili credential setup",
     title_zh: "Bilibili 凭证配置",
-    summary:
-      "For reliable Bilibili subtitles, transcripts, and comments, configure Cookies outside the MCP client config.",
-    summary_zh:
-      "为了稳定获取 Bilibili 字幕、转录和评论，请在 MCP 客户端配置之外配置 Cookie。",
-    recommended_commands: [
-      "npx -y @xzxzzx/bilibili-mcp@latest config",
-      "npx -y @xzxzzx/bilibili-mcp@latest check",
-    ],
+    summary: `Run setup to sign in for Bilibili subtitles, transcripts, and comments. ${CREDENTIAL_SETUP_EN} ${CREDENTIAL_RELOAD_EN}`,
+    summary_zh: `运行 setup 登录，以便获取 Bilibili 字幕、转录和评论。${CREDENTIAL_SETUP_ZH}${CREDENTIAL_RELOAD_ZH}`,
+    recommended_commands: [CREDENTIAL_SETUP_COMMAND, credentialCheckCommand],
     global_install_commands: [
-      "bilibili-mcp config",
+      "bilibili-mcp setup",
       "bilibili-mcp check",
     ],
     required_cookie_fields: ["SESSDATA", "bili_jct", "DedeUserID"],

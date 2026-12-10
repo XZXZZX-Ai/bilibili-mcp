@@ -253,6 +253,47 @@ describe("checkLoginStatus", () => {
   });
 });
 
+describe("expired credential guidance", () => {
+  it.each(["plain", "WBI"])("recommends QR setup on a %s -101 response without leaking Cookie values", async (route) => {
+    const { fetchWithWBI, fetchWithoutWBI } = await import("../src/bilibili/http.js");
+    const fetchMock = vi.fn<typeof fetch>();
+    if (route === "WBI") {
+      fetchMock.mockResolvedValueOnce(Response.json({
+        code: 0,
+        data: {
+          wbi_img: {
+            img_url: "https://i0.hdslb.com/bfs/wbi/01234567890123456789012345678901.png",
+            sub_url: "https://i0.hdslb.com/bfs/wbi/abcdefghijklmnopqrstuvwxabcdefgh.png",
+          },
+        },
+      }));
+    }
+    const cookie = "SESSDATA=synthetic-expired-session; bili_jct=synthetic-expired-csrf; DedeUserID=900001234";
+    fetchMock.mockResolvedValueOnce(Response.json({ code: -101, message: cookie }));
+    vi.stubGlobal("fetch", fetchMock);
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const request = route === "WBI"
+        ? fetchWithWBI("/x/web-interface/view", {}, { Cookie: cookie })
+        : fetchWithoutWBI("/x/web-interface/view", {}, { Cookie: cookie });
+      const outcome = request.catch((error: unknown) => error);
+      await vi.runAllTimersAsync();
+      const error = await outcome;
+      expect(error).toMatchObject({
+        code: "COOKIE_EXPIRED",
+        message: expect.stringMatching(/@latest setup.*QR code.*without restarting the MCP client.*environment variables/i),
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(route === "WBI" ? 2 : 1);
+      expect(log).toHaveBeenCalledWith(expect.stringContaining("Bilibili credentials appear expired"));
+      const output = `${String(error)} ${JSON.stringify(error)} ${JSON.stringify(log.mock.calls)}`;
+      expect(output).not.toMatch(/synthetic-expired-session|synthetic-expired-csrf|900001234/);
+    } finally {
+      log.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
 describe("Bilibili redirect policy", () => {
   it("uses manual redirect mode and rejects a plain API redirect without a second request", async () => {
     const { fetchWithoutWBI } = await import("../src/bilibili/http.js");

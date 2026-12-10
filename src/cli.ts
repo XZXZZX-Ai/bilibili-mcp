@@ -5,7 +5,12 @@ import { Command } from "commander";
 import os from "os";
 import { fileURLToPath } from "url";
 import { server } from "./server.js";
-import { credentialManager } from "./utils/credentials.js";
+import { credentialManager, isCookieValue } from "./utils/credentials.js";
+import {
+  CREDENTIAL_RELOAD_ZH,
+  CREDENTIAL_SETUP_COMMAND,
+  CREDENTIAL_SETUP_ZH,
+} from "./utils/credential-guidance.js";
 import { checkLoginStatus } from "./bilibili/http.js";
 import { loginWithQr, QrLoginError } from "./bilibili/qr-login.js";
 import { BilibiliAPIError } from "./utils/errors.js";
@@ -209,19 +214,19 @@ async function startServer() {
   console.error("Bilibili MCP server running on stdio");
 }
 
-// Configure credentials
 export async function configureCredentials(
   askHiddenFn: (question: string) => Promise<string> = askHidden,
 ): Promise<boolean> {
   console.log("请输入您的 Bilibili 凭证信息（可从浏览器开发者工具中获取）：");
+  console.log(`也可以通过 ${CREDENTIAL_SETUP_COMMAND} 扫码登录（推荐）。`);
   console.log("输入内容不会在终端回显。");
 
   const sessdata = (await askHiddenFn("SESSDATA: ")).trim();
   const bili_jct = (await askHiddenFn("bili_jct: ")).trim();
   const dedeuserid = (await askHiddenFn("DedeUserID: ")).trim();
 
-  if (!sessdata || !bili_jct || !dedeuserid) {
-    console.error("配置未保存：SESSDATA、bili_jct 和 DedeUserID 均不能为空；已有凭证保持不变。");
+  if (!isCookieValue(sessdata) || !isCookieValue(bili_jct) || !isCookieValue(dedeuserid)) {
+    console.error("配置未保存：SESSDATA、bili_jct 和 DedeUserID 必须是有效的 Cookie 字段值。已有凭据保留。");
     process.exitCode = 1;
     return false;
   }
@@ -243,8 +248,7 @@ export async function configureCredentials(
     console.log("✅ 凭证配置成功，已永久保存至：");
     console.log(`   ${GLOBAL_CONFIG_FILE}`);
     console.log("");
-    console.log("下次启动 MCP 服务器时将自动加载此凭证，无需重新配置。");
-    console.log("⚠️  如需更新凭证，请重新运行 bilibili-mcp config");
+    console.log(CREDENTIAL_RELOAD_ZH);
     return true;
   } catch (error) {
     console.error("配置失败：", redactSecrets(error));
@@ -261,14 +265,15 @@ function checkConfig() {
     console.log("凭证已加载。不会显示任何 Cookie 字段值。");
     if (credentialManager.isExpiringSoon()) {
       console.warn("警告：凭证将在7天内过期");
+      console.log(`推荐扫码更新凭据：${CREDENTIAL_SETUP_COMMAND}`);
+      console.log(CREDENTIAL_RELOAD_ZH);
     }
   } else {
     console.log("配置状态：未配置");
     console.log("");
-    console.log("请使用以下方法之一配置凭证：");
-    console.log("1. bilibili-mcp setup");
-    console.log("2. 设置环境变量");
-    console.log("3. 创建 .env 文件");
+    console.log(`运行 ${CREDENTIAL_SETUP_COMMAND}。${CREDENTIAL_SETUP_ZH}`);
+    console.log(CREDENTIAL_RELOAD_ZH);
+    console.log("也可以通过环境变量或 .env 文件提供凭据。");
   }
 }
 
@@ -298,8 +303,9 @@ async function checkUpdate() {
   console.log("");
   console.log("Manual update commands:");
   console.log(`  ${result.update_commands.global_update}`);
-  console.log(`  ${result.update_commands.npx_config}`);
+  console.log(`  ${result.update_commands.npx_setup}（${CREDENTIAL_SETUP_ZH}）`);
   console.log(`  ${result.update_commands.npx_check}`);
+  console.log(CREDENTIAL_RELOAD_ZH);
 }
 
 export interface DoctorStatus {
@@ -544,6 +550,7 @@ export async function setupAuthentication(
         console.log(envOverrides
           ? "登录凭证已验证并保存；当前仍使用环境变量凭证。"
           : "登录完成，凭证已验证并保存。");
+        console.log(CREDENTIAL_RELOAD_ZH);
         return true;
       } catch (error) {
         throwIfAborted(signal);
@@ -738,7 +745,7 @@ export function createCli() {
 
   cli
     .command("config")
-    .description("配置 Bilibili 凭证信息")
+    .description("手动配置 Bilibili 凭证（推荐用 setup 扫码登录）")
     .action(async () => {
       await configureCredentials();
     });

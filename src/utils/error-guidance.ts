@@ -11,9 +11,9 @@ import {
   ValidationError,
 } from "./errors.js";
 import {
-  buildCredentialNextSteps,
   buildCredentialNextStepsEn,
   buildCredentialNextStepsZh,
+  CREDENTIAL_EXPIRED_EN,
 } from "./credential-guidance.js";
 import { boundedRemoteText } from "./bounded-text.js";
 import { redactSecrets } from "./logger.js";
@@ -105,12 +105,12 @@ export function buildStructuredErrorPayload(
   }
 
   if (error instanceof BilibiliAPIError && error.code === "COOKIE_EXPIRED") {
+    const messageEn = `${CREDENTIAL_EXPIRED_EN} Sign in again using the QR code in setup.`;
     return withCompatibilityNextSteps({
       error: true,
-      message: "Current Bilibili credentials are expired or not logged in.",
-      message_en:
-        "Current Bilibili credentials are expired or not logged in.",
-      message_zh: "当前 Bilibili 凭据已过期或未登录。",
+      message: messageEn,
+      message_en: messageEn,
+      message_zh: "当前 Bilibili 凭据已过期或未登录，请运行 setup 扫码登录。",
       code: "COOKIE_EXPIRED",
       category: "credentials",
       retryable: false,
@@ -138,12 +138,12 @@ export function buildStructuredErrorPayload(
       retryable: false,
       user_action_required: true,
       next_steps_en: [
-        "If you expected subtitles, configure Bilibili Cookies.",
-        ...buildCredentialNextSteps(),
+        "If you expected subtitles, sign in to Bilibili.",
+        ...buildCredentialNextStepsEn(),
         fallbackStepEn,
       ],
       next_steps_zh: [
-        "如果你预期该视频应该有字幕，请先配置 Bilibili Cookie。",
+        "如果你预期该视频应该有字幕，请先登录 Bilibili。",
         ...buildCredentialNextStepsZh(),
         fallbackStepZh,
       ],

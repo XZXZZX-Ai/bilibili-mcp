@@ -34,6 +34,9 @@ function getFetchCalls(fetchMock: ReturnType<typeof vi.fn>): FetchCall[] {
 }
 
 beforeEach(() => {
+  vi.stubEnv("BILIBILI_SESSDATA", undefined);
+  vi.stubEnv("BILIBILI_BILI_JCT", undefined);
+  vi.stubEnv("BILIBILI_DEDEUSERID", undefined);
   credentialManager.setCredentials({
     sessdata: "test-sessdata",
     bili_jct: "test-bili-jct",
@@ -44,6 +47,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   credentialManager.clearCredentials();
 });
 

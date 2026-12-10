@@ -9,10 +9,15 @@ function jsonResponse(payload: unknown): Response {
 
 beforeEach(() => {
   vi.resetModules();
+  vi.stubEnv("BILIBILI_SESSDATA", undefined);
+  vi.stubEnv("BILIBILI_BILI_JCT", undefined);
+  vi.stubEnv("BILIBILI_DEDEUSERID", undefined);
 });
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
 });
 
 describe("subtitle fallback eligibility", () => {
@@ -65,6 +70,8 @@ describe("subtitle fallback eligibility", () => {
       );
       credentialManager.setCredentials({
         sessdata: "synthetic",
+        bili_jct: "synthetic-csrf",
+        dedeuserid: "10001",
         expiresAt: Date.now() + 60_000,
       });
 

@@ -1,3 +1,4 @@
+import { CREDENTIAL_EXPIRED_EN, CREDENTIAL_EXPIRED_RECOVERY_EN } from "../utils/credential-guidance.js";
 import { credentialManager } from "../utils/credentials.js";
 import {
   BilibiliAPIError,
@@ -38,7 +39,7 @@ type UnknownRecord = Record<string, unknown>;
 
 function createCredentialError(): BilibiliAPIError {
   return new BilibiliAPIError(
-    'Current Bilibili credentials are expired or not logged in. Run "npx -y @xzxzzx/bilibili-mcp@latest config", then "npx -y @xzxzzx/bilibili-mcp@latest check", or update environment variables.',
+    `${CREDENTIAL_EXPIRED_EN} ${CREDENTIAL_EXPIRED_RECOVERY_EN}`,
     "COOKIE_EXPIRED",
   );
 }

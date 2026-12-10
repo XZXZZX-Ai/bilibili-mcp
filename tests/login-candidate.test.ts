@@ -12,6 +12,9 @@ const existing = { ...candidate, sessdata: "synthetic-old-session", dedeuserid: 
 beforeEach(() => {
   vi.resetModules();
   vi.stubEnv("BILIBILI_RATE_LIMIT_MS", "1");
+  vi.stubEnv("BILIBILI_SESSDATA", undefined);
+  vi.stubEnv("BILIBILI_BILI_JCT", undefined);
+  vi.stubEnv("BILIBILI_DEDEUSERID", undefined);
 });
 
 afterEach(() => {
@@ -104,6 +107,8 @@ describe("candidate login verification", () => {
     vi.stubEnv("BILIBILI_SESSDATA", "synthetic-env-session");
     vi.stubEnv("BILIBILI_BILI_JCT", "synthetic-env-csrf");
     vi.stubEnv("BILIBILI_DEDEUSERID", "30003");
+    const effective = credentialManager.getCredentials();
+    expect(effective?.sessdata).toBe("synthetic-env-session");
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(JSON.stringify({ code: 0, data: { isLogin: true, mid: 20002 } })),
     );
@@ -115,6 +120,8 @@ describe("candidate login verification", () => {
     expect(headers.get("Cookie")).toBe(
       "SESSDATA=synthetic-new-session; bili_jct=synthetic-new-csrf; DedeUserID=20002",
     );
+    expect(credentialManager.getCredentials()).toEqual(effective);
+    vi.stubEnv("BILIBILI_SESSDATA", undefined);
     expect(credentialManager.getCredentials()).toEqual(existing);
   });
 });

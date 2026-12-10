@@ -1,11 +1,15 @@
 import fs from "fs";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { getMcpHandler } from "./helpers/mcp.js";
-import { credentialManager } from "../src/utils/credentials.js";
+import { credentialManager, GLOBAL_CONFIG_FILE } from "../src/utils/credentials.js";
 
 function hideGlobalCredentialConfig() {
-  vi.spyOn(fs, "existsSync").mockReturnValue(false);
+  const stat = fs.statSync.bind(fs);
+  vi.spyOn(fs, "statSync").mockImplementation((file, options) => {
+    if (file === GLOBAL_CONFIG_FILE) throw new Error("synthetic missing credential file");
+    return stat(file, options);
+  });
 }
 
 function getCallToolHandler() {
@@ -34,12 +38,16 @@ async function callTool(name: string) {
 }
 
 describe("credential MCP tools", () => {
+  beforeEach(() => {
+    vi.stubEnv("BILIBILI_SESSDATA", undefined);
+    vi.stubEnv("BILIBILI_BILI_JCT", undefined);
+    vi.stubEnv("BILIBILI_DEDEUSERID", undefined);
+  });
+
   afterEach(() => {
     vi.restoreAllMocks();
     credentialManager.clearCredentials();
-    delete process.env.BILIBILI_SESSDATA;
-    delete process.env.BILIBILI_BILI_JCT;
-    delete process.env.BILIBILI_DEDEUSERID;
+    vi.unstubAllEnvs();
   });
 
   it("returns setup instructions as JSON text", async () => {
@@ -48,8 +56,9 @@ describe("credential MCP tools", () => {
 
     expect(response.isError).toBeUndefined();
     expect(payload.recommended_commands).toContain(
-      "npx -y @xzxzzx/bilibili-mcp@latest config",
+      "npx -y @xzxzzx/bilibili-mcp@latest setup",
     );
+    expect(payload.summary).toMatch(/without restarting the MCP client.*environment variables/i);
     expect(payload.security_notes_en.join(" ")).toContain(
       "Do not paste Cookie values",
     );
@@ -70,11 +79,11 @@ describe("credential MCP tools", () => {
     expect(payload.source).toBe("none");
     expect(payload.logged_in).toBe(false);
     expect(payload.next_steps).toContain(
-      "Run: npx -y @xzxzzx/bilibili-mcp@latest config",
+      "Run: npx -y @xzxzzx/bilibili-mcp@latest setup",
     );
     expect(payload.next_steps_en).toEqual(payload.next_steps);
     expect(payload.next_steps_zh).toContain(
-      "运行：npx -y @xzxzzx/bilibili-mcp@latest config",
+      "运行：npx -y @xzxzzx/bilibili-mcp@latest setup",
     );
   });
 });
@@ -85,7 +94,7 @@ describe("credential next_steps in error payloads", () => {
     const payload = JSON.parse(response.content[0].text);
 
     expect(payload.recommended_commands).toEqual([
-      "npx -y @xzxzzx/bilibili-mcp@latest config",
+      "npx -y @xzxzzx/bilibili-mcp@latest setup",
       "npx -y @xzxzzx/bilibili-mcp@latest check",
     ]);
     expect(payload.security_notes_zh).toContain(
@@ -97,6 +106,7 @@ describe("credential next_steps in error payloads", () => {
 describe("package update MCP tool", () => {
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   it("returns safe @latest update guidance", async () => {
@@ -122,6 +132,10 @@ describe("package update MCP tool", () => {
     ]);
     expect(payload.notes_en.join(" ")).toContain("Use the @latest MCP config");
     expect(payload.notes_zh.join(" ")).toContain("建议在 MCP 配置中使用 @latest");
+    expect(payload.update_commands).toMatchObject({
+      npx_config: "npx -y @xzxzzx/bilibili-mcp@latest config",
+      npx_setup: "npx -y @xzxzzx/bilibili-mcp@latest setup",
+    });
     expect(JSON.stringify(payload)).not.toContain("SESSDATA=");
   });
 });

@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { getMcpHandler } from "./helpers/mcp.js";
 
@@ -100,9 +100,12 @@ function expectStructuredError(
 }
 
 describe("generic MCP error credential next_steps", () => {
+  afterEach(() => vi.restoreAllMocks());
+
   it("adds code and next_steps when a content tool throws COOKIE_EXPIRED", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
     mockGetVideoInfoWithSubtitle.mockRejectedValueOnce(
-      new BilibiliAPIError("Cookie expired", "COOKIE_EXPIRED"),
+      new BilibiliAPIError("SESSDATA=synthetic-expired-session", "COOKIE_EXPIRED"),
     );
 
     const handler = getCallToolHandler();
@@ -123,12 +126,17 @@ describe("generic MCP error credential next_steps", () => {
       userActionRequired: true,
     });
     expect(payload.next_steps).toContain(
-      "Run: npx -y @xzxzzx/bilibili-mcp@latest config",
+      "Run: npx -y @xzxzzx/bilibili-mcp@latest setup",
     );
     expect(payload.next_steps_en).toEqual(payload.next_steps);
     expect(payload.next_steps_zh.join(" ")).toContain(
-      "npx -y @xzxzzx/bilibili-mcp@latest config",
+      "npx -y @xzxzzx/bilibili-mcp@latest setup",
     );
+    expect(payload.message_en).toContain("QR code");
+    expect(payload.next_steps_en.join(" ")).toMatch(/without restarting the MCP client.*environment variables/i);
+    expect(response.content[0].text).not.toContain("synthetic-expired-session");
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("SESSDATA=***"));
+    expect(JSON.stringify(log.mock.calls)).not.toContain("synthetic-expired-session");
   });
 
   it("returns safe credential recovery guidance for authenticated search", async () => {
@@ -155,7 +163,7 @@ describe("generic MCP error credential next_steps", () => {
       userActionRequired: true,
     });
     expect(payload.next_steps_en.join(" ")).toContain(
-      "npx -y @xzxzzx/bilibili-mcp@latest config",
+      "npx -y @xzxzzx/bilibili-mcp@latest setup",
     );
     expect(JSON.stringify(payload)).not.toContain("configured");
   });
@@ -184,7 +192,7 @@ describe("generic MCP error credential next_steps", () => {
       userActionRequired: true,
     });
     expect(payload.next_steps_en.join(" ")).toContain(
-      "npx -y @xzxzzx/bilibili-mcp@latest config",
+      "npx -y @xzxzzx/bilibili-mcp@latest setup",
     );
     expect(JSON.stringify(payload)).not.toContain("configured");
   });
@@ -238,7 +246,7 @@ describe("generic MCP error credential next_steps", () => {
       userActionRequired: true,
     });
     expect(payload.next_steps_en.join(" ")).toContain(
-      "npx -y @xzxzzx/bilibili-mcp@latest config",
+      "npx -y @xzxzzx/bilibili-mcp@latest setup",
     );
     expect(JSON.stringify(payload)).not.toMatch(/SESSDATA|bili_jct|DedeUserID/i);
   });
@@ -267,7 +275,7 @@ describe("generic MCP error credential next_steps", () => {
       userActionRequired: true,
     });
     expect(payload.next_steps_en.join(" ")).toContain(
-      "npx -y @xzxzzx/bilibili-mcp@latest config",
+      "npx -y @xzxzzx/bilibili-mcp@latest setup",
     );
     expect(JSON.stringify(payload)).not.toMatch(/SESSDATA|bili_jct|DedeUserID/i);
   });
@@ -320,6 +328,7 @@ describe("generic MCP error credential next_steps", () => {
       retryable: false,
       userActionRequired: true,
     });
+    expect(payload.next_steps_en).toContain("Run: npx -y @xzxzzx/bilibili-mcp@latest setup");
     expect(payload.next_steps_en.join(" ")).toContain(
       "fallback_to_description: true",
     );

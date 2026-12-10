@@ -1,5 +1,5 @@
 import fs from "fs";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   buildCredentialSetupInstructions,
@@ -9,29 +9,29 @@ import {
   hasSecretLikeValue,
   buildCredentialStatus,
 } from "../src/utils/credential-guidance.js";
-import { credentialManager } from "../src/utils/credentials.js";
+import { credentialManager, GLOBAL_CONFIG_FILE } from "../src/utils/credentials.js";
 
 function hideGlobalCredentialConfig() {
-  vi.spyOn(fs, "existsSync").mockReturnValue(false);
+  const stat = fs.statSync.bind(fs);
+  vi.spyOn(fs, "statSync").mockImplementation((file, options) => {
+    if (file === GLOBAL_CONFIG_FILE) throw new Error("synthetic missing credential file");
+    return stat(file, options);
+  });
 }
 
 describe("credential guidance", () => {
-  afterEach(() => {
-    vi.restoreAllMocks();
-    credentialManager.clearCredentials();
-    delete process.env.BILIBILI_SESSDATA;
-    delete process.env.BILIBILI_BILI_JCT;
-    delete process.env.BILIBILI_DEDEUSERID;
-  });
-
   it("returns actionable setup commands for agent installers", () => {
     const result = buildCredentialSetupInstructions();
 
     expect(result.title).toBe("Bilibili credential setup");
     expect(result.title_zh).toBe("Bilibili 凭证配置");
-    expect(result.recommended_commands).toContain(
-      "npx -y @xzxzzx/bilibili-mcp@latest config",
+    expect(result.recommended_commands[0]).toBe(
+      "npx -y @xzxzzx/bilibili-mcp@latest setup",
     );
+    expect(result.global_install_commands).toEqual(["bilibili-mcp setup", "bilibili-mcp check"]);
+    expect(result.summary).toMatch(/QR code.*manual Cookie/i);
+    expect(result.summary).toMatch(/without restarting the MCP client.*environment variables/i);
+    expect(result.summary_zh).toMatch(/扫码.*手动.*无需重启 MCP 客户端.*环境变量/);
     expect(result.recommended_commands).toContain(
       "npx -y @xzxzzx/bilibili-mcp@latest check",
     );
@@ -52,17 +52,12 @@ describe("credential guidance", () => {
   });
 
   it("returns reusable next steps for credential errors", () => {
-    expect(buildCredentialNextSteps()).toEqual([
-      "Run: npx -y @xzxzzx/bilibili-mcp@latest config",
-      "Then run: npx -y @xzxzzx/bilibili-mcp@latest check",
-      "Do not paste Cookie values into MCP client config files.",
-    ]);
+    expect(buildCredentialNextSteps()[0]).toContain("npx -y @xzxzzx/bilibili-mcp@latest setup");
+    expect(buildCredentialNextSteps().join(" ")).toMatch(/QR code.*without restarting the MCP client.*environment variables/i);
+    expect(buildCredentialNextSteps()).toContain("Then run: npx -y @xzxzzx/bilibili-mcp@latest check");
     expect(buildCredentialNextStepsEn()).toEqual(buildCredentialNextSteps());
-    expect(buildCredentialNextStepsZh()).toEqual([
-      "运行：npx -y @xzxzzx/bilibili-mcp@latest config",
-      "然后运行：npx -y @xzxzzx/bilibili-mcp@latest check",
-      "不要把 Cookie 值粘贴到 MCP 客户端配置文件中。",
-    ]);
+    expect(buildCredentialNextStepsZh()[0]).toContain("npx -y @xzxzzx/bilibili-mcp@latest setup");
+    expect(buildCredentialNextStepsZh().join(" ")).toMatch(/扫码.*无需重启 MCP 客户端.*环境变量/);
   });
 
   it("does not include secret-looking Cookie values", () => {
@@ -76,11 +71,16 @@ describe("credential guidance", () => {
 });
 
 describe("credential status", () => {
+  beforeEach(() => {
+    vi.stubEnv("BILIBILI_SESSDATA", undefined);
+    vi.stubEnv("BILIBILI_BILI_JCT", undefined);
+    vi.stubEnv("BILIBILI_DEDEUSERID", undefined);
+  });
+
   afterEach(() => {
+    vi.restoreAllMocks();
     credentialManager.clearCredentials();
-    delete process.env.BILIBILI_SESSDATA;
-    delete process.env.BILIBILI_BILI_JCT;
-    delete process.env.BILIBILI_DEDEUSERID;
+    vi.unstubAllEnvs();
   });
 
   it("reports none when no credentials are configured", async () => {
@@ -92,11 +92,11 @@ describe("credential status", () => {
     expect(result.source).toBe("none");
     expect(result.logged_in).toBe(false);
     expect(result.next_steps).toContain(
-      "Run: npx -y @xzxzzx/bilibili-mcp@latest config",
+      "Run: npx -y @xzxzzx/bilibili-mcp@latest setup",
     );
     expect(result.next_steps_en).toEqual(result.next_steps);
     expect(result.next_steps_zh).toContain(
-      "运行：npx -y @xzxzzx/bilibili-mcp@latest config",
+      "运行：npx -y @xzxzzx/bilibili-mcp@latest setup",
     );
     expect(result.security_notes_zh).toContain(
       "此响应永远不会包含原始 Cookie 值。",

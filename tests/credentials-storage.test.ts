@@ -14,8 +14,111 @@ let home: string;
 
 beforeEach(() => {
   vi.resetModules();
+  vi.stubEnv("BILIBILI_SESSDATA", undefined);
+  vi.stubEnv("BILIBILI_BILI_JCT", undefined);
+  vi.stubEnv("BILIBILI_DEDEUSERID", undefined);
   home = fs.mkdtempSync(path.join(os.tmpdir(), "bilibili-credential-storage-"));
   vi.spyOn(os, "homedir").mockReturnValue(home);
+});
+
+describe("global_config hot reload", () => {
+  it("detects creation, consecutive atomic replacements and deletion in one process", async () => {
+    const { credentialManager: manager, GLOBAL_CONFIG_FILE } = await import("../src/utils/credentials.js");
+    expect(manager.getCredentials()).toBeNull();
+    expect(manager.getCredentialSource()).toBe("none");
+
+    manager.saveToFile(original);
+    const fixedTime = new Date("2026-01-01T00:00:00Z");
+    fs.utimesSync(GLOBAL_CONFIG_FILE, fixedTime, fixedTime);
+    expect(manager.getCredentialSource()).toBe("global_config");
+    expect(manager.getCredentials()).toEqual(original);
+
+    const sameSize = { ...original, dedeuserid: replacement.dedeuserid };
+    const previous = fs.statSync(GLOBAL_CONFIG_FILE);
+    const staged = `${GLOBAL_CONFIG_FILE}.staged`;
+    fs.writeFileSync(staged, JSON.stringify(sameSize, null, 2));
+    fs.utimesSync(staged, fixedTime, fixedTime);
+    expect(fs.statSync(staged)).toMatchObject({ size: previous.size, mtimeMs: previous.mtimeMs });
+    fs.renameSync(staged, GLOBAL_CONFIG_FILE);
+    expect(manager.getCredentials()).toEqual(sameSize);
+
+    manager.saveToFile(replacement);
+    expect(manager.getCredentials()).toEqual(replacement);
+    fs.unlinkSync(GLOBAL_CONFIG_FILE);
+    expect(manager.getCredentialSource()).toBe("none");
+    expect(manager.getCredentials()).toBeNull();
+    expect(manager.getShadowedSources()).toEqual([]);
+  });
+
+  it.each([
+    ["invalid JSON", '{"sessdata":"synthetic-invalid-session"'],
+    ["missing fields", '{"sessdata":"synthetic-invalid-session"}'],
+    ["missing expiry", JSON.stringify({ sessdata: original.sessdata, bili_jct: original.bili_jct, dedeuserid: original.dedeuserid })],
+    ["invalid field types", JSON.stringify({ ...original, sessdata: 123 })],
+    ["blank Cookie field", JSON.stringify({ ...original, sessdata: " " })],
+    ["Cookie delimiters", JSON.stringify({ ...original, bili_jct: "synthetic-csrf; injected=value" })],
+  ])("fails closed on %s and reloads a subsequent valid save", async (_case, bytes) => {
+    const { credentialManager: manager, GLOBAL_CONFIG_FILE } = await import("../src/utils/credentials.js");
+    manager.saveToFile(original);
+    expect(manager.getCredentials()).toEqual(original);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    fs.writeFileSync(GLOBAL_CONFIG_FILE, bytes);
+    expect(manager.getCredentials()).toBeNull();
+    expect(manager.getCredentialSource()).toBe("none");
+    expect(manager.getAuthHeaders()).toEqual({});
+    expect(warn).not.toHaveBeenCalled();
+    expect(error).not.toHaveBeenCalled();
+
+    manager.saveToFile(replacement);
+    expect(manager.getCredentials()).toEqual(replacement);
+  });
+
+  it("drops cached credentials after a read failure and retries when access returns", async () => {
+    const { credentialManager: manager, GLOBAL_CONFIG_FILE } = await import("../src/utils/credentials.js");
+    manager.saveToFile(original);
+    expect(manager.getCredentials()).toEqual(original);
+    manager.saveToFile(replacement);
+    const read = fs.readFileSync.bind(fs);
+    const spy = vi.spyOn(fs, "readFileSync").mockImplementation((file, options) => {
+      if (file === GLOBAL_CONFIG_FILE) throw new Error("synthetic read denial");
+      return read(file, options);
+    });
+
+    expect(manager.getCredentials()).toBeNull();
+    expect(manager.getCredentialSource()).toBe("none");
+    spy.mockRestore();
+    expect(manager.getCredentials()).toEqual(replacement);
+  });
+
+  it("always prefers env and restores the explicit pin before falling back to disk", async () => {
+    const { credentialManager: manager, GLOBAL_CONFIG_FILE } = await import("../src/utils/credentials.js");
+    manager.setCredentials(original);
+    vi.stubEnv("BILIBILI_SESSDATA", "synthetic-env-session");
+    vi.stubEnv("BILIBILI_BILI_JCT", "synthetic-env-csrf");
+    vi.stubEnv("BILIBILI_DEDEUSERID", "30003");
+    expect(manager.getCredentials()?.sessdata).toBe("synthetic-env-session");
+    expect(manager.getCredentialSource()).toBe("env");
+    expect(manager.getShadowedSources()).toEqual([]);
+
+    manager.saveToFile(original);
+    expect(manager.getShadowedSources()).toEqual(["global_config"]);
+    manager.saveToFile(replacement);
+    expect(manager.getCredentials()?.sessdata).toBe("synthetic-env-session");
+    fs.writeFileSync(GLOBAL_CONFIG_FILE, "{invalid JSON}");
+    expect(manager.getShadowedSources()).toEqual([]);
+    expect(manager.getCredentials()?.sessdata).toBe("synthetic-env-session");
+    fs.unlinkSync(GLOBAL_CONFIG_FILE);
+    expect(manager.getShadowedSources()).toEqual([]);
+    manager.saveToFile(replacement);
+
+    vi.stubEnv("BILIBILI_SESSDATA", undefined);
+    expect(manager.getCredentials()).toEqual(original);
+    expect(manager.getShadowedSources()).toEqual([]);
+    manager.clearCredentials();
+    expect(manager.getCredentials()).toEqual(replacement);
+  });
 });
 
 afterEach(() => {

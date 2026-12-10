@@ -34,6 +34,7 @@ function representation(
 
 afterEach(() => {
   credentialManager.clearCredentials();
+  vi.unstubAllEnvs();
 });
 
 describe("Bilibili playback audio selection", () => {
@@ -151,6 +152,9 @@ describe("Bilibili playback audio selection", () => {
   });
 
   it("calls the first-party playurl endpoint with the resolved BVID/CID and Cookie only at the API layer", async () => {
+    vi.stubEnv("BILIBILI_SESSDATA", undefined);
+    vi.stubEnv("BILIBILI_BILI_JCT", undefined);
+    vi.stubEnv("BILIBILI_DEDEUSERID", undefined);
     credentialManager.setCredentials({
       sessdata: "test-sessdata",
       bili_jct: "test-csrf",

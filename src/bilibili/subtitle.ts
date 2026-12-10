@@ -1,4 +1,5 @@
 // 字幕处理逻辑
+import { CREDENTIAL_EXPIRED_RECOVERY_EN } from "../utils/credential-guidance.js";
 import { getVideoSubtitle, getSubtitleContent, checkLoginStatus, matchPartIdentity, resolvePartCid } from "./client.js";
 import { transcribeVideoPart } from "../asr/transcription.js";
 import { extractBVId } from "../utils/bvid.js";
@@ -64,7 +65,7 @@ async function verifyLoginForEmptySubtitles(bvid: string): Promise<void> {
   const { isLogin } = await checkLoginStatus();
   if (!isLogin) {
     throw new BilibiliAPIError(
-      `Video ${bvid} returned an empty subtitle list and current Bilibili credentials are not logged in. Run "npx -y @xzxzzx/bilibili-mcp@latest config", then "npx -y @xzxzzx/bilibili-mcp@latest check", or update environment variables.`,
+      `Video ${bvid} returned an empty subtitle list and current Bilibili credentials are not logged in. ${CREDENTIAL_EXPIRED_RECOVERY_EN}`,
       'COOKIE_EXPIRED',
       undefined,
       { code: -101, bvid }

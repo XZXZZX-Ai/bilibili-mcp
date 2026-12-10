@@ -1,4 +1,5 @@
 // B站 API HTTP 层：限流、重试、WBI 签名请求、普通请求
+import { CREDENTIAL_EXPIRED_EN, CREDENTIAL_EXPIRED_RECOVERY_EN } from "../utils/credential-guidance.js";
 import { config } from "../config.js";
 import {
   BilibiliAPIError,
@@ -12,7 +13,7 @@ import {
 } from "../utils/errors.js";
 import { logger } from "../utils/logger.js";
 import { withRetry } from "../utils/retry.js";
-import { credentialManager, type BilibiliCredentials } from "../utils/credentials.js";
+import { credentialManager, isCookieValue, type BilibiliCredentials } from "../utils/credentials.js";
 import { generateWBISign, getWBI } from "./wbi.js";
 import { SECURITY_LIMITS } from "../security/limits.js";
 import {
@@ -215,12 +216,10 @@ export async function checkLoginStatus(
   const operationSignal = getOperationSignal(signal);
   throwIfAborted(operationSignal);
   if (candidate !== undefined) {
-    // Cookie values must not introduce new fields or headers. Do not echo input.
-    const cookieValue = /^[\x21\x23-\x2B\x2D-\x3A\x3C-\x5B\x5D-\x7E]+$/;
     if (
       !candidate ||
-      typeof candidate.sessdata !== "string" || !cookieValue.test(candidate.sessdata) ||
-      typeof candidate.bili_jct !== "string" || !cookieValue.test(candidate.bili_jct) ||
+      !isCookieValue(candidate.sessdata) ||
+      !isCookieValue(candidate.bili_jct) ||
       typeof candidate.dedeuserid !== "string" || !/^[1-9]\d*$/.test(candidate.dedeuserid) ||
       !Number.isFinite(candidate.expiresAt) || candidate.expiresAt <= Date.now()
     ) {
@@ -335,7 +334,7 @@ export async function fetchWithWBI(
               { type: "bilibili-http", code: "COOKIE_EXPIRED" },
             );
             throw new BilibiliAPIError(
-              "Current Bilibili credentials are expired or not logged in. Run \"npx -y @xzxzzx/bilibili-mcp@latest config\", then \"npx -y @xzxzzx/bilibili-mcp@latest check\", or update environment variables.",
+              `${CREDENTIAL_EXPIRED_EN} ${CREDENTIAL_EXPIRED_RECOVERY_EN}`,
               "COOKIE_EXPIRED",
               undefined,
               { code: data.code },
@@ -498,7 +497,7 @@ export async function fetchWithoutWBI(
               { type: "bilibili-http", code: "COOKIE_EXPIRED" },
             );
             throw new BilibiliAPIError(
-              "Current Bilibili credentials are expired or not logged in. Run \"npx -y @xzxzzx/bilibili-mcp@latest config\", then \"npx -y @xzxzzx/bilibili-mcp@latest check\", or update environment variables.",
+              `${CREDENTIAL_EXPIRED_EN} ${CREDENTIAL_EXPIRED_RECOVERY_EN}`,
               "COOKIE_EXPIRED",
               undefined,
               { code: data.code },

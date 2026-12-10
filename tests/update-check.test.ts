@@ -33,8 +33,11 @@ describe("package update guidance", () => {
     expect(result.update_commands.npx_config).toBe(
       "npx -y @xzxzzx/bilibili-mcp@latest config",
     );
+    expect(result.update_commands.npx_setup).toBe("npx -y @xzxzzx/bilibili-mcp@latest setup");
     expect(result.notes_en.join(" ")).toContain("Use the @latest MCP config");
     expect(result.notes_zh.join(" ")).toContain("建议在 MCP 配置中使用 @latest");
+    expect(result.notes_en.join(" ")).toMatch(/QR code.*without restarting the MCP client.*environment variables/i);
+    expect(result.notes_zh.join(" ")).toMatch(/扫码.*无需重启 MCP 客户端.*环境变量/);
   });
 
   it("reports unknown registry state without throwing", async () => {

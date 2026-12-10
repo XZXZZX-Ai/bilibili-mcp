@@ -8,6 +8,13 @@ import {
 } from "../security/operation-context.js";
 import { parseBoundedJsonResponse } from "./bounded-response.js";
 import { ResourceLimitError } from "./errors.js";
+import {
+  CREDENTIAL_RELOAD_EN,
+  CREDENTIAL_RELOAD_ZH,
+  CREDENTIAL_SETUP_COMMAND,
+  CREDENTIAL_SETUP_EN,
+  CREDENTIAL_SETUP_ZH,
+} from "./credential-guidance.js";
 
 const PACKAGE_NAME = "@xzxzzx/bilibili-mcp";
 const LATEST_PACKAGE_SPEC = `${PACKAGE_NAME}@latest`;
@@ -33,6 +40,7 @@ export interface PackageUpdateInfo {
     args: ["-y", typeof LATEST_PACKAGE_SPEC];
   };
   update_commands: {
+    npx_setup: string;
     npx_config: string;
     npx_check: string;
     global_update: string;
@@ -81,11 +89,13 @@ function buildBaseInfo(currentVersion: string): Omit<
   const notesEn = [
     "Use the @latest MCP config so new client sessions resolve the latest npm version.",
     "Restart or reload the MCP client after changing package versions or MCP configuration.",
+    `To sign in or refresh credentials, run ${CREDENTIAL_SETUP_COMMAND}. ${CREDENTIAL_SETUP_EN} ${CREDENTIAL_RELOAD_EN}`,
     "Do not print update hints during stdio startup; stdout must stay reserved for JSON-RPC.",
   ];
   const notesZh = [
     "建议在 MCP 配置中使用 @latest，这样新的客户端会话会解析 npm 最新版本。",
     "修改包版本或 MCP 配置后，请重启或重新加载 MCP 客户端。",
+    `登录或更新凭据请运行 ${CREDENTIAL_SETUP_COMMAND}。${CREDENTIAL_SETUP_ZH}${CREDENTIAL_RELOAD_ZH}`,
     "不要在 stdio 启动时打印更新提示；stdout 必须保留给 JSON-RPC。",
   ];
 
@@ -98,6 +108,7 @@ function buildBaseInfo(currentVersion: string): Omit<
       args: ["-y", LATEST_PACKAGE_SPEC],
     },
     update_commands: {
+      npx_setup: CREDENTIAL_SETUP_COMMAND,
       npx_config: `npx -y ${LATEST_PACKAGE_SPEC} config`,
       npx_check: `npx -y ${LATEST_PACKAGE_SPEC} check`,
       global_update: `npm install -g ${LATEST_PACKAGE_SPEC}`,
