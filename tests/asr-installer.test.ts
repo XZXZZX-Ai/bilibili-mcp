@@ -10,6 +10,7 @@ import {
   buildAsrChildEnv,
   discoverPython,
   runAsrInstallation,
+  runAsrPreflight,
   verifyModel,
   downloadModel,
   createVenv,
@@ -38,6 +39,14 @@ import {
 
 const CPU_PROFILE = { device: "cpu", computeType: "int8" } as const;
 const CUDA_PROFILE = { device: "cuda", computeType: "float16" } as const;
+function mockInstallerSpawn(
+  run: (file: string, args: string[]) => Promise<{ code: number | null; stdout: string; stderr: string }>,
+) {
+  return vi.fn(async (file: string, args: string[]) => {
+    if (args.includes("--version")) return { code: 0, stdout: "Python 3.12.0\n", stderr: "" };
+    return run(file, args);
+  });
+}
 
 function materializeMockVenv(args: string[]): void {
   const moduleIndex = args.findIndex(
@@ -1279,6 +1288,121 @@ describe("verifyModel", () => {
   });
 });
 
+describe("runAsrPreflight", () => {
+  let temp: string;
+  const pythonVersion = { code: 0, stdout: "Python 3.9.0\n", stderr: "" };
+
+  beforeEach(() => {
+    temp = fs.mkdtempSync(path.join(os.tmpdir(), "bilibili-asr-preflight-"));
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    fs.rmSync(temp, { recursive: true, force: true });
+  });
+
+  it("rejects a symlinked root or nearest ancestor without accessing its target", async () => {
+    const target = path.join(temp, "target");
+    const link = path.join(temp, "link");
+    fs.mkdirSync(target);
+    fs.symlinkSync(target, link, "junction");
+    const spawnFn = vi.fn();
+
+    for (const asrBase of [link, path.join(link, "asr")]) {
+      const result = await runAsrPreflight({ asrBase, spawnFn });
+      expect(result).toMatchObject({ ok: false, reason: expect.stringContaining("符号链接"), suggestion: expect.stringContaining("目录") });
+    }
+    expect(spawnFn).not.toHaveBeenCalled();
+    expect(fs.readdirSync(target)).toEqual([]);
+    expect(fs.lstatSync(link).isSymbolicLink()).toBe(true);
+  });
+
+  it.each(["Python 3.8.20", "not Python"])("rejects an unusable override (%s) without writes", async (stdout) => {
+    vi.stubEnv("BILIBILI_ASR_PYTHON", "synthetic-python");
+    const spawnFn = vi.fn(async () => ({ ...pythonVersion, stdout }));
+    const asrBase = path.join(temp, "missing", "asr");
+
+    const result = await runAsrPreflight({ asrBase, spawnFn });
+
+    expect(result).toMatchObject({ ok: false, reason: expect.stringContaining("Python 3.9+"), suggestion: expect.stringContaining("BILIBILI_ASR_PYTHON") });
+    expect(spawnFn).toHaveBeenCalledTimes(1);
+    expect(spawnFn.mock.calls[0]).toEqual(["synthetic-python", ["-I", "--version"], expect.any(AbortSignal)]);
+    expect(fs.readdirSync(temp)).toEqual([]);
+  });
+
+  it("reports an inaccessible target ancestor without probing Python", async () => {
+    vi.spyOn(fs, "accessSync").mockImplementation(() => { throw new Error("EACCES"); });
+    const spawnFn = vi.fn();
+
+    expect(await runAsrPreflight({ asrBase: path.join(temp, "missing", "asr"), spawnFn })).toMatchObject({
+      ok: false, reason: expect.stringContaining("无法检查或访问"), suggestion: expect.stringContaining("可写"),
+    });
+    expect(spawnFn).not.toHaveBeenCalled();
+    expect(fs.readdirSync(temp)).toEqual([]);
+  });
+
+  it("allows space for both the venv and model before any installation mutation", async () => {
+    const mib = 1024 * 1024;
+    const statfs = vi.spyOn(fs, "statfsSync").mockReturnValue({
+      type: 0, bsize: mib, blocks: 600, bfree: 600, bavail: 600, files: 0, ffree: 0,
+    });
+    const asrBase = path.join(temp, "missing", "asr");
+    const spawnFn = vi.fn(async () => pythonVersion);
+    const options = { asrBase, modelKey: "tiny" as const, spawnFn, pythonOverride: "synthetic-python" };
+
+    expect(await runAsrPreflight(options)).toMatchObject({
+      ok: false, reason: expect.stringContaining("磁盘空间不足"), suggestion: expect.stringContaining("释放"),
+    });
+    expect(await runAsrInstallation(options)).toMatchObject({ success: false, error: expect.stringContaining("磁盘空间不足") });
+    expect(statfs.mock.calls).toEqual([[temp], [temp]]);
+    expect(spawnFn).toHaveBeenCalledTimes(2);
+    expect(fs.readdirSync(temp)).toEqual([]);
+  });
+
+  it("reports unavailable disk statistics without creating the target", async () => {
+    vi.spyOn(fs, "statfsSync").mockImplementation(() => { throw new Error("EIO"); });
+    const spawnFn = vi.fn(async () => pythonVersion);
+
+    expect(await runAsrPreflight({ asrBase: path.join(temp, "asr"), spawnFn })).toMatchObject({
+      ok: false, reason: expect.stringContaining("无法查询"), suggestion: expect.stringContaining("目标磁盘"),
+    });
+    expect(fs.readdirSync(temp)).toEqual([]);
+  });
+
+  it.each([true, false])("budgets only the runtime for a reused model (working venv Python: %s)", async (useVenvPython) => {
+    const mib = 1024 * 1024;
+    vi.spyOn(fs, "statfsSync").mockReturnValue({
+      type: 0, bsize: mib, blocks: 512, bfree: 512, bavail: 512, files: 0, ffree: 0,
+    });
+    vi.stubEnv("BILIBILI_ASR_PYTHON", undefined);
+    const paths = deriveAsrPaths(temp);
+    materializeMockVenv(["-m", "venv", paths.venv]);
+    fs.mkdirSync(paths.model);
+    for (const file of ["model.bin", "config.json", "tokenizer.json", "vocabulary.txt"]) {
+      fs.writeFileSync(path.join(paths.model, file), "placeholder");
+    }
+    writeAsrState(paths.stateFile, "small");
+    const venvPython = path.join(paths.venv, process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
+    const spawnFn = vi.fn(async (file: string) => !useVenvPython && file === venvPython
+      ? { code: 1, stdout: "", stderr: "synthetic missing base interpreter" }
+      : pythonVersion);
+
+    expect(await runAsrPreflight({ asrBase: temp, modelKey: "small", spawnFn })).toMatchObject({
+      ok: true, requiredBytes: 512 * mib, modelBudgetBytes: 0,
+    });
+    expect(spawnFn).toHaveBeenCalledTimes(useVenvPython ? 1 : 2);
+    expect(spawnFn).toHaveBeenNthCalledWith(1, venvPython, ["-I", "--version"], expect.any(AbortSignal));
+    if (!useVenvPython) {
+      const [executable, args] = process.platform === "win32"
+        ? ["py", ["-3", "-I", "--version"]]
+        : ["python3", ["-I", "--version"]];
+      expect(spawnFn).toHaveBeenNthCalledWith(2, executable, args, expect.any(AbortSignal));
+    }
+    expect(fs.readdirSync(temp).sort()).toEqual(["models", "state.json", "venv"]);
+  });
+});
+
 // ---------- installer.ts: full orchestration ----------
 
 describe("runAsrInstallation root guard", () => {
@@ -1301,7 +1425,7 @@ describe("runAsrInstallation root guard", () => {
     });
 
     expect(result.success).toBe(false);
-    expect(result.error).toContain("symlink");
+    expect(result.error).toContain("符号链接");
     expect(spawnFn).not.toHaveBeenCalled();
     expect(fsMkdirSync).not.toHaveBeenCalled();
     expect(fsUnlinkSync).not.toHaveBeenCalled();
@@ -1326,7 +1450,7 @@ describe("runAsrInstallation root guard", () => {
     });
 
     expect(result.success).toBe(false);
-    expect(result.error).toContain("not a directory");
+    expect(result.error).toContain("路径被文件");
     expect(spawnFn).not.toHaveBeenCalled();
     expect(fsMkdirSync).not.toHaveBeenCalled();
     expect(fsUnlinkSync).not.toHaveBeenCalled();
@@ -1338,25 +1462,17 @@ describe("runAsrInstallation root guard", () => {
       .mockResolvedValueOnce({ code: 0, stdout: "Python 3.12.0\n", stderr: "" })
       .mockResolvedValue({ code: 1, stdout: "", stderr: "boom" });
     const fsMkdirSync = vi.fn();
-    const fsUnlinkSync = vi.fn();
-    const fsLstatSync = vi.fn(() => {
-      const error = new Error("no such file") as NodeJS.ErrnoException;
-      error.code = "ENOENT";
-      throw error;
-    });
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), "bilibili-asr-root-"));
+    const asrBase = path.join(temp, "asr");
+    try {
+      const result = await runAsrInstallation({ spawnFn, fsMkdirSync, asrBase });
 
-    const result = await runAsrInstallation({
-      spawnFn,
-      fsMkdirSync,
-      fsUnlinkSync,
-      fsLstatSync,
-      asrBase: "/tmp/asr",
-    });
-
-    // The guard passed (absent root is allowed); the pipeline ran and failed
-    // later at venv creation, proving spawn happened after the guard.
-    expect(spawnFn).toHaveBeenCalled();
-    expect(result.success).toBe(false);
+      expect(result).toMatchObject({ success: false, error: "venv creation failed: boom" });
+      expect(spawnFn).toHaveBeenCalledTimes(2);
+      expect(fsMkdirSync).toHaveBeenCalledExactlyOnceWith(asrBase, { recursive: true, mode: 0o700 });
+    } finally {
+      fs.rmSync(temp, { recursive: true, force: true });
+    }
   });
 
   it("fails before any mutation when the root path has an invalid component (ENOTDIR)", async () => {
@@ -1380,7 +1496,7 @@ describe("runAsrInstallation root guard", () => {
     // ENOTDIR means an invalid/non-directory path component, not an absent
     // root: it must fail before any spawn or mutation.
     expect(result.success).toBe(false);
-    expect(result.error).toContain("Cannot inspect ASR root");
+    expect(result.error).toContain("无法检查或访问 ASR 安装目录");
     expect(spawnFn).not.toHaveBeenCalled();
     expect(fsMkdirSync).not.toHaveBeenCalled();
     expect(fsUnlinkSync).not.toHaveBeenCalled();
@@ -1511,8 +1627,8 @@ describe("runAsrInstallation", () => {
     const tmpBase = path.join(os.tmpdir(), "bilibili-mcp-asr-disc-" + Date.now());
     const result = await runAsrInstallation({ spawnFn, asrBase: tmpBase });
     expect(result.success).toBe(false);
-    expect(result.error).toContain("not found");
-    try { fs.rmSync(tmpBase, { recursive: true, force: true }); } catch { /* ok */ }
+    expect(result.error).toContain("未找到可运行的 Python 3.9+");
+    expect(fs.existsSync(tmpBase)).toBe(false);
   });
 
   it("returns success false mid-install", async () => {
@@ -1543,7 +1659,7 @@ describe("runAsrInstallation", () => {
     }
     writeAsrState(stateFile);
 
-    const spawnFn = vi.fn((_file: string, args: string[]) => {
+    const spawnFn = mockInstallerSpawn((_file: string, args: string[]) => {
       materializeMockVenv(args);
       return Promise.resolve({
         code: 0,
@@ -1558,12 +1674,12 @@ describe("runAsrInstallation", () => {
     });
 
     expect(result.success).toBe(true);
-    expect(spawnFn).toHaveBeenCalledTimes(3);
-    expect(spawnFn.mock.calls[1][1]).toEqual(expect.arrayContaining([
+    expect(spawnFn).toHaveBeenCalledTimes(4);
+    expect(spawnFn.mock.calls[2][1]).toEqual(expect.arrayContaining([
       ASR_PINNED_CTRANSLATE2,
       "av>=11,<19",
     ]));
-    expect(spawnFn.mock.calls[2][1].slice(-2)).toEqual(["cpu", "int8"]);
+    expect(spawnFn.mock.calls[3][1].slice(-2)).toEqual(["cpu", "int8"]);
 
     // cleanup
     try { fs.rmSync(tmpBase, { recursive: true, force: true }); } catch { /* ok */ }
@@ -1680,7 +1796,7 @@ describe("runAsrInstallation", () => {
     });
 
     expect(result.success).toBe(false);
-    expect(result.error).toContain("Python 3.9+ not found");
+    expect(result.error).toContain("未找到可运行的 Python 3.9+");
     expect(unlockFn).not.toHaveBeenCalled();
     expect(fs.readFileSync(stateFile, "utf8")).toBe(previous);
 
@@ -1749,7 +1865,7 @@ describe("runAsrInstallation", () => {
       fs.mkdirSync(tmpBase, { recursive: true });
       const result = await runAsrInstallation({ spawnFn, asrBase: tmpBase });
 
-      expect(spawnFn).toHaveBeenCalledWith("/custom/python", ["-I", "--version"]);
+      expect(spawnFn).toHaveBeenCalledWith("/custom/python", ["-I", "--version"], expect.any(AbortSignal));
       expect(result.pythonPath).toBe("/custom/python");
 
       try { fs.rmSync(tmpBase, { recursive: true, force: true }); } catch { /* ok */ }
@@ -1774,7 +1890,7 @@ describe("runAsrInstallation", () => {
       fs.mkdirSync(tmpBase, { recursive: true });
       const result = await runAsrInstallation({ spawnFn, pythonOverride: "/explicit/python", asrBase: tmpBase });
 
-      expect(spawnFn).toHaveBeenCalledWith("/explicit/python", ["-I", "--version"]);
+      expect(spawnFn).toHaveBeenCalledWith("/explicit/python", ["-I", "--version"], expect.any(AbortSignal));
       expect(result.pythonPath).toBe("/explicit/python");
 
       try { fs.rmSync(tmpBase, { recursive: true, force: true }); } catch { /* ok */ }
@@ -2203,7 +2319,7 @@ describe("runAsrInstallation with modelKey", () => {
 
     const result = await runAsrInstallation({ spawnFn, asrBase: tmpBase, modelKey: "large" });
     expect(result.success).toBe(false);
-    expect(result.error).toContain("Unknown ASR model key");
+    expect(result.error).toContain("ASR 模型选择无效");
     expect(spawnFn).not.toHaveBeenCalled();
 
     try { fs.rmSync(tmpBase, { recursive: true, force: true }); } catch { /* ok */ }
@@ -2229,7 +2345,7 @@ describe("runAsrInstallation with modelKey", () => {
     // Now install small. The downloaded staging tree is published only after verification.
     let step = 0;
     const outputs = ["", "", "DOWNLOADED\n", "VERIFIED\n"];
-    const spawnFn = vi.fn((_file: string, args: string[]) => {
+    const spawnFn = mockInstallerSpawn((_file: string, args: string[]) => {
       materializeMockVenv(args);
       const stdout = outputs[step++] ?? "";
       if (stdout.trim() === "DOWNLOADED") {
@@ -2270,7 +2386,7 @@ describe("runAsrInstallation with modelKey", () => {
     }
     writeAsrState(stateFile, "small");
 
-    const spawnFn = vi.fn((_file: string, args: string[]) => {
+    const spawnFn = mockInstallerSpawn((_file: string, args: string[]) => {
       materializeMockVenv(args);
       return Promise.resolve({
         code: 0,
@@ -2285,8 +2401,8 @@ describe("runAsrInstallation with modelKey", () => {
       devicePreference: "cpu",
     });
     expect(result.success).toBe(true);
-    expect(spawnFn).toHaveBeenCalledTimes(3);
-    expect(spawnFn.mock.calls[2][1].slice(-2)).toEqual(["cpu", "int8"]);
+    expect(spawnFn).toHaveBeenCalledTimes(4);
+    expect(spawnFn.mock.calls[3][1].slice(-2)).toEqual(["cpu", "int8"]);
 
     try { fs.rmSync(tmpBase, { recursive: true, force: true }); } catch { /* ok */ }
   });
@@ -2308,7 +2424,7 @@ describe("runAsrInstallation with modelKey", () => {
       model: ASR_PINNED_MODEL,
       revision: ASR_PINNED_REVISION,
     }));
-    const spawnFn = vi.fn((_file: string, args: string[]) => {
+    const spawnFn = mockInstallerSpawn((_file: string, args: string[]) => {
       materializeMockVenv(args);
       return Promise.resolve({
         code: 0,
@@ -2325,8 +2441,8 @@ describe("runAsrInstallation with modelKey", () => {
     });
 
     expect(result.success).toBe(true);
-    expect(spawnFn).toHaveBeenCalledTimes(3);
-    expect(spawnFn.mock.calls[2][1]).toContain(path.join(tmpBase, "models"));
+    expect(spawnFn).toHaveBeenCalledTimes(4);
+    expect(spawnFn.mock.calls[3][1]).toContain(path.join(tmpBase, "models"));
     const state = readAsrState(stateFile);
     expect(state.executionProfile).toEqual({ device: "cpu", computeType: "int8" });
     expect(state.migrationStatus).toBe("completed");
@@ -2351,7 +2467,7 @@ describe("runAsrInstallation with modelKey", () => {
       revision: ASR_PINNED_REVISION,
     });
     fs.writeFileSync(stateFile, previous);
-    const spawnFn = vi.fn((_file: string, args: string[]) => {
+    const spawnFn = mockInstallerSpawn((_file: string, args: string[]) => {
       materializeMockVenv(args);
       if (args.includes("venv") || args.includes("pip")) {
         return Promise.resolve({ code: 0, stdout: "", stderr: "" });
@@ -2367,7 +2483,7 @@ describe("runAsrInstallation with modelKey", () => {
     });
 
     expect(result.success).toBe(false);
-    expect(spawnFn).toHaveBeenCalledTimes(3);
+    expect(spawnFn).toHaveBeenCalledTimes(4);
     expect(fs.readFileSync(stateFile, "utf8")).toBe(previous);
     expect(readAsrState(stateFile).migrationStatus).toBe("pending");
     fs.rmSync(tmpBase, { recursive: true, force: true });
@@ -2387,7 +2503,7 @@ describe("runAsrInstallation with modelKey", () => {
     }
     writeAsrState(stateFile, "tiny");
 
-    const spawnFn = vi.fn((_file: string, args: string[]) => {
+    const spawnFn = mockInstallerSpawn((_file: string, args: string[]) => {
       materializeMockVenv(args);
       return Promise.resolve({
         code: 0,
@@ -2402,7 +2518,7 @@ describe("runAsrInstallation with modelKey", () => {
       devicePreference: "cpu",
     });
     expect(result.success).toBe(true);
-    expect(spawnFn).toHaveBeenCalledTimes(3);
+    expect(spawnFn).toHaveBeenCalledTimes(4);
 
     try { fs.rmSync(tmpBase, { recursive: true, force: true }); } catch { /* ok */ }
   });
@@ -2463,7 +2579,7 @@ describe("runAsrInstallation with modelKey", () => {
       "DOWNLOADED\n",        // download OK
       { code: 1, stdout: "", stderr: "model load failed" }, // verify FAILS
     ];
-    const spawnFn = vi.fn((_file: string, args: string[]) => {
+    const spawnFn = mockInstallerSpawn((_file: string, args: string[]) => {
       const out = outputs[step++];
       if (typeof out === "string") return Promise.resolve({ code: 0, stdout: out, stderr: "" });
       return Promise.resolve(out);
@@ -2487,14 +2603,13 @@ describe("runAsrInstallation with modelKey", () => {
     const mkdirFn = vi.fn();
     const spawnFn = vi.fn();
 
-    // At runtime, an invalid key passes through the catch block in runAsrInstallation
     const result = await runAsrInstallation({
       spawnFn, fsMkdirSync: mkdirFn, fsUnlinkSync: unlockFn, asrBase: tmpBase,
       modelKey: "large" as AsrModelKey,
     });
 
     expect(result.success).toBe(false);
-    expect(result.error).toContain("Unknown ASR model key");
+    expect(result.error).toContain("ASR 模型选择无效");
     // No mutation functions called before validation
     expect(unlockFn).not.toHaveBeenCalled();
     expect(mkdirFn).not.toHaveBeenCalled();
@@ -2748,7 +2863,7 @@ describe("runAsrInstallation device readiness", () => {
   it("explicit CPU reruns only CPU readiness and saves cpu/int8", async () => {
     const root = readyInstall();
     const profiles: string[] = [];
-    const spawnFn = vi.fn((_file: string, args: string[]) => {
+    const spawnFn = mockInstallerSpawn((_file: string, args: string[]) => {
       materializeMockVenv(args);
       if (args.includes("venv")) return Promise.resolve({ code: 0, stdout: "", stderr: "" });
       if (args.includes("pip")) return Promise.resolve({ code: 0, stdout: "", stderr: "" });
@@ -2797,7 +2912,7 @@ describe("runAsrInstallation device readiness", () => {
       });
 
       expect(result.success).toBe(true);
-      expect(spawnFn).toHaveBeenCalledWith(override, ["-I", "--version"]);
+      expect(spawnFn).toHaveBeenCalledWith(override, ["-I", "--version"], expect.any(AbortSignal));
       expect(spawnFn.mock.calls.some(([file, args]) =>
         file === override && args.includes("venv"),
       )).toBe(true);
@@ -2838,7 +2953,7 @@ describe("runAsrInstallation device readiness", () => {
       });
 
       expect(result.success).toBe(true);
-      expect(spawnFn).toHaveBeenCalledWith(override, ["-I", "--version"]);
+      expect(spawnFn).toHaveBeenCalledWith(override, ["-I", "--version"], expect.any(AbortSignal));
       expect(spawnFn.mock.calls.some(([file, args]) =>
         file === override && args.includes("venv"),
       )).toBe(true);
@@ -2850,7 +2965,7 @@ describe("runAsrInstallation device readiness", () => {
 
   it("labels an explicit CPU probe failure as CPU readiness", async () => {
     const root = readyInstall();
-    const spawnFn = vi.fn((_file: string, args: string[]) => {
+    const spawnFn = mockInstallerSpawn((_file: string, args: string[]) => {
       materializeMockVenv(args);
       if (args.includes("venv") || args.includes("pip")) {
         return Promise.resolve({ code: 0, stdout: "", stderr: "" });
@@ -2884,7 +2999,7 @@ describe("runAsrInstallation device readiness", () => {
   it("auto saves CUDA when the real GPU probe succeeds", async () => {
     const root = readyInstall();
     const profiles: string[] = [];
-    const spawnFn = vi.fn((_file: string, args: string[]) => {
+    const spawnFn = mockInstallerSpawn((_file: string, args: string[]) => {
       materializeMockVenv(args);
       if (args.includes("venv")) return Promise.resolve({ code: 0, stdout: "", stderr: "" });
       if (args.includes("pip")) return Promise.resolve({ code: 0, stdout: "", stderr: "" });
@@ -2904,7 +3019,7 @@ describe("runAsrInstallation device readiness", () => {
 
   it("reports success when post-publication runtime backup cleanup fails", async () => {
     const root = readyInstall();
-    const spawnFn = vi.fn((_file: string, args: string[]) => {
+    const spawnFn = mockInstallerSpawn((_file: string, args: string[]) => {
       materializeMockVenv(args);
       if (args.includes("venv") || args.includes("pip")) {
         return Promise.resolve({ code: 0, stdout: "", stderr: "" });
@@ -2940,7 +3055,7 @@ describe("runAsrInstallation device readiness", () => {
   it("auto records a sanitized category only after CPU fallback also succeeds", async () => {
     const root = readyInstall();
     const profiles: string[] = [];
-    const spawnFn = vi.fn((_file: string, args: string[]) => {
+    const spawnFn = mockInstallerSpawn((_file: string, args: string[]) => {
       materializeMockVenv(args);
       if (args.includes("venv")) return Promise.resolve({ code: 0, stdout: "", stderr: "" });
       if (args.includes("pip")) return Promise.resolve({ code: 0, stdout: "", stderr: "" });
@@ -2978,7 +3093,7 @@ describe("runAsrInstallation device readiness", () => {
     const root = readyInstall();
     const previous = fs.readFileSync(path.join(root, "state.json"), "utf8");
     const profiles: string[] = [];
-    const spawnFn = vi.fn((_file: string, args: string[]) => {
+    const spawnFn = mockInstallerSpawn((_file: string, args: string[]) => {
       materializeMockVenv(args);
       if (args.includes("venv") || args.includes("pip")) {
         return Promise.resolve({ code: 0, stdout: "", stderr: "" });
@@ -3014,7 +3129,7 @@ describe("runAsrInstallation device readiness", () => {
     fs.writeFileSync(runtimeMarker, "previous-runtime");
     const profiles: string[] = [];
     const pipExecutables: string[] = [];
-    const spawnFn = vi.fn((file: string, args: string[]) => {
+    const spawnFn = mockInstallerSpawn((file: string, args: string[]) => {
       if (args.includes("venv")) return Promise.resolve({ code: 0, stdout: "", stderr: "" });
       if (args.includes("pip")) {
         pipExecutables.push(file);
@@ -3126,7 +3241,7 @@ describe("runAsrInstallation device readiness", () => {
       }
       return originalUnlinkSync(candidate);
     });
-    const spawnFn = vi.fn((_file: string, args: string[]) => {
+    const spawnFn = mockInstallerSpawn((_file: string, args: string[]) => {
       materializeMockVenv(args);
       if (args.includes("venv") || args.includes("pip")) {
         return Promise.resolve({ code: 0, stdout: "", stderr: "" });
@@ -3181,7 +3296,7 @@ describe("runAsrInstallation device readiness", () => {
       }
       return originalRmSync(candidate, options);
     });
-    const spawnFn = vi.fn((_file: string, args: string[]) => {
+    const spawnFn = mockInstallerSpawn((_file: string, args: string[]) => {
       materializeMockVenv(args);
       if (args.includes("venv") || args.includes("pip")) {
         return Promise.resolve({ code: 0, stdout: "", stderr: "" });
@@ -3240,7 +3355,7 @@ describe("runAsrInstallation device readiness", () => {
       }
       return originalRenameSync(source, destination);
     });
-    const spawnFn = vi.fn((_file: string, args: string[]) => {
+    const spawnFn = mockInstallerSpawn((_file: string, args: string[]) => {
       materializeMockVenv(args);
       if (args.includes("venv") || args.includes("pip")) {
         return Promise.resolve({ code: 0, stdout: "", stderr: "" });

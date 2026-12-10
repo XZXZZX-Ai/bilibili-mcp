@@ -4,6 +4,12 @@ import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { setupAuthentication, setupCredentials } from "../src/cli.js";
 import { loginWithQr, QrLoginError } from "../src/bilibili/qr-login.js";
 import { credentialManager } from "../src/utils/credentials.js";
+import { readAsrState } from "../src/asr/state.js";
+
+vi.mock("../src/asr/state.js", async (original) => ({
+  ...await original<typeof import("../src/asr/state.js")>(),
+  readAsrState: vi.fn(() => ({ kind: "not_installed" })),
+}));
 
 const candidate = { sessdata: "synthetic-qr", bili_jct: "synthetic-csrf", dedeuserid: "20002", expiresAt: 4e12 };
 beforeEach(() => {
@@ -15,6 +21,28 @@ beforeEach(() => {
   vi.spyOn(credentialManager, "setCredentials").mockImplementation(() => {});
 });
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers(); process.exitCode = undefined; });
+
+it("bypasses QR and credential storage in ASR-only setup", async () => {
+  const tty = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+  Object.defineProperty(process.stdin, "isTTY", { configurable: true, value: true });
+  onTestFinished(() => {
+    if (tty) Object.defineProperty(process.stdin, "isTTY", tty);
+    else Reflect.deleteProperty(process.stdin, "isTTY");
+  });
+  const qr = vi.fn(async () => candidate);
+  const verify = vi.fn(async () => ({ isLogin: true }));
+  const ask = vi.fn(async () => "tiny");
+  const install = vi.fn(async () => ({ success: true }));
+
+  await setupCredentials(() => setupAuthentication(ask, verify, qr), install, ask, { asr: true });
+
+  expect(readAsrState).toHaveBeenCalled();
+  expect(ask).toHaveBeenCalledExactlyOnceWith("> ");
+  expect(install).toHaveBeenCalledExactlyOnceWith("tiny", "auto");
+  expect(qr).not.toHaveBeenCalled();
+  expect(verify).not.toHaveBeenCalled();
+  expect(credentialManager.saveToFile).not.toHaveBeenCalled();
+});
 
 it("defaults to QR, verifies that exact candidate, then saves", async () => {
   const acquire = vi.fn().mockResolvedValue(candidate);

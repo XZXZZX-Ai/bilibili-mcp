@@ -295,6 +295,28 @@ async function main() {
     }
     assertNoSecretLeak(setupNonInteractive.stdout + setupNonInteractive.stderr, "CLI setup --non-interactive");
 
+    const asrHelp = await runNodeCommand(DIST_CLI, ["setup", "--help"], isolatedDir, env);
+    if (asrHelp.code !== 0 || !/^\s+--asr\s+/m.test(asrHelp.stdout)) {
+      throw new Error("CLI setup --help did not advertise the standalone --asr option");
+    }
+    const asrNoTty = await runNodeCommand(DIST_CLI, ["setup", "--asr"], isolatedDir, env);
+    if (asrNoTty.code !== 1 || !asrNoTty.stderr.includes("TTY")) {
+      throw new Error("Expected interactive CLI setup --asr to require a TTY");
+    }
+    const asrPreflight = await runNodeCommand(
+      DIST_CLI, ["setup", "--asr", "--non-interactive", "--asr-model", "tiny"], isolatedDir,
+      { ...env, BILIBILI_ASR_PYTHON: path.join(isolatedDir, "missing-python.exe") },
+    );
+    if (
+      asrPreflight.code !== 1 || !asrPreflight.stderr.includes("Python 3.9+") ||
+      fs.existsSync(path.join(isolatedDir, ".bilibili-mcp"))
+    ) {
+      throw new Error("Expected CLI setup --asr to fail at Python preflight without creating the installation directory");
+    }
+    for (const check of [asrHelp, asrNoTty, asrPreflight]) {
+      assertNoSecretLeak(check.stdout + check.stderr, "CLI setup --asr");
+    }
+
     const indexHandshake = await runMcpStdioHandshake(DIST_INDEX, isolatedDir, env);
     assertNoSecretLeak(indexHandshake.stderr, "MCP dist/index.js stderr");
 
@@ -323,6 +345,8 @@ async function main() {
         cliDoctorStatus: doctorPayload.status,
         cliDoctorExitCode: doctorResult.code,
         cliSetupNonInteractiveExitCode: setupNonInteractive.code,
+        cliSetupAsrNoTtyExitCode: asrNoTty.code,
+        cliSetupAsrPreflightExitCode: asrPreflight.code,
         mcpIndexServer: `${indexHandshake.serverName}@${indexHandshake.serverVersion}`,
         mcpCliServer: `${cliHandshake.serverName}@${cliHandshake.serverVersion}`,
         stdoutJsonRpcPure: true,

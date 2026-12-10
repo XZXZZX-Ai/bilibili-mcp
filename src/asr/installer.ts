@@ -3,7 +3,7 @@ import { randomUUID } from "crypto";
 import fs from "fs";
 import os from "os";
 import path from "path";
-import { createAbortError } from "../security/operation-context.js";
+import { createAbortError, linkAbortSignal, throwIfAborted } from "../security/operation-context.js";
 import {
   ASR_CUDA_EXECUTION_PROFILE,
   ASR_CPU_EXECUTION_PROFILE,
@@ -42,6 +42,8 @@ const MAX_INSTALLER_OUTPUT_BYTES = 64 * 1024;
 const MAX_MODEL_FILES = 10_000;
 const MODEL_BUDGET_MULTIPLIER = 1.5;
 const MODEL_BUDGET_OVERHEAD_BYTES = 64 * 1024 * 1024;
+const VENV_RUNTIME_BUDGET_BYTES = 512 * 1024 * 1024;
+const PYTHON_PREFLIGHT_TIMEOUT_MS = 5_000;
 
 export interface PythonCommand {
   executable: string;
@@ -157,8 +159,12 @@ function execFile(
       reject(createAbortError());
       return;
     }
+    const env = buildAsrChildEnv(process.env);
+    if (process.platform === "win32" && args.includes("--version")) {
+      env.PYTHON_MANAGER_AUTOMATIC_INSTALL = "0";
+    }
     const child = spawn(file, args, {
-      env: buildAsrChildEnv(process.env),
+      env,
       shell: false,
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
@@ -286,8 +292,8 @@ export async function discoverPython(
           }
         }
       }
-    } catch {
-      // candidate not found, try next
+    } catch (error) {
+      if (error instanceof Error && error.name === "AbortError") throw error;
     }
   }
 
@@ -350,18 +356,6 @@ export function modelInstallBudgetBytes(modelSpec: AsrModelSpec): number {
     modelSpec.approximateMB * 1024 * 1024 * MODEL_BUDGET_MULTIPLIER +
     MODEL_BUDGET_OVERHEAD_BYTES,
   );
-}
-
-function assertInstallFreeSpace(root: string, requiredBytes: number): void {
-  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
-  const stats = fs.statfsSync(root);
-  const availableBytes = Number(stats.bavail) * Number(stats.bsize);
-  if (
-    !Number.isFinite(availableBytes) ||
-    availableBytes < requiredBytes
-  ) {
-    throw new Error("Insufficient free space for bounded ASR model setup");
-  }
 }
 
 export function validateModelInstallTree(
@@ -751,57 +745,158 @@ function cleanupRuntimeStaging(asrPaths: AsrPaths, staging: string): void {
   fs.rmSync(target, { recursive: true, force: true });
 }
 
-export async function runAsrInstallation(
-  options: {
-    fsMkdirSync?: typeof fs.mkdirSync;
-    fsLstatSync?: typeof fs.lstatSync;
-    fsUnlinkSync?: typeof fs.unlinkSync;
-    asrBase?: string;
-    pythonOverride?: string;
-    modelKey?: AsrModelKey;
-    devicePreference?: AsrDevicePreference;
-    spawnFn?: typeof execFile;
-    onStage?: (stage: string) => void;
-  } = {},
-): Promise<InstallResult> {
-  const mkdirSyncFn = options.fsMkdirSync ?? fs.mkdirSync;
-  const lstatSyncFn = options.fsLstatSync ?? fs.lstatSync;
-  const unlinkSyncFn = options.fsUnlinkSync ?? fs.unlinkSync;
-  const spawnFn = options.spawnFn ?? execFile;
-  const logStage = options.onStage ?? (() => {});
-  const asrPaths = deriveAsrPaths(options.asrBase);
-  let venvStaging: string | undefined;
-  let venvBackup: string | undefined;
-  let modelStaging: string | undefined;
-  let modelBackup: string | undefined;
-  let stateBackup: string | undefined;
+interface AsrPreflightOptions {
+  asrBase?: string;
+  modelKey?: AsrModelKey;
+  pythonOverride?: string;
+  fsLstatSync?: typeof fs.lstatSync;
+  spawnFn?: typeof execFile;
+  signal?: AbortSignal;
+}
 
-  // Fail before ANY mutation when an existing ASR root is a symlink or not
-  // a real directory; an absent root is created owner-only later.
+type AsrPreflightResult =
+  | {
+      ok: true;
+      python: PythonCommand;
+      modelSpec: AsrModelSpec;
+      hasReadyInstallation: boolean;
+      modelBudgetBytes: number;
+      requiredBytes: number;
+      availableBytes: number;
+    }
+  | { ok: false; reason: string; suggestion: string };
+
+export async function runAsrPreflight(options: AsrPreflightOptions = {}): Promise<AsrPreflightResult> {
+  if (options.signal?.aborted) {
+    return { ok: false, reason: "ASR 预检已取消。", suggestion: "需要继续时可重新运行 setup --asr。" };
+  }
+  const paths = deriveAsrPaths(options.asrBase);
+  const lstatSync = options.fsLstatSync ?? fs.lstatSync;
+  const pathSuggestion = "请确认 ASR 目录及其上级路径可访问、可写，且目标目录没有被文件或符号链接占用。";
+  let existingPath = path.resolve(paths.root);
   try {
-    const rootStat = lstatSyncFn(asrPaths.root);
-    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
-      return {
-        success: false,
-        error: "Refusing ASR install: root is a symlink or not a directory",
-        asrPaths,
-      };
+    let entry = lstatSync(existingPath, { throwIfNoEntry: false });
+    while (entry === undefined) {
+      const parent = path.dirname(existingPath);
+      if (parent === existingPath) {
+        return { ok: false, reason: "找不到 ASR 路径可访问的上级目录。", suggestion: pathSuggestion };
+      }
+      existingPath = parent;
+      entry = lstatSync(existingPath, { throwIfNoEntry: false });
     }
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException)?.code;
-    // Only ENOENT means absent; ENOTDIR is an invalid path component and must
-    // fail closed before any spawn or mutation.
-    if (code !== "ENOENT") {
-      return {
-        success: false,
-        error: `Cannot inspect ASR root: ${(error as Error)?.message ?? String(error)}`,
-        asrPaths,
-      };
+    if (entry.isSymbolicLink() || !entry.isDirectory()) {
+      return { ok: false, reason: "ASR 路径被文件或符号链接占用。", suggestion: pathSuggestion };
     }
+    fs.accessSync(existingPath, fs.constants.R_OK | fs.constants.W_OK | fs.constants.X_OK);
+  } catch {
+    return { ok: false, reason: "无法检查或访问 ASR 安装目录。", suggestion: pathSuggestion };
   }
 
-  // Resolve model before any mutation
-  const modelKey = options.modelKey ?? "small";
+  let modelSpec: AsrModelSpec;
+  try {
+    modelSpec = resolveModelSpec(options.modelKey ?? "small");
+  } catch {
+    return { ok: false, reason: "ASR 模型选择无效。", suggestion: "请选择 tiny、base 或 small。" };
+  }
+  const existingState = readAsrState(paths.stateFile);
+  const hasReadyInstallation = existingState.kind === "ready";
+  const sameModel = hasReadyInstallation && existingState.model === modelSpec.repository &&
+    existingState.revision === modelSpec.revision;
+  const pythonOverride = options.pythonOverride ?? process.env.BILIBILI_ASR_PYTHON;
+  const candidates = hasReadyInstallation && !pythonOverride?.trim()
+    ? [pythonCommandForVenv(paths.venv), ...defaultCandidates()]
+    : undefined;
+  const probe = new AbortController();
+  const unlinkAbort = linkAbortSignal(options.signal, probe);
+  const probeTimeout = setTimeout(() => probe.abort(), PYTHON_PREFLIGHT_TIMEOUT_MS);
+  const spawnFn = options.spawnFn ?? execFile;
+  let python: PythonCommand;
+  try {
+    python = await discoverPython(async (file, args) => {
+      throwIfAborted(probe.signal);
+      const result = await spawnFn(file, args, probe.signal);
+      throwIfAborted(probe.signal);
+      return result;
+    }, pythonOverride, candidates);
+  } catch {
+    if (options.signal?.aborted) {
+      return { ok: false, reason: "ASR 预检已取消。", suggestion: "需要继续时可重新运行 setup --asr。" };
+    }
+    return {
+      ok: false,
+      reason: probe.signal.aborted ? "未能在 5 秒内确认 Python 3.9+ 可用。" : "未找到可运行的 Python 3.9+。",
+      suggestion: "请安装 Python 3.9+，或将 BILIBILI_ASR_PYTHON 指向可用的 Python 可执行文件。",
+    };
+  } finally {
+    clearTimeout(probeTimeout);
+    unlinkAbort();
+  }
+
+  const modelBudgetBytes = sameModel ? 0 : modelInstallBudgetBytes(modelSpec);
+  const requiredBytes = VENV_RUNTIME_BUDGET_BYTES + modelBudgetBytes;
+  let availableBytes: number;
+  try {
+    const stats = fs.statfsSync(existingPath);
+    availableBytes = stats.bavail * stats.bsize;
+    if (!Number.isFinite(availableBytes) || availableBytes < 0) {
+      throw new Error("Invalid free disk space");
+    }
+  } catch {
+    return { ok: false, reason: "无法查询 ASR 安装目录的磁盘空间。", suggestion: "请检查目标磁盘是否可访问后重试。" };
+  }
+  if (availableBytes < requiredBytes) {
+    const mib = 1024 * 1024;
+    return {
+      ok: false,
+      reason: `ASR 磁盘空间不足，运行环境和模型共需约 ${Math.ceil(requiredBytes / mib)} MiB，当前可用 ${Math.floor(availableBytes / mib)} MiB。`,
+      suggestion: "请在目标磁盘释放空间，或选择更小的模型后重试。",
+    };
+  }
+  return { ok: true, python, modelSpec, hasReadyInstallation, modelBudgetBytes, requiredBytes, availableBytes };
+}
+
+interface AsrInstallationOptions extends AsrPreflightOptions {
+  fsMkdirSync?: typeof fs.mkdirSync;
+  fsUnlinkSync?: typeof fs.unlinkSync;
+  devicePreference?: AsrDevicePreference;
+  onStage?: (stage: string) => void;
+  heartbeatIntervalMs?: number;
+}
+
+async function withHeartbeat<T>(
+  stage: string,
+  operation: () => Promise<T>,
+  { onStage, heartbeatIntervalMs = 5_000, signal }: AsrInstallationOptions,
+): Promise<T> {
+  throwIfAborted(signal);
+  onStage?.(stage);
+  const started = performance.now();
+  let observerError: { cause: unknown } | undefined;
+  const timer = onStage && setInterval(() => {
+    const elapsedSeconds = Math.floor((performance.now() - started) / 1_000);
+    try {
+      onStage(`${stage}（已耗时 ${elapsedSeconds} 秒）`);
+    } catch (cause) {
+      observerError = { cause };
+      clearInterval(timer);
+    }
+  }, heartbeatIntervalMs);
+  const stop = () => clearInterval(timer);
+  signal?.addEventListener("abort", stop, { once: true });
+  try {
+    throwIfAborted(signal);
+    const result = await operation();
+    throwIfAborted(signal);
+    if (observerError !== undefined) throw observerError.cause;
+    return result;
+  } finally {
+    stop();
+    signal?.removeEventListener("abort", stop);
+  }
+}
+
+export async function runAsrInstallation(options: AsrInstallationOptions = {}): Promise<InstallResult> {
+  const asrPaths = deriveAsrPaths(options.asrBase);
   const devicePreference = resolveDevicePreference(options.devicePreference ?? "auto");
   if (devicePreference === undefined) {
     return {
@@ -810,79 +905,50 @@ export async function runAsrInstallation(
       asrPaths,
     };
   }
-  let modelSpec: AsrModelSpec;
-  try {
-    modelSpec = resolveModelSpec(modelKey);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    return { success: false, error: message, asrPaths };
+  const preflight = await runAsrPreflight(options);
+  if (!preflight.ok) {
+    return { success: false, error: `${preflight.reason} ${preflight.suggestion}`, asrPaths };
   }
-
-  const existingState = readAsrState(asrPaths.stateFile);
-  const sameModel =
-    existingState.kind === "ready" &&
-    existingState.model === modelSpec.repository &&
-    existingState.revision === modelSpec.revision;
-  const hasReadyInstallation = existingState.kind === "ready";
-
-  // ponytail: one active model reuses the Phase 1 directory; use per-model
-  // directories only if retaining several installed models becomes a real need.
+  const { python, modelSpec, hasReadyInstallation, modelBudgetBytes } = preflight;
+  const mkdirSyncFn = options.fsMkdirSync ?? fs.mkdirSync;
+  const unlinkSyncFn = options.fsUnlinkSync ?? fs.unlinkSync;
+  const spawnProcess = options.spawnFn ?? execFile;
+  const spawnFn: typeof execFile = options.signal === undefined
+    ? spawnProcess
+    : (file, args) => spawnProcess(file, args, options.signal);
+  const logStage = options.onStage ?? (() => {});
+  let venvStaging: string | undefined;
+  let venvBackup: string | undefined;
+  let modelStaging: string | undefined;
+  let modelBackup: string | undefined;
+  let stateBackup: string | undefined;
 
   try {
-    let python: PythonCommand;
-    let targetVenv: string;
-    const pythonOverride = options.pythonOverride ?? process.env.BILIBILI_ASR_PYTHON;
+    throwIfAborted(options.signal);
     if (hasReadyInstallation) {
-      if (pythonOverride?.trim()) {
-        logStage("正在查找 Python 3.9+...");
-        python = await discoverPython(spawnFn, pythonOverride);
-      } else {
-        python = pythonCommandForVenv(asrPaths.venv);
-      }
       venvStaging = prepareRuntimeStaging(asrPaths);
-      targetVenv = venvStaging;
-      logStage("正在创建隔离的 ASR 运行时...");
-    } else {
-      logStage("正在查找 Python 3.9+...");
-      python = await discoverPython(spawnFn, pythonOverride);
-      targetVenv = asrPaths.venv;
-      logStage("正在创建虚拟环境...");
     }
+    const venvPython = await withHeartbeat("正在创建虚拟环境...", () =>
+      createVenv(python, venvStaging ?? asrPaths.venv, spawnFn, mkdirSyncFn), options);
 
-    const venvPython = await createVenv(python, targetVenv, spawnFn, mkdirSyncFn);
-
-    logStage("正在安装受控 ASR 运行时...");
-    await installRuntime(venvPython, spawnFn);
+    await withHeartbeat("正在安装受控 ASR 运行时...", () => installRuntime(venvPython, spawnFn), options);
 
     let candidateModel = asrPaths.model;
-    let modelBudget: number | undefined;
-    if (!sameModel) {
-      modelBudget = modelInstallBudgetBytes(modelSpec);
-      assertInstallFreeSpace(asrPaths.root, modelBudget);
-      modelStaging = prepareModelStaging(asrPaths, hasReadyInstallation);
+    if (modelBudgetBytes > 0) {
+      const staging = prepareModelStaging(asrPaths, hasReadyInstallation);
+      modelStaging = staging;
 
-      logStage(`正在下载模型（约 ${modelSpec.approximateMB} MB）...`);
-      await downloadModel(
-        venvPython,
-        modelStaging,
-        modelSpec.repository,
-        modelSpec.revision,
-        spawnFn,
-        mkdirSyncFn,
-        modelBudget,
-      );
-      candidateModel = modelStaging;
+      await withHeartbeat(`正在下载模型（Hugging Face，约 ${modelSpec.approximateMB} MB）...`, () =>
+        downloadModel(
+          venvPython, staging, modelSpec.repository, modelSpec.revision, spawnFn, mkdirSyncFn, modelBudgetBytes,
+        ), options);
+      candidateModel = staging;
     }
 
-    const readiness = await verifyDeviceReadiness(
-      venvPython,
-      candidateModel,
-      devicePreference,
-      spawnFn,
-      logStage,
-    );
-    if (modelStaging !== undefined && modelBudget !== undefined) {
-      validateModelInstallTree(modelStaging, modelBudget);
+    const readiness = await withHeartbeat("正在验证 ASR 设备...", () =>
+      verifyDeviceReadiness(venvPython, candidateModel, devicePreference, spawnFn, logStage), options);
+    if (modelStaging !== undefined) {
+      validateModelInstallTree(modelStaging, modelBudgetBytes);
     }
 
     if (hasReadyInstallation) {

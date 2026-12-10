@@ -13,7 +13,12 @@ import {
   type DoctorStatus,
 } from "../src/cli.js";
 import { credentialManager, GLOBAL_CONFIG_FILE } from "../src/utils/credentials.js";
-import { ASR_PINNED_RUNTIME, ASR_PINNED_MODEL, ASR_PINNED_REVISION, ASR_MODEL_SPECS, readAsrState, deriveAsrPaths, type AsrModelKey } from "../src/asr/state.js";
+import { ASR_PINNED_RUNTIME, ASR_PINNED_MODEL, ASR_PINNED_REVISION, ASR_MODEL_SPECS, type AsrModelKey } from "../src/asr/state.js";
+
+vi.mock("../src/asr/state.js", async (original) => ({
+  ...await original<typeof import("../src/asr/state.js")>(),
+  readAsrState: vi.fn(() => ({ kind: "not_installed" })),
+}));
 
 const ENV_KEYS = [
   "BILIBILI_SESSDATA",
@@ -80,12 +85,13 @@ describe("CLI help and commands", () => {
     expect(output).toContain("version");
   });
 
-  it("setup subcommand help documents the non-interactive flags", () => {
+  it("setup subcommand help documents ASR-only setup and its options", () => {
     const cli = createCli();
     const setupCmd = cli.commands.find((c) => c.name() === "setup");
     expect(setupCmd).toBeDefined();
     const output = setupCmd!.helpInformation();
 
+    expect(output).toMatch(/^\s+--asr\s+/m);
     expect(output).toContain("--non-interactive");
     expect(output).toContain("--asr-model");
     expect(output).toContain("--asr-device");
@@ -659,8 +665,7 @@ describe("setup credential loadability", () => {
     const runAsr = vi.fn(async (_modelKey: string) => ({ success: true }));
     const askHiddenFn = vi.fn()
       .mockResolvedValueOnce("y")   // Yes to ASR
-      .mockResolvedValueOnce("")    // Enter = small model
-      .mockResolvedValueOnce("");   // Enter = auto
+      .mockResolvedValueOnce("");
 
     await setupCredentials(configure, runAsr, askHiddenFn);
 
@@ -676,8 +681,7 @@ describe("setup credential loadability", () => {
     const runAsr = vi.fn(async (_modelKey: string) => ({ success: false, error: "test failure" }));
     const askHiddenFn = vi.fn()
       .mockResolvedValueOnce("y")   // Yes to ASR
-      .mockResolvedValueOnce("")    // Enter = small model
-      .mockResolvedValueOnce("");   // Enter = auto
+      .mockResolvedValueOnce("");
 
     process.exitCode = undefined;
     vi.spyOn(console, "error").mockImplementation(() => {});
@@ -693,8 +697,7 @@ describe("setup credential loadability", () => {
     const runAsr = vi.fn(async (_modelKey: string) => ({ success: true }));
     const askHiddenFn = vi.fn()
       .mockResolvedValueOnce("y")   // Yes to ASR
-      .mockResolvedValueOnce("")    // Enter = small model
-      .mockResolvedValueOnce("");   // Enter = auto
+      .mockResolvedValueOnce("");
 
     process.exitCode = undefined;
     await setupCredentials(configure, runAsr, askHiddenFn);
@@ -708,8 +711,7 @@ describe("setup credential loadability", () => {
     const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
     const askHiddenFn = vi.fn()
       .mockResolvedValueOnce("y")
-      .mockResolvedValueOnce("")
-      .mockResolvedValueOnce("auto");
+      .mockResolvedValueOnce("");
 
     await setupCredentials(
       vi.fn(async () => {}),
@@ -731,8 +733,7 @@ describe("setup credential loadability", () => {
     const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
     const askHiddenFn = vi.fn()
       .mockResolvedValueOnce("y")
-      .mockResolvedValueOnce("")
-      .mockResolvedValueOnce("auto");
+      .mockResolvedValueOnce("");
 
     await setupCredentials(
       vi.fn(async () => {}),
@@ -761,8 +762,7 @@ describe("setup credential loadability", () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     const askHiddenFn = vi.fn()
       .mockResolvedValueOnce("y")
-      .mockResolvedValueOnce("")
-      .mockResolvedValueOnce("cuda");
+      .mockResolvedValueOnce("");
     process.exitCode = undefined;
 
     await setupCredentials(
@@ -773,6 +773,7 @@ describe("setup credential loadability", () => {
         failureCategory: "runtime_version_mismatch" as const,
       })),
       askHiddenFn,
+      { asrDevice: "cuda" },
     );
 
     const output = logSpy.mock.calls.flat().join("\n");
@@ -780,8 +781,8 @@ describe("setup credential loadability", () => {
     expect(output).toContain("runtime_version_mismatch");
     expect(output).toContain("升级 NVIDIA 驱动");
     expect(output).toContain("没有回退到 CPU");
-    expect(output).toContain("选择 cpu");
-    expect(output).toContain("重新选择 cuda");
+    expect(output).toContain("--asr-device cpu");
+    expect(output).toContain("--asr-device cuda");
   });
 
   it("labels an explicit CPU readiness failure as CPU instead of GPU", async () => {
@@ -791,8 +792,7 @@ describe("setup credential loadability", () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     const askHiddenFn = vi.fn()
       .mockResolvedValueOnce("y")
-      .mockResolvedValueOnce("")
-      .mockResolvedValueOnce("cpu");
+      .mockResolvedValueOnce("");
     process.exitCode = undefined;
 
     await setupCredentials(
@@ -804,6 +804,7 @@ describe("setup credential loadability", () => {
         failureDevice: "cpu" as const,
       })),
       askHiddenFn,
+      { asrDevice: "cpu" },
     );
 
     const output = logSpy.mock.calls.flat().join("\n");
@@ -820,8 +821,7 @@ describe("setup credential loadability", () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     const askHiddenFn = vi.fn()
       .mockResolvedValueOnce("y")
-      .mockResolvedValueOnce("")
-      .mockResolvedValueOnce("auto");
+      .mockResolvedValueOnce("");
     process.exitCode = undefined;
 
     await setupCredentials(
@@ -854,8 +854,7 @@ describe("setup credential loadability", () => {
     }));
     const askHiddenFn = vi.fn()
       .mockResolvedValueOnce("y")   // Yes to ASR
-      .mockResolvedValueOnce("")    // Enter = small model
-      .mockResolvedValueOnce("");   // Enter = auto
+      .mockResolvedValueOnce("");
     const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
 
@@ -1370,8 +1369,7 @@ describe("setupCredentials model selection", () => {
     const runAsr = vi.fn(async (_modelKey: string) => ({ success: true }));
     const askHiddenFn = vi.fn()
       .mockResolvedValueOnce("y")   // Yes to ASR
-      .mockResolvedValueOnce("")    // Enter = small
-      .mockResolvedValueOnce("");   // Enter = auto
+      .mockResolvedValueOnce("");
 
     await setupCredentials(configure, runAsr, askHiddenFn);
 
@@ -1384,10 +1382,9 @@ describe("setupCredentials model selection", () => {
     const runAsr = vi.fn(async () => ({ success: true }));
     const askHiddenFn = vi.fn()
       .mockResolvedValueOnce("y")
-      .mockResolvedValueOnce("base")
-      .mockResolvedValueOnce("cpu");
+      .mockResolvedValueOnce("base");
 
-    await setupCredentials(vi.fn(async () => {}), runAsr, askHiddenFn);
+    await setupCredentials(vi.fn(async () => {}), runAsr, askHiddenFn, { asrDevice: "cpu" });
 
     expect(runAsr).toHaveBeenCalledWith("base", "cpu");
   });
@@ -1399,8 +1396,7 @@ describe("setupCredentials model selection", () => {
     const runAsr = vi.fn(async (_modelKey: string) => ({ success: true }));
     const askHiddenFn = vi.fn()
       .mockResolvedValueOnce("y")   // Yes to ASR
-      .mockResolvedValueOnce("1")   // tiny
-      .mockResolvedValueOnce("");   // auto
+      .mockResolvedValueOnce("1");
 
     await setupCredentials(configure, runAsr, askHiddenFn);
 
@@ -1414,8 +1410,7 @@ describe("setupCredentials model selection", () => {
     const runAsr = vi.fn(async (_modelKey: string) => ({ success: true }));
     const askHiddenFn = vi.fn()
       .mockResolvedValueOnce("y")
-      .mockResolvedValueOnce("2")
-      .mockResolvedValueOnce("");
+      .mockResolvedValueOnce("2");
 
     await setupCredentials(configure, runAsr, askHiddenFn);
 
@@ -1429,8 +1424,7 @@ describe("setupCredentials model selection", () => {
     const runAsr = vi.fn(async (_modelKey: string) => ({ success: true }));
     const askHiddenFn = vi.fn()
       .mockResolvedValueOnce("y")
-      .mockResolvedValueOnce("tiny")
-      .mockResolvedValueOnce("");
+      .mockResolvedValueOnce("tiny");
 
     await setupCredentials(configure, runAsr, askHiddenFn);
 
@@ -1446,13 +1440,12 @@ describe("setupCredentials model selection", () => {
       .mockResolvedValueOnce("y")       // Yes to ASR
       .mockResolvedValueOnce("invalid") // re-prompt
       .mockResolvedValueOnce("4")       // re-prompt
-      .mockResolvedValueOnce("small")   // valid model
-      .mockResolvedValueOnce("");        // auto
+      .mockResolvedValueOnce("small");
 
     await setupCredentials(configure, runAsr, askHiddenFn);
 
     expect(runAsr).toHaveBeenCalledWith("small", "auto");
-    expect(askHiddenFn).toHaveBeenCalledTimes(5);
+    expect(askHiddenFn).toHaveBeenCalledTimes(4);
   });
 
   it("re-prompts indefinitely until valid (no infinite loop in tests)", async () => {
@@ -1473,7 +1466,7 @@ describe("setupCredentials model selection", () => {
     await setupCredentials(configure, runAsr, askHiddenFn);
 
     expect(runAsr).toHaveBeenCalledWith("base", "auto");
-    expect(callCount).toBe(5);
+    expect(callCount).toBe(4);
   });
 
   it("No answer does not print model selector text", async () => {
@@ -1504,8 +1497,7 @@ describe("setupCredentials model selection", () => {
     const runAsr = vi.fn(async (_modelKey: AsrModelKey) => ({ success: true }));
     const askHiddenFn = vi.fn()
       .mockResolvedValueOnce("y")   // Yes
-      .mockResolvedValueOnce("")    // Enter = small
-      .mockResolvedValueOnce("");   // Enter = auto
+      .mockResolvedValueOnce("");
     const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
 
     await setupCredentials(configure, runAsr, askHiddenFn);

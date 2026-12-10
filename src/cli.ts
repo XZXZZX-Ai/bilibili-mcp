@@ -40,7 +40,7 @@ import {
   type AsrModelKey,
   type AsrModelSpec,
 } from "./asr/state.js";
-import { runAsrInstallation, type InstallResult } from "./asr/installer.js";
+import { runAsrInstallation, runAsrPreflight, type InstallResult } from "./asr/installer.js";
 
 const ASR_MODEL_TIER_DESCRIPTIONS: Record<AsrModelKey, string> = {
   tiny: "速度优先：适合快速提取和长视频初筛，准确率相对较低",
@@ -66,10 +66,10 @@ const ASR_GPU_FAILURE_EXPLANATIONS: Record<AsrFailureCategory, string> = {
 };
 
 const ASR_GPU_FAILURE_ACTIONS: Record<AsrFailureCategory, string> = {
-  no_nvidia_gpu: "确认机器确有 NVIDIA GPU 且 nvidia-smi 可用；否则重新运行 setup 选择 cpu",
+  no_nvidia_gpu: "确认机器确有 NVIDIA GPU 且 nvidia-smi 可用，或运行 bilibili-mcp setup --asr --asr-device cpu",
   cuda_runtime_missing: "按官方 GPU 说明安装与受控运行时兼容的 CUDA 12、cuBLAS 和 cuDNN 9，让启动 MCP 的同一环境可以加载它们，然后重启 MCP 客户端并重跑 setup：https://github.com/SYSTRAN/faster-whisper#gpu",
   runtime_version_mismatch: "升级 NVIDIA 驱动和兼容的 CUDA 12 组件，重启 MCP 客户端后重跑 setup；setup 会重新固定 Python 运行时版本",
-  model_probe_failed: "先重跑 setup；若仍失败，可选择 cpu 继续使用，并携带 doctor --json 的脱敏类别报告问题",
+  model_probe_failed: "可运行 bilibili-mcp setup --asr --asr-device cpu，并携带 doctor --json 的脱敏类别报告问题",
 };
 
 function explainAsrFailure(
@@ -137,11 +137,10 @@ function reportAsrSetupResult(
     console.log("   bilibili-mcp 不会自动安装或修改 NVIDIA 驱动、CUDA、cuBLAS、cuDNN、PATH 或 LD_LIBRARY_PATH。");
     if (requestedDevice === "cuda") {
       console.log("   你选择了 cuda，因此没有回退到 CPU；已有已验证配置（如有）保持不变。");
-      console.log("   你可以修复 GPU 环境后重新运行 setup 并重新选择 cuda，或重新运行 setup 选择 cpu。");
+      console.log("   修复 GPU 后运行 bilibili-mcp setup --asr --asr-device cuda，或改用 --asr-device cpu。");
     }
   } else {
-    console.log("   已保留部分下载文件，重新运行 setup 可从断点续传。");
-    console.log("   当前 MCP 服务不受影响，字幕回退为 SUBTITLE_UNAVAILABLE。");
+    console.log("   解决上述问题后，可重新运行 bilibili-mcp setup --asr。");
   }
   return false;
 }
@@ -454,9 +453,9 @@ export function doctorCommand(
 export interface SetupCredentialsOptions {
   /** 非交互模式：绝不提示，也绝不从 stdin/argv 读取凭据值 */
   nonInteractive?: boolean;
+  asr?: boolean;
   /** 允许列表内的 ASR 模型（仅非交互模式可用） */
   asrModel?: AsrModelKey;
-  /** 受控的 ASR 设备偏好（仅与非交互模型选择同用） */
   asrDevice?: AsrDevicePreference;
 }
 
@@ -568,7 +567,6 @@ export async function setupCredentials(
   askMenu: (question: string) => Promise<string> = askVisible,
   options: SetupCredentialsOptions = {},
 ) {
-  // --asr-model 未与 --non-interactive 同时使用：验证错误，绝不静默改变交互流程
   if (options.asrModel !== undefined && !options.nonInteractive) {
     console.error("Error: --asr-model requires --non-interactive.");
     console.error(
@@ -577,40 +575,40 @@ export async function setupCredentials(
     process.exitCode = 1;
     return;
   }
-  if (options.asrDevice !== undefined && !options.nonInteractive) {
-    console.error("Error: --asr-device requires --non-interactive.");
-    process.exitCode = 1;
-    return;
-  }
-  if (options.asrDevice !== undefined && options.asrModel === undefined) {
+  if (options.nonInteractive && options.asrDevice !== undefined && options.asrModel === undefined) {
     console.error("Error: --asr-device requires --asr-model.");
     process.exitCode = 1;
     return;
   }
+  if (options.asr && options.nonInteractive && options.asrModel === undefined) {
+    console.error("非交互式 ASR 配置需要 --asr-model <tiny|base|small>。");
+    process.exitCode = 1;
+    return;
+  }
+  const devicePreference = options.asrDevice ?? "auto";
 
-  // 非交互模式：只接受 env/global config 来源的可加载凭据（内存中已有值不算，
-  // 进程内不可复现），绝不提示、也绝不从 stdin/argv 读取凭据值
   if (options.nonInteractive) {
-    const source = credentialManager.getCredentialSource();
-    const creds = credentialManager.getCredentials();
-    if (source === "none" || creds === null) {
-      console.error(
-        "Error: setup --non-interactive requires loadable credentials from environment variables or the global config file.",
+    if (!options.asr) {
+      const source = credentialManager.getCredentialSource();
+      const creds = credentialManager.getCredentials();
+      if (source === "none" || creds === null) {
+        console.error(
+          "Error: setup --non-interactive requires loadable credentials from environment variables or the global config file.",
+        );
+        console.error(
+          "Set BILIBILI_SESSDATA, BILIBILI_BILI_JCT, and BILIBILI_DEDEUSERID, or run 'bilibili-mcp setup' once interactively.",
+        );
+        process.exitCode = 1;
+        return;
+      }
+      console.log(
+        "Credentials are loadable; non-interactive setup proceeds without prompting.",
       );
-      console.error(
-        "Set BILIBILI_SESSDATA, BILIBILI_BILI_JCT, and BILIBILI_DEDEUSERID, or run 'bilibili-mcp setup' once interactively.",
-      );
-      process.exitCode = 1;
-      return;
     }
-    console.log(
-      "Credentials are loadable; non-interactive setup proceeds without prompting.",
-    );
     if (options.asrModel === undefined) {
       console.log("No --asr-model given; setup complete without ASR installation.");
       return;
     }
-    const devicePreference = options.asrDevice ?? "auto";
     const result = await runAsr(options.asrModel, devicePreference);
     if (!reportAsrSetupResult(result, devicePreference)) {
       process.exitCode = 1;
@@ -625,13 +623,14 @@ export async function setupCredentials(
     console.error(
       "For non-interactive local status, use: npx -y @xzxzzx/bilibili-mcp@latest doctor --json",
     );
-    console.error(
-      "To configure credentials interactively, run: npx -y @xzxzzx/bilibili-mcp@latest setup",
-    );
-    process.exit(1);
+    console.error(options.asr
+      ? "非交互式配置可运行 bilibili-mcp setup --asr --non-interactive --asr-model small"
+      : "To configure credentials interactively, run: npx -y @xzxzzx/bilibili-mcp@latest setup");
+    process.exitCode = 1;
+    return;
   }
 
-  {
+  if (!options.asr) {
     const configured = await (configure ? configure() : setupAuthentication(askMenu));
     if (configured === false) {
       if (process.exitCode !== 130) process.exitCode = 1;
@@ -651,26 +650,25 @@ export async function setupCredentials(
     console.log(`ASR 已安装并就绪：${asrState.modelKey} / ${profile.device} / ${profile.computeType}`);
     console.log("重新配置会重建运行环境并验证设备；相同模型复用文件，更换模型需下载。");
   } else {
-    console.log(
-      "ASR 语音识别（可选）：安装本地 faster-whisper 模型，",
-    );
-    console.log(
-      "用于后续在没有 CC/AI 字幕时提供本地语音识别。setup 会用程序生成的短 WAV 验证设备，不访问 Bilibili。",
-    );
+    if (!options.asr) {
+      console.log("ASR 语音识别（可选）：安装本地 faster-whisper 模型，");
+      console.log("用于后续在没有 CC/AI 字幕时提供本地语音识别。setup 会用程序生成的短 WAV 验证设备，不访问 Bilibili。");
+    }
     if (asrState.kind !== "not_installed") {
       console.log("检测到已有 ASR，但安装不完整或设备尚未验证，需要修复或重新验证。");
     }
   }
 
-  const answer = await askMenu(reuseAsr ? "是否重新配置 ASR？[y/N] "
-    : asrState.kind === "not_installed" ? "是否现在安装？[y/N] " : "是否修复或重新验证 ASR？[y/N] ");
-  if (answer.toLowerCase() !== "y" && answer.toLowerCase() !== "yes") {
-    console.log(reuseAsr ? "继续使用现有 ASR，无需重新安装。"
-      : "已跳过 ASR 安装或修复。稍后可重新运行 setup。");
-    return;
+  if (!options.asr) {
+    const answer = await askMenu(reuseAsr ? "是否重新配置 ASR？[y/N] "
+      : asrState.kind === "not_installed" ? "是否现在安装？[y/N] " : "是否修复或重新验证 ASR？[y/N] ");
+    if (answer.toLowerCase() !== "y" && answer.toLowerCase() !== "yes") {
+      console.log(reuseAsr ? "继续使用现有 ASR，无需重新安装。"
+        : "已跳过 ASR 安装或修复。稍后可重新运行 setup --asr。");
+      return;
+    }
   }
 
-  // Model selector
   console.log("");
   console.log("请选择模型（输入数字或名称，Enter 默认推荐 small）：");
   for (let i = 0; i < ASR_MODEL_SPECS.length; i++) {
@@ -690,27 +688,34 @@ export async function setupCredentials(
     }
   }
 
-  // TS narrows after while (modelKey === null) exits
-  const resolvedKey: AsrModelKey = modelKey;
-  const spec = resolveModelSpec(resolvedKey);
+  const spec = resolveModelSpec(modelKey);
   console.log(`已选择：${spec.key}（约 ${spec.approximateMB} MB）`);
-  console.log("");
-  console.log("请选择执行设备（Enter 默认 auto）：");
-  console.log("  auto：优先验证 NVIDIA GPU；失败时解释原因并验证 CPU 回退");
-  console.log("  cpu：仅验证 CPU INT8，不探测 GPU");
-  console.log("  cuda：必须通过 CUDA Float16 验证；失败时不回退 CPU");
-  let devicePreference: AsrDevicePreference | null = null;
-  while (devicePreference === null) {
-    devicePreference = parseDeviceChoice(await askMenu("> "));
-    if (devicePreference === null) {
-      console.log("无效选择，请输入 auto、cpu 或 cuda，或直接按 Enter 选择 auto。");
-    }
-  }
-  console.log("正在安装 ASR 模型，可能需要几分钟...");
   const result = await runAsr(modelKey, devicePreference);
 
   if (!reportAsrSetupResult(result, devicePreference)) {
     process.exitCode = 1;
+  }
+}
+
+async function runAsrSetup(
+  modelKey: AsrModelKey,
+  devicePreference: AsrDevicePreference,
+  interactive: boolean,
+): Promise<AsrSetupResult> {
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  process.once("SIGINT", cancel);
+  try {
+    if (interactive) {
+      const preflight = await runAsrPreflight({ modelKey, signal: controller.signal });
+      if (!preflight.ok) return { success: false, error: `${preflight.reason} ${preflight.suggestion}` };
+    }
+    return await runAsrInstallation({
+      modelKey, devicePreference, signal: controller.signal,
+      onStage: (stage) => console.log(`  ${stage}`),
+    });
+  } finally {
+    process.removeListener("SIGINT", cancel);
   }
 }
 
@@ -748,27 +753,24 @@ export function createCli() {
   cli
     .command("setup")
     .description("配置 Bilibili 凭证和可选 ASR（交互式需要终端，--non-interactive 供自动化使用）")
-    .option("--non-interactive", "非交互模式：使用已有的 env/global config 凭据，绝不提示")
+    .option("--asr", "跳过登录，直接安装、修复或重新配置本地 ASR")
+    .option("--non-interactive", "非交互模式（与 --asr 同用时需指定 --asr-model）")
     .option("--asr-model <tiny|base|small>", "非交互模式下的 ASR 模型（需与 --non-interactive 同用）")
-    .option("--asr-device <auto|cpu|cuda>", "非交互模式下的 ASR 设备偏好（默认 auto，需与 --asr-model 同用）")
-    .action(async (cmdOptions: { nonInteractive?: boolean; asrModel?: string; asrDevice?: string }) => {
+    .option("--asr-device <auto|cpu|cuda>", "ASR 设备偏好（默认 auto，非交互模式下需指定 --asr-model）")
+    .action(async (cmdOptions: { asr?: boolean; nonInteractive?: boolean; asrModel?: string; asrDevice?: string }) => {
       const options: SetupCredentialsOptions = {
+        asr: cmdOptions.asr,
         nonInteractive: Boolean(cmdOptions.nonInteractive),
       };
       if (cmdOptions.asrModel !== undefined) {
-        const key = cmdOptions.asrModel.trim().toLowerCase() as AsrModelKey;
-        let resolvedKey: AsrModelKey | undefined;
-        try {
-          resolvedKey = resolveModelSpec(key).key;
-        } catch {
-          resolvedKey = undefined;
-        }
-        if (resolvedKey === undefined) {
+        const key = cmdOptions.asrModel.trim().toLowerCase();
+        const model = ASR_MODEL_SPECS.find((spec) => spec.key === key);
+        if (model === undefined) {
           console.error("Error: --asr-model must be one of: tiny, base, small");
           process.exitCode = 1;
           return;
         }
-        options.asrModel = resolvedKey;
+        options.asrModel = model.key;
       }
       if (cmdOptions.asrDevice !== undefined) {
         const devicePreference = resolveDevicePreference(cmdOptions.asrDevice.trim().toLowerCase());
@@ -781,8 +783,7 @@ export function createCli() {
       }
       await setupCredentials(
         undefined,
-        async (modelKey: AsrModelKey, devicePreference: AsrDevicePreference) =>
-          runAsrInstallation({ modelKey, devicePreference, onStage: (s) => console.log(`  ${s}`) }),
+        (modelKey, devicePreference) => runAsrSetup(modelKey, devicePreference, !options.nonInteractive),
         askVisible,
         options,
       );
