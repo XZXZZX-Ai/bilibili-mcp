@@ -1,3 +1,4 @@
+import { assertCursorFields, decodeCursor, encodeCursor } from "../utils/pagination-cursor.js";
 import { runWithUpstreamRisk } from "./upstream-risk.js";
 import { CREDENTIAL_EXPIRED_EN, CREDENTIAL_EXPIRED_RECOVERY_EN } from "../utils/credential-guidance.js";
 import { credentialManager } from "../utils/credentials.js";
@@ -37,7 +38,6 @@ const SERIES_MEMBERS_PATH = "/x/series/archives";
 const DYNAMIC_FEED_PATH = "/x/polymer/web-dynamic/v1/feed/space";
 const PAGE_SIZE = 20;
 const CURSOR_VERSION = 1;
-const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
 const DYNAMIC_OFFSET_RE = /^[\x21-\x7e]+$/;
 const MAX_DYNAMIC_OFFSET_BYTES = 96;
 export const MAX_CREATOR_NAME_BYTES = 128;
@@ -167,29 +167,6 @@ function isExplicitTruthy(value: unknown): boolean {
   );
 }
 
-function base64urlEncode(value: string): string {
-  const b64 = Buffer.from(value, "utf-8").toString("base64");
-  return b64.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
-}
-
-function base64urlDecode(value: string): string {
-  if (value.length % 4 === 1) {
-    throw new Error("invalid base64url length");
-  }
-  const pad = value.length % 4 === 0 ? "" : "=".repeat(4 - (value.length % 4));
-  const b64 = `${value}${pad}`.replace(/-/g, "+").replace(/_/g, "/");
-  const decoded = Buffer.from(b64, "base64");
-  const canonical = decoded
-    .toString("base64")
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_")
-    .replace(/=+$/g, "");
-  if (canonical !== value) {
-    throw new Error("non-canonical base64url");
-  }
-  return decoded.toString("utf-8");
-}
-
 export type ResolvedCreatorContentCursor =
   | {
       mid: number;
@@ -237,7 +214,7 @@ export function encodeCreatorContentCursor(
     page,
     ...(containerId === undefined ? {} : { container_id: containerId }),
   };
-  return base64urlEncode(JSON.stringify(payload));
+  return encodeCursor(payload);
 }
 
 export function encodeCreatorDynamicsCursor(
@@ -248,46 +225,16 @@ export function encodeCreatorDynamicsCursor(
     throw new ValidationError("cursor mid must be a positive safe integer");
   }
   assertDynamicOffset(offset);
-  return base64urlEncode(
-    JSON.stringify({ version: CURSOR_VERSION, mid, section: "dynamics", offset }),
-  );
+  return encodeCursor({ version: CURSOR_VERSION, mid, section: "dynamics" }, offset);
 }
 
 export function decodeCreatorContentCursor(
   cursor: string,
 ): ResolvedCreatorContentCursor {
-  if (typeof cursor !== "string") {
-    throw new ValidationError("cursor must be a string");
-  }
-  if (cursor.length < 1 || cursor.length > 256) {
-    throw new ValidationError("cursor length must be between 1 and 256");
-  }
-  if (!BASE64URL_RE.test(cursor)) {
-    throw new ValidationError(
-      "cursor must contain only base64url characters",
-    );
-  }
-
-  let decoded: string;
-  try {
-    decoded = base64urlDecode(cursor);
-  } catch {
-    throw new ValidationError("cursor is not valid base64url");
-  }
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(decoded);
-  } catch {
-    throw new ValidationError("cursor is not valid JSON");
-  }
-
-  if (!isRecord(parsed)) {
-    throw new ValidationError("cursor payload must be a JSON object");
-  }
+  const parsed = decodeCursor(cursor);
   if (parsed.version !== CURSOR_VERSION) {
     throw new ValidationError(
-      `cursor version ${String(parsed.version)} is not supported`,
+      `cursor version ${typeof parsed.version === "number" ? parsed.version : "unknown"} is not supported`,
     );
   }
   if (!isPositiveSafeInteger(parsed.mid)) {
@@ -299,9 +246,7 @@ export function decodeCreatorContentCursor(
     throw new ValidationError("cursor section is not supported");
   }
   if (parsed.section === "dynamics") {
-    if (parsed.page !== undefined || parsed.container_id !== undefined) {
-      throw new ValidationError("dynamic cursor contains paged fields");
-    }
+    assertCursorFields(parsed, ["version", "mid", "section", "offset"]);
     assertDynamicOffset(parsed.offset);
     return {
       mid: parsed.mid,
@@ -309,6 +254,7 @@ export function decodeCreatorContentCursor(
       offset: parsed.offset,
     };
   }
+  assertCursorFields(parsed, ["version", "mid", "section", "page", "container_id"]);
   if (!isPositiveSafeInteger(parsed.page)) {
     throw new ValidationError("cursor page must be a positive safe integer");
   }

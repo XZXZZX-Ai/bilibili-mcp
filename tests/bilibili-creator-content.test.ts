@@ -84,6 +84,12 @@ describe("creator content cursor encode/decode", () => {
     expect(encodeCreatorDynamicsCursor(MID, "1234567890")).toBe(cursor);
   });
 
+  it("accepts a legacy dynamics cursor with its offset inline", () => {
+    const payload = { version: 1, mid: MID, section: "dynamics", offset: "a\\b" };
+    const cursor = Buffer.from(JSON.stringify(payload)).toString("base64url");
+    expect(decodeCreatorContentCursor(cursor)).toEqual({ mid: MID, section: "dynamics", offset: "a\\b" });
+  });
+
   it("keeps dynamics cursors within the public bound and rejects unsafe offsets", () => {
     const cursor = encodeCreatorDynamicsCursor(
       Number.MAX_SAFE_INTEGER,

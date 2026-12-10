@@ -86,14 +86,9 @@ describe("encodeFavoritesCursor / decodeFavoritesCursor round-trip", () => {
     expect(encodeFavoritesCursor(1, 1)).toMatch(/^[A-Za-z0-9_-]+$/);
   });
 
-  it("encodes the expected payload shape", () => {
-    const token = encodeFavoritesCursor(7, 2);
-    const decoded = Buffer.from(token, "base64").toString("utf-8");
-    expect(JSON.parse(decoded)).toEqual({
-      version: 1,
-      folder_id: 7,
-      page: 2,
-    });
+  it("accepts a legacy cursor emitted before checksum protection", () => {
+    const legacy = Buffer.from(JSON.stringify({ version: 1, folder_id: 7, page: 2 })).toString("base64url");
+    expect(decodeFavoritesCursor(legacy)).toEqual({ folderId: 7, page: 2 });
   });
 });
 
@@ -141,7 +136,7 @@ describe("decodeFavoritesCursor strict validation", () => {
   });
 
   it("rejects a non-canonical base64url token with an ignored trailing sextet", () => {
-    const bad = `${encodeFavoritesCursor(1, 1)}A`;
+    const bad = "AB";
     expect(() => decodeFavoritesCursor(bad)).toThrow(
       "cursor is not valid base64url",
     );

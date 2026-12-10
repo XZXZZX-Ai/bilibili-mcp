@@ -1,3 +1,5 @@
+import { ValidationError } from "./errors.js";
+
 /**
  * BV号工具模块
  * 提供BV号的提取、验证和处理功能
@@ -11,22 +13,16 @@
  * @throws 当无法提取BV号时抛出错误
  */
 export function extractBVId(input: string): string {
-  if (!input) {
-    throw new Error('Input cannot be empty');
+  if (typeof input !== 'string' || input.length === 0) {
+    throw new ValidationError('Input cannot be empty');
   }
 
-  // 尝试从URL中提取BV号
   const urlMatch = input.match(/(BV[a-zA-Z0-9]{10})/);
   if (urlMatch) {
     return urlMatch[1];
   }
 
-  // 直接验证是否为BV号
-  if (/^BV[a-zA-Z0-9]{10}$/.test(input)) {
-    return input;
-  }
-
-  throw new Error('Invalid Bilibili video ID or URL');
+  throw new ValidationError('Invalid Bilibili video ID or URL');
 }
 
 /**

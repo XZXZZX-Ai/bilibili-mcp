@@ -15,7 +15,7 @@ interface LogEntry {
 }
 
 const SENSITIVE_KEY_PATTERN =
-  /cookie|authorization|sessdata|bili_jct|dedeuserid|token|secret|(?:^|_)(?:mid|media_id|folder_id)$/i;
+  /cookie|authorization|sessdata|bili_jct|dedeuserid|token|secret|api[_-]?key|(?:^|_)(?:mid|media_id|folder_id)$/i;
 
 function redactString(value: string): string {
   const prebounded = truncateUtf8(
@@ -25,7 +25,13 @@ function redactString(value: string): string {
   ).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "");
   const redacted = prebounded
     .replace(
-      /((?:BILIBILI_)?(?:SESSDATA|BILI_JCT|DEDEUSERID)\s*=\s*["']?)[^"';\s,]+/gi,
+      /("(?:cookie|authorization|(?:BILIBILI_)?(?:sessdata|bili_jct|dedeuserid)|token|secret|(?:x[-_])?api[-_]?(?:key|token))"\s*:\s*")(?:\\.|[^"\\])*/gi,
+      "$1***",
+    )
+    .replace(/(\b(?:set-)?cookie\s*[:=]\s*)[^\r\n]*/gi, "$1***")
+    .replace(/(\b(?:x[-_])?api[-_]?(?:key|token)\s*[:=]\s*["']?)[^"';\s,]+/gi, "$1***")
+    .replace(
+      /((?:BILIBILI_)?(?:SESSDATA|BILI_JCT|DEDEUSERID)\s*=\s*"?)[^";\s,]+/gi,
       "$1***",
     )
     .replace(

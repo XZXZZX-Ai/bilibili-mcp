@@ -1,3 +1,4 @@
+import { assertCursorFields, decodeCursor, encodeCursor } from "../utils/pagination-cursor.js";
 import { runWithUpstreamRisk } from "./upstream-risk.js";
 import { CREDENTIAL_EXPIRED_EN, CREDENTIAL_EXPIRED_RECOVERY_EN } from "../utils/credential-guidance.js";
 import { credentialManager } from "../utils/credentials.js";
@@ -23,7 +24,6 @@ const FOLDERS_PATH = "/x/v3/fav/folder/created/list-all";
 const RESOURCES_PATH = "/x/v3/fav/resource/list";
 const PAGE_SIZE = 20;
 const CURSOR_VERSION = 1;
-const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
 export const MAX_FAVORITE_FOLDERS = 100;
 export const MAX_FAVORITE_FOLDER_TITLE_BYTES = 256;
 export const MAX_FAVORITE_VIDEO_TITLE_BYTES = 512;
@@ -69,29 +69,6 @@ function cleanText(value: unknown, maxCharacters: number): string {
   return boundedRemoteText(value, maxCharacters);
 }
 
-function base64urlEncode(value: string): string {
-  const b64 = Buffer.from(value, "utf-8").toString("base64");
-  return b64.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
-}
-
-function base64urlDecode(value: string): string {
-  if (value.length % 4 === 1) {
-    throw new Error("invalid base64url length");
-  }
-  const pad = value.length % 4 === 0 ? "" : "=".repeat(4 - (value.length % 4));
-  const b64 = `${value}${pad}`.replace(/-/g, "+").replace(/_/g, "/");
-  const decoded = Buffer.from(b64, "base64");
-  const canonical = decoded
-    .toString("base64")
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_")
-    .replace(/=+$/g, "");
-  if (canonical !== value) {
-    throw new Error("non-canonical base64url");
-  }
-  return decoded.toString("utf-8");
-}
-
 export interface ResolvedCursor {
   folderId: number;
   page: number;
@@ -114,44 +91,17 @@ export function encodeFavoritesCursor(
     folder_id: folderId,
     page,
   };
-  return base64urlEncode(JSON.stringify(payload));
+  return encodeCursor(payload);
 }
 
 export function decodeFavoritesCursor(cursor: string): ResolvedCursor {
-  if (typeof cursor !== "string") {
-    throw new ValidationError("cursor must be a string");
-  }
-  if (cursor.length < 1 || cursor.length > 256) {
-    throw new ValidationError("cursor length must be between 1 and 256");
-  }
-  if (!BASE64URL_RE.test(cursor)) {
-    throw new ValidationError(
-      "cursor must contain only base64url characters",
-    );
-  }
-
-  let decoded: string;
-  try {
-    decoded = base64urlDecode(cursor);
-  } catch {
-    throw new ValidationError("cursor is not valid base64url");
-  }
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(decoded);
-  } catch {
-    throw new ValidationError("cursor is not valid JSON");
-  }
-
-  if (!isRecord(parsed)) {
-    throw new ValidationError("cursor payload must be a JSON object");
-  }
+  const parsed = decodeCursor(cursor);
   if (parsed.version !== CURSOR_VERSION) {
     throw new ValidationError(
-      `cursor version ${String(parsed.version)} is not supported`,
+      `cursor version ${typeof parsed.version === "number" ? parsed.version : "unknown"} is not supported`,
     );
   }
+  assertCursorFields(parsed, ["version", "folder_id", "page"]);
   if (!isPositiveSafeInteger(parsed.folder_id)) {
     throw new ValidationError(
       "cursor folder_id must be a positive safe integer",
