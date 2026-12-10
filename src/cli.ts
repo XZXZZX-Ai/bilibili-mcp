@@ -5,7 +5,14 @@ import { Command } from "commander";
 import os from "os";
 import { fileURLToPath } from "url";
 import { server } from "./server.js";
-import { credentialManager, isCookieValue } from "./utils/credentials.js";
+import { credentialManager, type BilibiliCredentials } from "./utils/credentials.js";
+import { readHiddenCredentialPaste } from "./utils/credential-input.js";
+import {
+  credentialFields,
+  credentialFieldLabels,
+  parseCredentialPaste,
+  type CredentialField,
+} from "./utils/credential-paste.js";
 import {
   CREDENTIAL_RELOAD_ZH,
   CREDENTIAL_SETUP_COMMAND,
@@ -15,7 +22,6 @@ import { checkLoginStatus } from "./bilibili/http.js";
 import { loginWithQr, QrLoginError } from "./bilibili/qr-login.js";
 import { BilibiliAPIError } from "./utils/errors.js";
 import { throwIfAborted, createAbortError } from "./security/operation-context.js";
-import { Writable } from "stream";
 import { redactSecrets } from "./utils/logger.js";
 import { buildPackageUpdateInfo } from "./utils/update-check.js";
 import { BoundedStdioServerTransport } from "./server/bounded-stdio-transport.js";
@@ -146,21 +152,12 @@ const packageJson = JSON.parse(
   fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"),
 );
 
-async function askInput(question: string, signal?: AbortSignal, hidden = false): Promise<string> {
+async function askVisible(question: string, signal?: AbortSignal): Promise<string> {
   const readline = await import("readline");
   throwIfAborted(signal);
-  const mutedOutput = new Writable({
-    write(chunk, encoding, callback) {
-      if (!(mutedOutput as Writable & { muted?: boolean }).muted) {
-        process.stdout.write(chunk, encoding as BufferEncoding);
-      }
-      callback();
-    },
-  }) as Writable & { muted?: boolean };
-
   const rl = readline.createInterface({
     input: process.stdin,
-    output: mutedOutput,
+    output: process.stdout,
     terminal: true,
   });
 
@@ -172,19 +169,63 @@ async function askInput(question: string, signal?: AbortSignal, hidden = false):
       signal?.removeEventListener("abort", abort);
       reject(createAbortError());
     });
-    mutedOutput.muted = false;
     rl.question(question, (answer) => {
-      mutedOutput.muted = false;
-      if (hidden) process.stdout.write("\n");
       resolve(answer.trim());
       rl.close();
     });
-    mutedOutput.muted = hidden;
   });
 }
 
-const askHidden = (question: string, signal?: AbortSignal) => askInput(question, signal, true);
-const askVisible = (question: string, signal?: AbortSignal) => askInput(question, signal);
+type SecretPrompt = (question: string, signal?: AbortSignal) => Promise<string>;
+
+class ManualCredentialError extends Error {}
+
+function displayCredentialFields(fields: readonly CredentialField[]): string {
+  return fields.map((field) => credentialFieldLabels[field]).join("、");
+}
+
+async function readManualCredentials(askSecret?: SecretPrompt, signal?: AbortSignal): Promise<BilibiliCredentials> {
+  console.log("1. 在浏览器打开 bilibili.com 并登录。");
+  console.log("2. 按 F12 打开开发者工具，切到「网络 (Network)」，选一个请求，复制请求头里的 Cookie，或右键选择「复制为 cURL」。");
+  console.log("3. 在下方粘贴后按 Enter。输入不会回显。如果仍在等待，再按一次 Enter，用空行结束。");
+
+  const read = async (question: string, field: CredentialField) => {
+    throwIfAborted(signal);
+    const result = askSecret
+      ? parseCredentialPaste(await askSecret(question, signal), field)
+      : await readHiddenCredentialPaste(question, field, signal);
+    throwIfAborted(signal);
+    if (result.kind !== "error") return result.fields;
+    if (result.reason === "invalid-fields") {
+      throw new ManualCredentialError("以下字段无效：" + displayCredentialFields(result.invalid) + "。");
+    }
+    const messages = {
+      "too-large": "粘贴内容超过 64 KiB，请只复制 Cookie 或单个 cURL 请求。",
+      "invalid-json": "JSON 格式不完整或无效。",
+      "empty": "输入为空。",
+      "unrecognized": "没有识别到所需的 Cookie 字段。",
+      "not-text": "未收到可解析的文本。",
+    };
+    throw new ManualCredentialError(messages[result.reason]);
+  };
+
+  let fields = await read("粘贴 Cookie、cURL、JSON 或单独的 SESSDATA：", "sessdata");
+  for (;;) {
+    const { sessdata, bili_jct, dedeuserid } = fields;
+    if (sessdata !== undefined && bili_jct !== undefined && dedeuserid !== undefined) {
+      return { sessdata, bili_jct, dedeuserid, expiresAt: Date.now() + 30 * 24 * 60 * 60 * 1000 };
+    }
+    const recognized = credentialFields.filter((field) => fields[field] !== undefined);
+    const missing = credentialFields.filter((field) => fields[field] === undefined);
+    console.log("已识别：" + displayCredentialFields(recognized) + "。还缺：" + displayCredentialFields(missing) + "。");
+    const field = missing[0];
+    const additional = await read(credentialFieldLabels[field] + "（也可粘贴整段）：", field);
+    if (!missing.some((name) => additional[name] !== undefined)) {
+      throw new ManualCredentialError("仍然缺少 " + displayCredentialFields(missing) + "。");
+    }
+    fields = { ...fields, ...additional };
+  }
+}
 
 export function parseModelChoice(input: string): AsrModelKey | null {
   const trimmed = input.trim().toLowerCase();
@@ -212,30 +253,25 @@ async function startServer() {
 }
 
 export async function configureCredentials(
-  askHiddenFn: (question: string) => Promise<string> = askHidden,
+  askHiddenFn?: SecretPrompt,
 ): Promise<boolean> {
-  console.log("请输入您的 Bilibili 凭证信息（可从浏览器开发者工具中获取）：");
   console.log(`也可以通过 ${CREDENTIAL_SETUP_COMMAND} 扫码登录（推荐）。`);
-  console.log("输入内容不会在终端回显。");
-
-  const sessdata = (await askHiddenFn("SESSDATA: ")).trim();
-  const bili_jct = (await askHiddenFn("bili_jct: ")).trim();
-  const dedeuserid = (await askHiddenFn("DedeUserID: ")).trim();
-
-  if (!isCookieValue(sessdata) || !isCookieValue(bili_jct) || !isCookieValue(dedeuserid)) {
-    console.error("配置未保存：SESSDATA、bili_jct 和 DedeUserID 必须是有效的 Cookie 字段值。已有凭据保留。");
-    process.exitCode = 1;
+  let credentials: BilibiliCredentials;
+  try {
+    credentials = await readManualCredentials(askHiddenFn);
+  } catch (error) {
+    if (error instanceof Error && error.name === "AbortError") {
+      console.log("操作已取消。");
+      process.exitCode = 130;
+    } else {
+      const reason = error instanceof ManualCredentialError ? error.message : "读取凭证失败。";
+      console.error("配置未保存。" + reason + "已有凭据保留。");
+      process.exitCode = 1;
+    }
     return false;
   }
 
   try {
-    const credentials = {
-      sessdata,
-      bili_jct,
-      dedeuserid,
-      expiresAt: Date.now() + 30 * 24 * 60 * 60 * 1000,
-    };
-
     credentialManager.saveToFile(credentials);
     credentialManager.setCredentials(credentials);
 
@@ -247,8 +283,8 @@ export async function configureCredentials(
     console.log("");
     console.log(CREDENTIAL_RELOAD_ZH);
     return true;
-  } catch (error) {
-    console.error("配置失败：", redactSecrets(error));
+  } catch {
+    console.error("配置失败，无法保存凭证。已有凭据保留。");
     process.exit(1);
   }
 }
@@ -428,7 +464,7 @@ export async function setupAuthentication(
   ask: (question: string, signal?: AbortSignal) => Promise<string> = askVisible,
   verify: typeof checkLoginStatus = checkLoginStatus,
   acquireQr: typeof loginWithQr = loginWithQr,
-  askSecret: (question: string, signal?: AbortSignal) => Promise<string> = ask === askVisible ? askHidden : ask,
+  askSecret: SecretPrompt | undefined = ask === askVisible ? undefined : ask,
 ): Promise<boolean> {
   const controller = new AbortController();
   const { signal } = controller;
@@ -477,25 +513,15 @@ export async function setupAuthentication(
     do { method = await prompt("1. 扫码登录（推荐，默认；使用手机 B站 App） / 2. 手动 Cookie："); }
     while (!["", "1", "2"].includes(method));
     while (true) {
+      let failure = "读取凭证失败。";
       try {
-        // Credential values are case-sensitive; only menu choices are normalized.
-        const read = async (question: string) => {
-          throwIfAborted(signal);
-          const value = (await askSecret(question, signal)).trim();
-          throwIfAborted(signal);
-          return value;
-        };
-        if (method === "2") console.log("手动 Cookie 登录：请从浏览器开发者工具获取，输入不会回显。");
-        const candidate = method === "2" ? {
-          sessdata: await read("SESSDATA: "),
-          bili_jct: await read("bili_jct: "),
-          dedeuserid: await read("DedeUserID: "),
-          expiresAt: Date.now() + 30 * 24 * 60 * 60 * 1000,
-        } : await acquireQr(signal);
+        const candidate = method === "2" ? await readManualCredentials(askSecret, signal) : await acquireQr(signal);
         throwIfAborted(signal);
+        failure = "暂时无法完成登录验证。";
         const result = await verify(candidate, signal);
         throwIfAborted(signal);
-        if (!result.isLogin) throw new Error("Candidate rejected");
+        if (!result.isLogin) throw new ManualCredentialError("Bilibili 未接受这组登录凭证。");
+        failure = "无法保存新凭证。";
         credentialManager.saveToFile(candidate);
         if (!envOverrides) credentialManager.setCredentials(candidate);
         console.log(envOverrides
@@ -506,7 +532,15 @@ export async function setupAuthentication(
       } catch (error) {
         throwIfAborted(signal);
         if (error instanceof Error && error.name === "AbortError") throw error;
-        if (method === "2") throw error;
+        if (method === "2") {
+          const reason = error instanceof ManualCredentialError ? error.message : failure;
+          console.error(reason + "已有凭证保持不变。");
+          const recovery = await prompt("r. 重新粘贴 / q. 改用扫码登录 / Enter. 退出：");
+          if (recovery === "r") continue;
+          if (recovery === "q") { method = "1"; continue; }
+          process.exitCode = 1;
+          return false;
+        }
         console.error(error instanceof QrLoginError ? error.message : "新凭证验证或保存失败；已有凭证保持不变。");
         const recovery = await prompt("r. 重新生成二维码 / m. 手动 Cookie / Enter. 退出：");
         if (recovery === "r") continue;

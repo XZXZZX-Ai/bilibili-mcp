@@ -38,6 +38,22 @@ it("falls back to manual after a QR failure without another QR attempt", async (
   expect(acquire).toHaveBeenCalledOnce();
   expect(verify.mock.calls[0][0].sessdata).toBe("synthetic-manual");
 });
+it("switches from a rejected manual paste back to QR and saves only the QR candidate", async () => {
+  const ask = vi.fn().mockResolvedValueOnce("2").mockResolvedValueOnce("q");
+  const askSecret = vi.fn().mockResolvedValueOnce("Cookie: SESSDATA=synthetic-manual; bili_jct=manual-csrf; DedeUserID=30003");
+  const verify = vi.fn().mockResolvedValueOnce({ isLogin: false }).mockResolvedValueOnce({ isLogin: true });
+  const acquire = vi.fn().mockResolvedValue(candidate);
+
+  expect(await setupAuthentication(ask, verify, acquire, askSecret)).toBe(true);
+  expect(askSecret).toHaveBeenCalledOnce();
+  expect(ask).toHaveBeenNthCalledWith(2, expect.stringContaining("q. 改用扫码登录"), expect.any(AbortSignal));
+  expect(acquire).toHaveBeenCalledExactlyOnceWith(expect.any(AbortSignal));
+  expect(verify).toHaveBeenCalledTimes(2);
+  expect(verify).toHaveBeenNthCalledWith(2, candidate, expect.any(AbortSignal));
+  expect(credentialManager.saveToFile).toHaveBeenCalledExactlyOnceWith(candidate);
+  expect(JSON.stringify([...vi.mocked(console.error).mock.calls, ...vi.mocked(console.log).mock.calls]))
+    .not.toMatch(/synthetic-manual|manual-csrf|30003|synthetic-qr|20002/);
+});
 it("does not save or enter recovery after cancellation while acquiring", async () => {
   const acquire = vi.fn(async () => { process.emit("SIGINT"); return candidate; });
   const ask = vi.fn().mockResolvedValue("");

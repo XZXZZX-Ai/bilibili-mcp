@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const original = {
@@ -141,6 +142,123 @@ async function seededStore() {
 }
 
 describe("credential file replacement", () => {
+  it("saves a full JSON paste after one hidden prompt", async () => {
+    const store = await seededStore();
+    const { configureCredentials } = await import("../src/cli.js");
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const ask = vi.fn().mockResolvedValueOnce(JSON.stringify(replacement));
+
+    expect(await configureCredentials(ask)).toBe(true);
+    expect(ask).toHaveBeenCalledOnce();
+    expect(JSON.parse(fs.readFileSync(store.GLOBAL_CONFIG_FILE, "utf8"))).toMatchObject({
+      sessdata: replacement.sessdata,
+      bili_jct: replacement.bili_jct,
+      dedeuserid: replacement.dedeuserid,
+    });
+    const output = JSON.stringify(log.mock.calls);
+    expect(output).toContain("凭证配置成功");
+    expect(output).not.toMatch(/synthetic-replacement-session|synthetic-original-csrf|20002/);
+  });
+
+  it.each(["multiline cURL", "multiline Cookie", "bracketed", "oversized", "Ctrl+C", "SIGINT"])("keeps input hidden through the terminal prompt during %s", async (outcome) => {
+    const store = await seededStore();
+    const { configureCredentials } = await import("../src/cli.js");
+    const input = new PassThrough();
+    const setRawMode = vi.fn();
+    const stdin = Object.getOwnPropertyDescriptor(process, "stdin");
+    Object.defineProperty(process, "stdin", { configurable: true, value: Object.assign(input, { isTTY: true, setRawMode }) });
+    const write = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const exitCode = process.exitCode;
+    const signalListeners = process.listenerCount("SIGINT");
+
+    try {
+      const result = configureCredentials();
+      await vi.waitFor(() => expect(setRawMode).toHaveBeenCalledWith(true));
+      if (outcome === "multiline Cookie") {
+        input.write("SESSDATA=" + replacement.sessdata + "\nbili_jct=" + replacement.bili_jct +
+          "\nDedeUserID=" + replacement.dedeuserid + "\n");
+        expect(setRawMode.mock.calls).toEqual([[true]]);
+        input.write("buvid3=synthetic-late-cookie\n\n");
+      } else {
+        if (outcome === "bracketed") {
+          input.write("\x1b[20");
+          input.write("0~");
+        }
+        input.write("curl 'https://example.invalid/' \\\r\n");
+        input.write("-H 'Cookie: SESSDATA=" + replacement.sessdata + "; bili_jct=" + replacement.bili_jct +
+          "; DedeUserID=" + replacement.dedeuserid + "' \\\r\n");
+      }
+      expect(fs.readFileSync(store.GLOBAL_CONFIG_FILE, "utf8")).toBe(store.bytes);
+      if (outcome === "multiline cURL") input.write("-H 'accept: */*'\r\n");
+      if (outcome === "bracketed") {
+        input.write("-H 'accept: */*'\x1b[2");
+        expect(fs.readFileSync(store.GLOBAL_CONFIG_FILE, "utf8")).toBe(store.bytes);
+        input.write("01~");
+      }
+      if (outcome === "oversized") {
+        input.write("密".repeat(22_000));
+        expect(setRawMode.mock.calls).toEqual([[true]]);
+        input.write("\r");
+      }
+      if (outcome === "Ctrl+C") input.write("-H 'accept: */*'\x03\r\n");
+      if (outcome === "SIGINT") process.emit("SIGINT");
+
+      const saved = outcome === "multiline cURL" || outcome === "multiline Cookie" || outcome === "bracketed";
+      expect(await result).toBe(saved);
+      expect(setRawMode.mock.calls).toEqual([[true], [false]]);
+      expect(process.listenerCount("SIGINT")).toBe(signalListeners);
+      const output = JSON.stringify([...write.mock.calls, ...log.mock.calls, ...error.mock.calls]);
+      expect(output).toContain("粘贴");
+      expect(output).not.toMatch(/synthetic-replacement-session|synthetic-original-csrf|synthetic-late-cookie|20002|密{4}/);
+      if (saved) {
+        expect(JSON.parse(fs.readFileSync(store.GLOBAL_CONFIG_FILE, "utf8"))).toMatchObject({
+          sessdata: replacement.sessdata, bili_jct: replacement.bili_jct, dedeuserid: replacement.dedeuserid,
+        });
+      } else {
+        if (outcome === "oversized") expect(error).toHaveBeenCalledWith(expect.stringContaining("超过 64 KiB"));
+        expect(process.exitCode).toBe(outcome === "oversized" ? 1 : 130);
+        expect(fs.readFileSync(store.GLOBAL_CONFIG_FILE, "utf8")).toBe(store.bytes);
+      }
+    } finally {
+      if (stdin) Object.defineProperty(process, "stdin", stdin);
+      input.destroy();
+      write.mockRestore();
+      process.exitCode = exitCode;
+    }
+  });
+
+  it("fills only the missing field after an unframed partial paste ends on a blank line", async () => {
+    const store = await seededStore();
+    const { configureCredentials } = await import("../src/cli.js");
+    const input = new PassThrough();
+    const stdin = Object.getOwnPropertyDescriptor(process, "stdin");
+    Object.defineProperty(process, "stdin", { configurable: true, value: input });
+    const write = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const result = configureCredentials();
+      input.write("Cookie: SESSDATA=" + replacement.sessdata + "; DedeUserID=" + replacement.dedeuserid + "\r");
+      expect(write).not.toHaveBeenCalledWith(expect.stringMatching(/^bili_jct/));
+      input.write("\n\r\n");
+      await vi.waitFor(() => expect(write).toHaveBeenCalledWith(expect.stringMatching(/^bili_jct/)));
+      input.write(replacement.bili_jct + "\r");
+      expect(await result).toBe(true);
+      expect(JSON.parse(fs.readFileSync(store.GLOBAL_CONFIG_FILE, "utf8"))).toMatchObject({
+        sessdata: replacement.sessdata, bili_jct: replacement.bili_jct, dedeuserid: replacement.dedeuserid,
+      });
+      expect(log).toHaveBeenCalledWith(expect.stringMatching(/已识别.*SESSDATA、DedeUserID.*还缺.*bili_jct/));
+      expect(JSON.stringify([...write.mock.calls, ...log.mock.calls, ...error.mock.calls]))
+        .not.toMatch(/synthetic-replacement-session|synthetic-original-csrf|20002/);
+    } finally {
+      if (stdin) Object.defineProperty(process, "stdin", stdin);
+      input.destroy();
+      write.mockRestore();
+    }
+  });
+
   it("keeps the effective login when direct config cannot save", async () => {
     const store = await seededStore();
     const { configureCredentials } = await import("../src/cli.js");
