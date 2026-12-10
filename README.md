@@ -168,7 +168,7 @@ Bilibili 会把部分视频的 AI 识别字幕标为 `ai-zh`、`ai-en`、`ai-ja`
 - `ai_subtitle` 是 Bilibili 的 AI 转录，可能不准确，不能当作人工校验过的引用。
 - `exclude_ai_subtitles: true`（两个工具都有，默认 `false`）：过滤全部 AI 字幕（`ai-zh`、`ai-en` 等），优先返回剩余的人工字幕；仅剩 AI 字幕时视为无字幕，`get_video_transcript` 可配合 `fallback_to_asr` / `fallback_to_description`，`get_video_info` 返回简介。
 - `force_asr: true`（仅 `get_video_transcript`，默认 `false`）：绕过字幕元数据与内容选择，直接用本地 ASR 转录当前这一 P；无需同时开启 `fallback_to_asr`，且优先于 `exclude_ai_subtitles`。
-- 每个选中的 `ai-*` 都会无条件双读并做确定性完整性评估，通过后才返回正文：跨读取稳定性（两次读取的正文不一致即不可用，适用于所有 `ai-*`）、语言（仅针对 `ai-zh`：≥80 Unicode 字母且 Han 占比 <10% 视为不匹配；其他 `ai-*` 语言不因非中文正文被拒绝）；不通过时 `fallback_to_asr: true` 调用本地 ASR，否则遵循 `fallback_to_description`；video-info 返回简介且不缓存。同语言但语义不符（稳定却离题的正文）是已接受的限制，可用 `force_asr` 或 `exclude_ai_subtitles` 控制；人工字幕保持单读，第二次读取的传输、超时、认证或解析失败照常作为错误返回。
+- 首次读取选中的 `ai-*` 字幕时会双读并做确定性完整性评估，通过后才返回正文：跨读取稳定性（两次读取的正文不一致即不可用，适用于所有 `ai-*`）、语言（仅针对 `ai-zh`：≥80 Unicode 字母且 Han 占比 <10% 视为不匹配；其他 `ai-*` 语言不因非中文正文被拒绝）；不通过时 `fallback_to_asr: true` 调用本地 ASR，否则遵循 `fallback_to_description`；video-info 返回简介且不缓存。同语言但语义不符（稳定却离题的正文）是已接受的限制，可用 `force_asr` 或 `exclude_ai_subtitles` 控制；人工字幕保持单读，第二次读取的传输、超时、认证或解析失败照常作为错误返回。
 
 ## 本地 ASR（可选）
 
@@ -196,7 +196,7 @@ npx -y @xzxzzx/bilibili-mcp@latest setup --asr
 
 **边界：**本地转录始终被约束在安全范围内——显式选择、资源受限、Cookie 隔离：
 
-- Bilibili 字幕优先。每个选中的 `ai-*` 轨都会读取两次以检查字幕完整性（Subtitle Integrity）。确认没有可用字幕后，可用 `fallback_to_asr: true` 启动本地转录。
+- Bilibili 字幕优先。每个选中的 `ai-*` 轨在缓存未命中时读取两次以检查字幕完整性（Subtitle Integrity）。确认没有可用字幕后，可用 `fallback_to_asr: true` 启动本地转录。
 - `force_asr: true` 是显式授权直接转录当前这一 P，与是否存在字幕无关，无需同时开启 `fallback_to_asr`。
 - MCP 调用不会下载或切换模型；模型只通过 `setup` 安装。
 - 一次只运行一个转录任务；单 P 时长上限 2 小时、音频上限 128 MiB、转录超时 30 分钟。
@@ -205,6 +205,12 @@ npx -y @xzxzzx/bilibili-mcp@latest setup --asr
 - 凭证、HTTP、限流等错误照常返回，不会被伪装成"没有字幕"。
 
 `ASR_NOT_READY`、`ASR_FAKE_IP_DNS`、`ASR_BUSY`、`ASR_TRANSCRIPTION_TIMEOUT` 等错误码的完整语义和安全处理方式见[工具参考](./docs/tool-reference.md)；遇到 Fake-IP 诊断时，不需要关闭整个代理。
+
+## 转录缓存、进度与风控
+
+- **会话转录缓存（Session Transcript Cache）**保存在服务器进程内存中，按凭证隔离。它最多保留 32 个分集、8 MiB、30 分钟，供 `get_video_info` 和 `get_video_transcript` 复用。同一分集的后续切片、时间戳和关键词查询可复用完整的字幕段。缓存随进程退出清除，缺失字幕、简介回退和错误不会写入缓存。
+- 实际执行托管本地 ASR 时，传入 `_meta.progressToken` 的模型上下文协议（MCP）客户端会收到 `notifications/progress`，显示音频下载、模型载入、转写和完成状态。消息只含通用阶段信息。
+- 12 个工具均声明只读和非破坏性 `ToolAnnotations`，仅凭证设置说明工具标为本地工具。收到 `UPSTREAM_RISK_CONTROL` 时请暂停自动重试。若响应包含 `details.retry_after_seconds`，等该接口族的冷却结束后再试。其他接口族、缓存命中和登录检查仍可继续。[工具参考](./docs/tool-reference.md#请求控制与缓存)
 
 ## 工具参考
 

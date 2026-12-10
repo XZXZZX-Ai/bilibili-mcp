@@ -23,6 +23,8 @@ This page preserves detailed behavior, parameters, examples, error contracts, an
 
 ## Tool capabilities and behavior
 
+All 12 MCP tools declare `readOnlyHint: true` and `destructiveHint: false`. The local `get_credential_setup_instructions` tool declares `openWorldHint: false`. The other 11 tools can access the network and declare `openWorldHint: true`.
+
 ### 1. Video Summarization (`get_video_info`)
 - Prioritizes retrieving CC or AI subtitles.
 - Automatically falls back to video title, description, and tags if no subtitles are available.
@@ -62,11 +64,11 @@ This page preserves detailed behavior, parameters, examples, error contracts, an
   - `max_matches`: Maximum matches to return (1-20, default 10).
   - `context_segments`: Context segments per match side (0-5, default 1).
 - By default, returns `SUBTITLE_UNAVAILABLE` error when no subtitles exist.
-- Precedence is fixed: native subtitles → explicit ASR → description only when both fallbacks are explicit and playback returns a valid empty audio set.
-- When any `ai-*` track is selected, `data_source` is `ai_subtitle`. Every selected `ai-*` track is unconditionally read twice and passes a deterministic integrity assessment before its body is returned: cross-read stability (two reads with different normalized bodies are unusable; applies to every `ai-*` language) and language (ai-zh only: a body with at least 80 Unicode letters and under 10% Han letters is an `ai-zh` mismatch; other `ai-*` languages are not rejected for being non-Chinese). Stable same-language bodies that are semantically off-topic are an accepted limitation, controlled by `force_asr` / `exclude_ai_subtitles`. Human subtitles stay single-read and are never assessed.
+- On a cache miss with no usable subtitles, the server attempts the authorized ASR or description fallback. If ASR is enabled, description fallback requires both explicit permission and a valid empty audio set from the playback API.
+- When any `ai-*` track is selected, `data_source` is `ai_subtitle`. On a cache miss, the selected `ai-*` track is read twice and passes a deterministic integrity assessment before its body is returned: cross-read stability (two reads with different normalized bodies are unusable; applies to every `ai-*` language) and language (ai-zh only: a body with at least 80 Unicode letters and under 10% Han letters is an `ai-zh` mismatch; other `ai-*` languages are not rejected for being non-Chinese). Stable same-language bodies that are semantically off-topic are an accepted limitation, controlled by `force_asr` / `exclude_ai_subtitles`. Human subtitles stay single-read and are never assessed.
 - An unusable body is never returned: `fallback_to_asr: true` invokes the local ASR; otherwise the existing `fallback_to_description` contract applies, with `SUBTITLE_UNAVAILABLE` when no fallback is authorized; `get_video_info` returns the description result without caching it. A transport, timeout, auth, or parse failure on the second read remains visible and never becomes an integrity failure or ASR trigger.
 - ASR starts only for a confirmed empty subtitle list, selected subtitle, or subtitle body, an `ai-*` track judged unusable by the integrity assessment (stability; language for ai-zh only. ASR only with explicit `fallback_to_asr`), or explicit `force_asr`. Cookie, HTTP, timeout, parse, anti-bot, and other API errors remain visible.
-- ASR uses the ready setup-managed model on CPU INT8 and one temporary audio file. MCP calls never download or switch models.
+- ASR uses the model and device profile verified by setup, with one temporary audio file. MCP calls never download or switch models.
 - Bounds: one Part up to 7,200 seconds; 128 MiB audio; 3 candidate URLs with 3 redirects each; 120-second download; 30-minute transcription; 2 MiB stdout; 10,000 segments; one active job and no queue.
 - Timestamps/range filtering/keyword search is incompatible with description fallback.
 - Cookie expiration always returns `COOKIE_EXPIRED`, never silently falls back.
@@ -100,8 +102,8 @@ This page preserves detailed behavior, parameters, examples, error contracts, an
 ### 8. Favorites Discovery (`list_bilibili_favorite_videos`)
 
 - Automatically discovers every created Favorite Folder of the currently logged-in account and walks Folder-by-Folder, page-by-page.
-- Each call returns at most one upstream resource page (fixed at 20 rows). `next_cursor` is an opaque, stateless, versioned base64url token that encodes only the next Folder ID and page number.
-- The cursor is strictly validated before any network request: type, length (1-256), charset (base64url only), JSON structure, supported version, positive safe-integer Folder ID, and positive safe-integer page.
+- Each call returns at most one upstream resource page (fixed at 20 rows). `next_cursor` is an opaque, stateless, versioned base64url token that encodes the next Folder ID, page number, and a checksum.
+- The cursor is strictly validated before any network request: type, length (1-256), charset (base64url only), checksum for newly issued tokens, field structure, supported version, positive safe-integer Folder ID, and positive safe-integer page.
 - Continuation rules: when the current Folder's `has_more=true`, the cursor points to the next page of the same Folder; when upstream returns an empty `medias` array (even if `has_more=true`) or when `has_more=false`, the cursor points to page 1 of the next Folder; the final Folder's terminal page omits `next_cursor`.
 - The same BVID in two Folders is returned once in each Folder context (Favorite Membership semantics); the MCP does not deduplicate across Folders.
 - `skipped_count` reports upstream rows that could not be safely normalized (for example, an invalid BVID or empty title); no replacement page is fetched.
@@ -116,7 +118,7 @@ This page preserves detailed behavior, parameters, examples, error contracts, an
 
 - Starts from one caller-selected, validated Creator `mid` and reads Bilibili space-page-visible content currently live; `section` is one of:
   - `overview`: returns one byte-bounded live profile reading (`name`, `bio`, `avatar_url`, `level`, `video_count`, and `live_state`; `follower_count` appears only when the upstream provides a valid `fans` fact — it is never fabricated as 0). `video_count` prefers the upstream `acc/info` value; only when the upstream profile does not provide it is one bounded `arc/search` count probe allowed (`pn=1, ps=1, order=pubdate`) — the tool never invents a count.
-  - `videos`: returns one page of the currently listable video catalog (at most 20 BVID metadata rows); `next_cursor` is an opaque, stateless, versioned base64url token encoding only the mid and the next page number.
+  - `videos`: returns one page of the currently listable video catalog (at most 20 BVID metadata rows); `next_cursor` is an opaque, stateless, versioned base64url token bound to the mid, section, and next page number.
   - `collections` / `series`: without `container_id`, separately lists Collection or Series containers; with the container ID returned by that section, reads one bounded `members` page from only the selected container. The families remain distinct and never reuse multi-Part Video or Favorite Folder semantics.
   - `dynamics`: returns one Creator Dynamic page (at most 20 rows) with bounded text, image URL and available dimensions, referenced BVIDs, publication time, and an explicit original relationship for reposts. An ordinary feed entry remains a Dynamic when its browser URL uses `/opus/`; dedicated long-form article/Opus-body extraction is not provided.
 - The cursor is strictly validated before any network request and binds the requested mid and section plus either a positive safe-integer page/optional container ID or the opaque upstream Dynamic offset; a mismatch or out-of-range value returns `VALIDATION_ERROR` with no request sent.
@@ -218,6 +220,7 @@ Supported error codes:
 | `NETWORK_ERROR` | Network request failed (HTTP 5xx, connection errors, etc.) | Retry later; check network/proxy/firewall if it keeps happening |
 | `NETWORK_TIMEOUT` | Request to Bilibili timed out | Retry later; check network/proxy/firewall if it keeps happening |
 | `API_RATE_LIMITED` | Bilibili API rate limit hit (HTTP 429) | Wait and retry; reduce request frequency or raise `BILIBILI_RATE_LIMIT_MS` |
+| `UPSTREAM_RISK_CONTROL` | Bilibili `-352`, HTTP `412`, or an endpoint-family cooldown | Pause automatic retries and wait at least `details.retry_after_seconds` when present |
 | `ACCESS_DENIED` | Bilibili denied access to a resource (permissions, private, region/account restrictions, removed) | Verify the resource and account access permissions; run the credential check if needed |
 | `PAID_VIDEO` | Video may require payment, membership, or extra permissions | Confirm in Bilibili; this MCP will not bypass paid or restricted access |
 | `COMMENTS_DISABLED` | Comments are disabled or restricted | Use transcript or metadata tools; confirm on the Bilibili page |
@@ -595,6 +598,21 @@ Returns: `comments[]` (author, content, likes, timestamp, has_timestamp), `summa
 ---
 
 ## Request controls and cache
+
+### Session Transcript Cache and progress
+
+The Session Transcript Cache lives in server memory and is partitioned by active credentials. It stores up to 32 Parts and 8 MiB for 30 minutes, evicting least recently used entries first. Verified Human Subtitles, verified Bilibili AI Subtitles, and nonempty ASR Transcripts can be reused for new time ranges, timestamps, and keyword searches. The cache clears when the process exits. Missing subtitles, description fallbacks, failed integrity checks, and request errors are skipped.
+
+`get_video_info` and `get_video_transcript` can share segments for the same Part and subtitle settings. `force_asr` checks only the ASR cache. Other requests prefer cached subtitles and can reuse cached ASR on a subtitle cache miss only with `fallback_to_asr: true`. Concurrent callers for the same Part and resolution mode share one request or transcription. Canceling one caller detaches that caller. The shared work stops if all callers cancel.
+
+To receive progress while Managed Local ASR runs, an MCP client can send a string or numeric `progressToken` in the `get_video_transcript` request `_meta`. The server uses that token in `notifications/progress` for audio download, model loading, transcription, and completion. Progress increases on a 0–100 scale. Updates within a stage are limited to about one every two seconds, and stage transitions and completion can update immediately. Each active caller with a token receives updates. Messages use generic stage names and omit local paths, media URLs, credentials, and transcript text.
+
+### Upstream Risk Cooldown
+
+The video, subtitle, and comment endpoints keep their built-in fallbacks. A first Bilibili `-352` on a protected request refreshes fingerprint and signing caches and retries once within the original request deadline. A final `-352` or HTTP `412` returns bilingual `UPSTREAM_RISK_CONTROL` guidance with `retryable: false` and `user_action_required: true`. Details include `endpoint_family` and either `api_code` or `status_code`.
+
+Two consecutive final risk failures within 60 seconds in the same endpoint family start a 15-second cooldown, followed by one recovery probe. A risk failure on that probe starts a 30-second cooldown. A successful probe resets the count. During cooldown, the response includes `details.retry_after_seconds`. Search, comments, creator content, favorites, and video have independent counters. Cache hits, local credential setup instructions, login checks, and other endpoint families remain available. Reloading credentials clears the cooldowns.
+
 
 Built-in request controls reduce the chance of triggering Bilibili risk checks or API rate limits:
 

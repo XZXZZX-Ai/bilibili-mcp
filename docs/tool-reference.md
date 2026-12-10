@@ -23,6 +23,8 @@
 
 ## 工具能力与行为边界
 
+全部 12 个 MCP 工具都声明 `readOnlyHint: true` 和 `destructiveHint: false`。`get_credential_setup_instructions` 声明 `openWorldHint: false`，其余 11 个可能访问网络的工具声明 `openWorldHint: true`。
+
 ### 1. 视频总结 (`get_video_info`)
 - 优先获取视频的 CC 或 AI 字幕
 - 无字幕时自动降级为视频标题、简介和标签
@@ -63,11 +65,11 @@
   - `max_matches`: 最大匹配数（1-20，默认10）
   - `context_segments`: 每个匹配前后的上下文段数（0-5，默认1）
 - 默认不降级：无字幕时返回 `SUBTITLE_UNAVAILABLE` 错误
-- 回退顺序固定为原生字幕 → 显式 ASR → 仅在播放 API 返回有效空音频集合且同时显式请求时使用视频描述
-- 选中任意 `ai-*` 时 `data_source` 为 `ai_subtitle`。每个选中的 `ai-*` 都会无条件双读并做确定性完整性评估，通过后才返回正文：跨读取稳定性（两次读取的正文不一致即不可用，适用于所有 `ai-*`）、语言（仅针对 `ai-zh`：正文含至少 80 个 Unicode 字母且 Han 占比低于 10% 视为不匹配；其他 `ai-*` 语言不因非中文正文被拒绝）。稳定但同语言语义不符的正文是已接受的限制，可用 `force_asr` / `exclude_ai_subtitles` 控制。人工字幕保持单读且不做评估
+- 缓存未命中且确认没有可用字幕时，按显式授权尝试 ASR 或简介回退。启用了 ASR 时，只有播放 API 返回有效的空音频集合且同时授权了简介回退，才会返回简介。
+- 选中任意 `ai-*` 时 `data_source` 为 `ai_subtitle`。缓存未命中时，选中的 `ai-*` 会双读并做确定性完整性评估，通过后才返回正文：跨读取稳定性（两次读取的正文不一致即不可用，适用于所有 `ai-*`）、语言（仅针对 `ai-zh`：正文含至少 80 个 Unicode 字母且 Han 占比低于 10% 视为不匹配；其他 `ai-*` 语言不因非中文正文被拒绝）。稳定但同语言语义不符的正文是已接受的限制，可用 `force_asr` / `exclude_ai_subtitles` 控制。人工字幕保持单读且不做评估
 - 完整性评估不通过时绝不返回正文：`fallback_to_asr: true` 调用本地 ASR；否则遵循 `fallback_to_description`，无授权回退时返回 `SUBTITLE_UNAVAILABLE`；`get_video_info` 返回简介结果且不缓存。第二次读取的传输/超时/认证/解析错误照常可见，不会转化为完整性失败或触发 ASR
 - 只有字幕列表、选中字幕或字幕正文被确认为空、完整性评估判定选中的 `ai-*` 不可用（稳定性；语言仅针对 `ai-zh`。仅在显式开启 `fallback_to_asr` 时触发 ASR），或 `force_asr` 显式请求时才触发 ASR；Cookie、HTTP、超时、解析、风控和其他 API 错误保持可见
-- ASR 使用 setup 管理的 ready 模型、CPU INT8 和一个临时音频文件；MCP 调用不会下载或切换模型
+- ASR 使用 setup 验证的就绪模型、设备配置和一个临时音频文件；MCP 调用不会下载或切换模型
 - 有界限制：单 Part 最长 7200 秒、音频 128 MiB、3 个候选地址/每个 3 次重定向、下载 120 秒、转录 30 分钟、stdout 2 MiB、10000 段、同时一个任务且不排队
 - 时间戳/区间过滤/关键词搜索与描述降级不兼容：请求 timed 输出或搜索时不会静默降级
 - Cookie 失效时始终返回 `COOKIE_EXPIRED`，不静默降级
@@ -101,8 +103,8 @@
 ### 8. 收藏夹发现 (`list_bilibili_favorite_videos`)
 
 - 从当前已登录账号自动发现所有创建的收藏夹，逐 Folder 逐页返回其中的视频成员。
-- 每次调用最多返回上游一页（固定 20 条）；`next_cursor` 是不透明、无状态、版本化的 base64url 令牌，仅包含下一个 Folder 与页码。
-- 游标在所有网络请求前严格校验：类型、长度（1-256）、字符集（仅 base64url）、JSON 结构、版本、正整数 Folder ID 与页码。
+- 每次调用最多返回上游一页（固定 20 条）；`next_cursor` 是不透明、无状态、版本化的 base64url 令牌，记录下一个 Folder 与页码，并带有检测损坏的校验和。
+- 游标在所有网络请求前严格校验：类型、长度（1-256）、字符集（仅 base64url）、校验和（旧版游标仍可用）、字段结构、版本、正整数 Folder ID 与页码。
 - 续读规则：当前 Folder 的 `has_more=true` 时游标指向同 Folder 下一页；上游返回空 `medias`（即使 `has_more=true`）或 `has_more=false` 时，游标指向下一个 Folder 的第 1 页；最后一个 Folder 的最后页省略 `next_cursor`。
 - 同一 BVID 出现在多个 Folder 中时，会在各自 Folder 上下文中各返回一次（“收藏成员关系”语义）；本 MCP 不做跨 Folder 去重。
 - `skipped_count` 报告上游返回但无法安全规范化的行数（如无效 BVID、空标题）；不会触发额外的替换请求。
@@ -117,7 +119,7 @@
 
 - 从调用方选定且已验证的一个 Creator `mid` 出发，读取 Bilibili 空间页面当前可见的实时内容，`section` 五选一：
   - `overview`：返回一个受字节限制的实时主页概览（名称、简介、头像、等级、`video_count` 和 `live_state`；`follower_count` 仅在上游提供有效 `fans` 事实时出现，绝不编造为 0）。`video_count` 优先取 `acc/info` 上游值；上游不提供时才允许一次有界的 `arc/search` 计数探测（`pn=1, ps=1, order=pubdate`），绝不自行编造计数。
-  - `videos`：返回当前可列出的视频目录的一页（最多 20 条 BVID 元数据行）；`next_cursor` 是不透明、无状态、版本化的 base64url 令牌，仅编码 mid 与下一页号。
+  - `videos`：返回当前可列出的视频目录的一页（最多 20 条 BVID 元数据行）；`next_cursor` 是不透明、无状态、版本化的 base64url 令牌，绑定 mid、内容段和下一页号。
   - `collections` / `series`：不传 `container_id` 时分别列出 Collection 或 Series 容器；传入该段返回的容器 ID 时，只遍历所选容器的一页 `members`。两类容器保持独立，不与多 Part Video 或 Favorite Folder 混用。
   - `dynamics`：返回一页 Creator Dynamic（最多 20 条），包括有界文字、图片 URL 与可用尺寸、关联 BVID、发布时间和转发时的原动态关系。普通动态即使浏览器 URL 使用 `/opus/` 仍是 Dynamic；不提取专门的长文/Opus 正文。
 - 游标在任何网络请求前严格校验，并绑定请求 mid、section，以及正安全整数页码与可选容器 ID，或 `dynamics` 的不透明上游 offset；不匹配或越界时返回 `VALIDATION_ERROR`，不会发出任何请求。
@@ -220,6 +222,7 @@
 | `NETWORK_ERROR` | 网络请求失败（HTTP 5xx、连接错误等） | 稍后重试；如反复出现请检查网络/代理/防火墙 |
 | `NETWORK_TIMEOUT` | 请求 Bilibili 超时 | 稍后重试；如反复出现请检查网络/代理/防火墙 |
 | `API_RATE_LIMITED` | 触发 Bilibili API 频率限制（HTTP 429） | 等待一段时间后重试；降低调用频率或调大 `BILIBILI_RATE_LIMIT_MS` |
+| `UPSTREAM_RISK_CONTROL` | Bilibili `-352`、HTTP `412` 或接口族冷却 | 暂停自动重试；若有 `details.retry_after_seconds`，请至少等待相应秒数 |
 | `ACCESS_DENIED` | Bilibili 拒绝访问资源（权限不足、私密、地区或账号限制、已下架等） | 检查资源与账号访问权限，必要时运行凭据检查 |
 | `PAID_VIDEO` | 视频可能需要付费、会员或额外权限 | 在 Bilibili 端确认；本 MCP 不会绕过付费或受限访问 |
 | `COMMENTS_DISABLED` | 视频评论已关闭或访问受限 | 改用字幕或元数据工具；也可在 Bilibili 页面确认 |
@@ -599,6 +602,21 @@ Series 使用相同模式但 `section` 为 `"series"`，且必须使用 Series �
 ---
 
 ## 请求控制与缓存
+
+### 会话转录缓存与进度
+
+会话转录缓存（Session Transcript Cache）在进程内存中按凭证分区，以最近最少使用顺序淘汰。最多保留 32 个分集、8 MiB，单条有效期 30 分钟。已校验的人工字幕、Bilibili AI 字幕和非空 ASR 转录可用于后续时间区间、时间戳和关键词查询。进程结束后缓存清空。缺失字幕、简介回退、字幕完整性失败和请求错误均不会进入缓存。
+
+`get_video_info` 与 `get_video_transcript` 可共享同一分集和字幕设置的分段数据。开启 `force_asr` 只查 ASR 缓存。其他调用先查字幕缓存，只有 `fallback_to_asr: true` 才能在字幕缓存缺失时直接复用 ASR 结果。同一分集和解析模式的并发调用共享一次请求或转写。取消一个调用只会停止该调用的等待，所有等待方均取消时才会停止底层工作。
+
+调用 `get_video_transcript` 时，MCP 客户端可以在请求 `_meta` 中提供字符串或数字 `progressToken`。实际执行托管本地 ASR 时，服务器使用该令牌发送 `notifications/progress`，覆盖下载音频、模型加载、转写和完成。进度使用 0–100 的递增数值。同一阶段约每两秒最多更新一次，切换阶段和完成时可立即更新。每个仍在等待且提供令牌的调用独立接收通知。消息使用通用阶段名称，省略本地路径、媒体地址、凭证和转录正文。
+
+### 上游风控冷却
+
+视频、字幕和评论保留各自的接口回退。受保护请求第一次收到 Bilibili `-352` 时，会刷新浏览器指纹和请求签名缓存，并在原请求时限内重试一次。最终遇到 `-352` 或 HTTP `412` 时返回双语 `UPSTREAM_RISK_CONTROL`，标记 `retryable: false` 和 `user_action_required: true`。详情包含 `endpoint_family`，以及 `api_code` 或 `status_code`。
+
+同一接口族的请求连续两次出现未恢复的风控失败，且间隔不超过 60 秒时，冷却 15 秒。冷却后只放行一次恢复探测。探测再次遇到风控时冷却 30 秒，成功则清空计数。冷却期间响应附带 `details.retry_after_seconds`。搜索、评论、创作者内容、收藏和视频各有自己的计数。缓存命中、本地凭证设置说明、登录检查以及其他接口族仍可访问。重新载入凭证后冷却清除。
+
 
 为降低触发 Bilibili 风控和接口限流的概率，已内置以下请求控制策略：
 

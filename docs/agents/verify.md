@@ -16,7 +16,7 @@ This executes four checks in order:
 3. `node scripts/verify-local.mjs` — `npm pack --dry-run` guard ensuring zero private files/secrets leak and every declared package entry point exists.
 4. `npm run verify:runtime` (`node scripts/verify-runtime.mjs`) — offline isolated runtime driver against built `dist/cli.js` and `dist/index.js`:
    - Verifies `dist/cli.js --help`, `dist/cli.js doctor --json` (asserts clean `needs_credentials`, `credentials.source === "none"`, `asr.status === "not_installed"`, exit code `1`), and `dist/cli.js setup --non-interactive` (fails cleanly without hanging).
-   - Launches real `dist/index.js` and `dist/cli.js` over stdio in an empty temp `HOME`/`USERPROFILE`, sends JSON-RPC `initialize` → `notifications/initialized` → `tools/list`, asserts **100% stdout JSON-RPC purity**, checks tool counts match across both entry points, and reports serialized `tools/list` bytes and approximate tokens.
+   - Launches real `dist/index.js` and `dist/cli.js` over stdio in an empty temp `HOME`/`USERPROFILE`, sends JSON-RPC `initialize` → `notifications/initialized` → `tools/list`, asserts **100% stdout JSON-RPC purity**, checks that the 12 tool definitions match across both entry points, validates each tool annotation, and enforces the default 16,000-byte serialized `tools/list` ceiling. The driver also reports approximate tokens.
    - Deletes the disposable temp directory automatically in `finally` and terminates any timed-out child by exact PID.
 
 ## 2. Capturing Proof Artifacts & Enforcing Token Ceiling
@@ -27,10 +27,16 @@ Write a persistent sanitized JSON proof artifact (survives temp cleanup; keep un
 node scripts/verify-runtime.mjs --proof .scratch/verify-proof-YYYY-MM-DD.json
 ```
 
-Enforce the Wave 2+ schema budget ceiling (`<= 16,000` bytes / ~4,000 tokens):
+The Wave 2 schema budget defaults to 16,000 bytes, or about 4,000 tokens. To set the limit explicitly, pass `--max-tools-bytes`.
 
 ```bash
 node scripts/verify-runtime.mjs --max-tools-bytes 16000 --proof .scratch/verify-proof-YYYY-MM-DD.json
+```
+
+Run the offline cache benchmark after building. It uses the built transcript entry point, a synthetic 2,000-segment fixture, and the production request start interval.
+
+```bash
+node scripts/benchmark-transcript-cache.mjs > .scratch/benchmark-transcript-cache-YYYY-MM-DD.json
 ```
 
 ## 3. Fake-IP DNS Matrix Check

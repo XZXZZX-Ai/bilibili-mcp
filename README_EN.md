@@ -176,7 +176,7 @@ Bilibili marks some videos' AI-generated subtitles as `ai-zh`, `ai-en`, `ai-ja`,
 - `ai_subtitle` is Bilibili AI transcription; it may be inaccurate and is not equivalent to a human-checked citation.
 - `exclude_ai_subtitles: true` (both tools, default `false`): filters out all Bilibili AI tracks (`ai-zh`, `ai-en`, etc.) before selection and prefers any remaining human subtitle. If only AI tracks remain, the result is treated as definitive absence — `get_video_transcript` may use explicit `fallback_to_asr` / `fallback_to_description`, and `get_video_info` returns the description.
 - `force_asr: true` (transcript only, default `false`): bypasses subtitle metadata and content selection and transcribes the resolved Part with the local ASR, even when valid human subtitles exist. It does not require `fallback_to_asr: true` and wins over `exclude_ai_subtitles`.
-- Every selected `ai-*` track is unconditionally read twice and passes a deterministic integrity assessment before its body is returned: cross-read stability (two reads with different normalized bodies are unusable; applies to every `ai-*` language) and language (ai-zh only: a body with at least 80 Unicode letters and under 10% Han letters is an `ai-zh` mismatch; other `ai-*` languages are not rejected for being non-Chinese). An unusable track invokes the local ASR with `fallback_to_asr: true`, otherwise the existing `fallback_to_description` contract applies; video-info returns the description without caching it. Stable same-language bodies that are semantically off-topic are an accepted limitation, controlled by `force_asr` or `exclude_ai_subtitles`. Human subtitles stay single-read, and a transport, timeout, auth, or parse failure on the second read remains an error.
+- On a cache miss, the selected `ai-*` track is read twice and passes a deterministic integrity assessment before its body is returned: cross-read stability (two reads with different normalized bodies are unusable; applies to every `ai-*` language) and language (ai-zh only: a body with at least 80 Unicode letters and under 10% Han letters is an `ai-zh` mismatch; other `ai-*` languages are not rejected for being non-Chinese). An unusable track invokes the local ASR with `fallback_to_asr: true`, otherwise the existing `fallback_to_description` contract applies; video-info returns the description without caching it. Stable same-language bodies that are semantically off-topic are an accepted limitation, controlled by `force_asr` or `exclude_ai_subtitles`. Human subtitles stay single-read, and a transport, timeout, auth, or parse failure on the second read remains an error.
 
 ## Local ASR (optional)
 
@@ -204,7 +204,7 @@ The project never installs or modifies NVIDIA drivers, CUDA, cuBLAS, cuDNN, the 
 
 **Boundaries:** local transcription stays within safe bounds — opt-in, resource-capped, Cookie-isolated:
 
-- Bilibili subtitles take priority. Each selected `ai-*` track is read twice to check Subtitle Integrity. When no usable subtitle remains, `fallback_to_asr: true` enables local transcription.
+- Bilibili subtitles take priority. Each selected `ai-*` track is read twice on a cache miss to check Subtitle Integrity. When no usable subtitle remains, `fallback_to_asr: true` enables local transcription.
 - `force_asr: true` is explicit authorization to transcribe the resolved Part directly, regardless of subtitle availability and without requiring `fallback_to_asr`.
 - MCP calls never download or switch models; models install only through `setup`.
 - One transcription at a time; per-Part duration capped at 2 hours, audio at 128 MiB, transcription timeout at 30 minutes.
@@ -213,6 +213,12 @@ The project never installs or modifies NVIDIA drivers, CUDA, cuBLAS, cuDNN, the 
 - Credential, HTTP, and throttling errors surface as-is; they are never disguised as "no subtitles".
 
 For the full semantics and safe handling of error codes such as `ASR_NOT_READY`, `ASR_FAKE_IP_DNS`, `ASR_BUSY`, and `ASR_TRANSCRIPTION_TIMEOUT`, see the [tool reference](./docs/tool-reference.en.md). A Fake-IP diagnosis does not require disabling the entire proxy.
+
+## Transcript caching, progress, and request controls
+
+- The **Session Transcript Cache** holds up to 32 Parts and 8 MiB for 30 minutes in server memory, partitioned by active credentials. `get_video_info` and `get_video_transcript` share subtitle segments so follow-up slices, timestamps, and keyword searches can reuse them. The cache clears at process exit and skips missing subtitles, description fallbacks, and errors.
+- Model Context Protocol (MCP) clients that send `_meta.progressToken` receive `notifications/progress` while Managed Local ASR runs for audio download, model loading, transcription, and completion. Messages contain generic stage information.
+- All 12 tools declare read-only, non-destructive `ToolAnnotations`, and the credential setup instructions tool is marked local. On `UPSTREAM_RISK_CONTROL`, pause automated retries. If the response includes `details.retry_after_seconds`, wait for that endpoint family before trying again. Other families, cache hits, and login checks remain available. [Tool reference](./docs/tool-reference.en.md#request-controls-and-cache)
 
 ## Tool reference
 

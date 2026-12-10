@@ -21,8 +21,8 @@ Active tracker: `docs/specs/` (local Markdown per [docs/agents/issue-tracker.md]
   - QR-first `setup` with `global_config` hot reload, zero-port QR browser preview, and hidden manual Cookie paste with recovery.
   - Standalone `setup --asr` with automatic device selection, read-only ASR Preflight, installation progress, China-direct mirrors, HTTP `Range` resume, and official SHA-256 verification.
   - State-aware `SUBTITLE_UNAVAILABLE`, credential and ASR diagnostics, bilingual public docs, and local root cleanup/archiving.
-- [ ] **Wave 2 · Daily Agent Efficiency & Resilience** *(Spec and Tickets 01–06 drafted and `ready-for-agent` under `docs/specs/wave-2-efficiency/`; aligned with `CONTEXT.md`, `ROADMAP.md`, and ADRs `0006–0007`.)*
-  - `ToolAnnotations` on all 12 tools (`openWorldHint: false` for local-only setup instructions, `true` for network tools); shrink `tools/list` serialized payload from 25,738 bytes to `<= 16,000` bytes (~4,000 tokens, target ~13.5–14.5 KB, default gate in `verify:runtime`) by trimming redundant `get_bilibili_creator_content.outputSchema` negation matrices and tightening descriptions with zero runtime payload breakage.
+- [x] **Wave 2 · Daily Agent Efficiency & Resilience** *(Completed and offline-verified on `feat/v2-polish`. Tickets 01–06 are complete under `docs/specs/wave-2-efficiency/`.)*
+  - All 12 tools carry read-only `ToolAnnotations`. Both stdio entry points report 15,934 bytes (about 3,984 tokens), down from 25,738 bytes (about 6,435 tokens), a 38.09% byte reduction. The default 16,000-byte gate verifies the catalog and annotation hints.
   - Bridge full-stage ASR progress (audio download → model load → streaming NDJSON segments) to throttled, monotonic, redacted MCP `notifications/progress` when `_meta.progressToken` is supplied.
   - Shared raw-segment **Session Transcript Cache** (8 MiB / 32 Parts / 30m TTL / LRU / credential-partitioned / memory-only / no negative caching, including successful ASR) shared with `get_video_info`, plus same-Part Singleflight coalescing with reference-counted cancellation.
   - Three-layer `-352`/412 anti-abuse protection (silent single-retry `buvid`/WBI refresh + existing 412 fallback; `retryable: false` dedicated `UPSTREAM_RISK_CONTROL` error on unrecovered failure; per-endpoint-family 15s→30s cap cooldown only after 2 consecutive unrecovered failures within 60s, resetting immediately on credential reload).
@@ -33,9 +33,22 @@ Active tracker: `docs/specs/` (local Markdown per [docs/agents/issue-tracker.md]
   - 4A: migrate to `@modelcontextprotocol/server@2.5+` dual-era stdio before v1.x maintenance ends (~late Jan 2027).
   - 4B: evaluate optional read-only CLI content commands, provenance-rich Local Source Export (Markdown/JSON), thin companion Skill, and optional compact danmaku / Watch Later.
 
+## Wave 2 Offline Evidence
+
+- `npm run verify:local` passed with 57 Vitest files, 1,482 passed tests, and 2 existing platform/runtime skips. TypeScript build, the npm package allowlist, and both isolated stdio handshakes passed. `npm run test:fake-ip` passed 128 tests across 3 files.
+- Runtime proof is at `.scratch/verify-proof-wave2.json`. The pre-edit baseline is at `.scratch/verify-proof-wave2-baseline.json`.
+- Run `node scripts/benchmark-transcript-cache.mjs` after building to reproduce the synthetic transcript timings. The offline fixture contains 2,000 subtitle segments and uses the default 500 ms request start interval. With warmed bootstrap caches, each series alternated eight cache misses and eight hits. Successful misses used three fixture requests and hits used zero. The timed region includes request admission, decoding and formatting. Timing samples are at `.scratch/benchmark-transcript-cache-wave2-2026-12-11.json`.
+
+| Operation | Miss median (range), ms | Hit median (range), ms |
+| --- | ---: | ---: |
+| Timestamped range slice | 1,496.91 (1,491.48–1,509.00) | 0.47 (0.24–0.71) |
+| Keyword search within range | 1,502.84 (1,486.61–1,529.68) | 0.48 (0.31–0.76) |
+
+A separate CPU profile spent 2,833 of 2,976 samples idle. The fixture logged about 997 ms between the first and last miss requests, so the default admission interval dominated the observed misses. These measurements describe rapid repeated calls against the synthetic fixture on Windows and Node.js v26.12.1.
+
 ## Next Action
 
-Execute Wave 2 vertical-slice tickets (`01` → `06`) sequentially on `feat/v2-polish` per `docs/specs/wave-2-efficiency/spec.md` and `docs/specs/wave-2-efficiency/tickets/`, committing each verified slice locally after passing `npm run verify:local`.
+Complete the manual pre-release checklist before authorizing any push or release of Wave 2. Wave 3 remains listed in the roadmap for a separate implementation decision.
 
 ## Release Gate (Always Manual)
 
