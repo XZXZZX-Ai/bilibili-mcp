@@ -1,6 +1,8 @@
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { readFile, stat } from "node:fs/promises";
+import { PassThrough } from "node:stream";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { setupAuthentication, setupCredentials } from "../src/cli.js";
-import { QrLoginError } from "../src/bilibili/qr-login.js";
+import { loginWithQr, QrLoginError } from "../src/bilibili/qr-login.js";
 import { credentialManager } from "../src/utils/credentials.js";
 
 const candidate = { sessdata: "synthetic-qr", bili_jct: "synthetic-csrf", dedeuserid: "20002", expiresAt: 4e12 };
@@ -93,12 +95,24 @@ it("cancels at the recovery prompt and releases the SIGINT listener", async () =
   expect(process.listenerCount("SIGINT")).toBe(count);
 });
 
-it.each(["success", "mismatch", "cancel"])("integrates real QR polling, candidate nav validation and ASR gating: %s", async (outcome) => {
-  vi.useFakeTimers();
-  const properties = [[process.stdin, "isTTY"], [process.stdout, "isTTY"], [process.stdout, "columns"], [process.stdout, "rows"]] as const;
-  const originals = properties.map(([target, key]) => Object.getOwnPropertyDescriptor(target, key));
-  properties.forEach(([target, key]) => Object.defineProperty(target, key, { configurable: true, value: key === "columns" ? 120 : key === "rows" ? 60 : true }));
-  vi.spyOn(process.stdout, "write").mockReturnValue(true);
+it.each([
+  { outcome: "success", clock: 0 },
+  { outcome: "mismatch", clock: 60_000 },
+  { outcome: "cancel", clock: 120_000 },
+  { outcome: "scan-cancel", clock: 180_000 },
+])("integrates narrow-TTY QR preview with setup and ASR gating: $outcome", async ({ outcome, clock }) => {
+  vi.useFakeTimers({ now: clock });
+  for (const stream of [process.stdin, process.stdout]) {
+    const tty = Object.getOwnPropertyDescriptor(stream, "isTTY");
+    Object.defineProperty(stream, "isTTY", { configurable: true, value: true });
+    onTestFinished(() => {
+      if (tty) Object.defineProperty(stream, "isTTY", tty);
+      else Reflect.deleteProperty(stream, "isTTY");
+    });
+  }
+  const input = Object.assign(new PassThrough(), { isTTY: true, isRaw: false, setRawMode: vi.fn() });
+  const output = { isTTY: true, columns: 20, rows: 60, write: vi.fn() };
+  const openBrowser = vi.fn<(path: string) => void>();
   const fetch = vi.fn(async (input: string | URL | Request, options?: RequestInit) => {
     const url = String(input);
     if (url.endsWith("/generate")) {
@@ -118,24 +132,28 @@ it.each(["success", "mismatch", "cancel"])("integrates real QR polling, candidat
   vi.stubGlobal("fetch", fetch);
   const ask = vi.fn().mockResolvedValueOnce("").mockResolvedValueOnce(outcome === "success" ? "y" : "").mockResolvedValue("");
   const asr = vi.fn(async () => ({ success: true }));
-  try {
-    const result = setupCredentials(undefined, asr, ask);
-    await vi.advanceTimersByTimeAsync(5000);
-    await result;
-    expect(fetch).toHaveBeenCalledTimes(3);
-    if (outcome === "success") {
-      expect(credentialManager.saveToFile).toHaveBeenCalledWith(expect.objectContaining({ sessdata: "synthetic-qr", dedeuserid: "20002" }));
-      expect(asr).toHaveBeenCalledWith("small", "auto");
-    } else {
-      expect(credentialManager.saveToFile).not.toHaveBeenCalled();
-      expect(asr).not.toHaveBeenCalled();
-      expect(process.exitCode).toBe(outcome === "cancel" ? 130 : 1);
-    }
-    expect(vi.getTimerCount()).toBe(0);
-  } finally {
-    properties.forEach(([target, key], i) => {
-      if (originals[i]) Object.defineProperty(target, key, originals[i]!);
-      else Reflect.deleteProperty(target, key);
-    });
+  const acquire = (signal?: AbortSignal) => loginWithQr(signal, { input, output, openBrowser });
+  const result = setupCredentials(() => setupAuthentication(ask, undefined, acquire), asr, ask);
+  await vi.waitFor(() => expect(openBrowser).toHaveBeenCalledOnce());
+  const [[path]] = openBrowser.mock.calls;
+  expect(await readFile(path, "utf8")).toContain("<svg");
+  expect(input.setRawMode).toHaveBeenCalledExactlyOnceWith(true);
+  expect(output.write).not.toHaveBeenCalled();
+  if (outcome === "scan-cancel") input.write(Buffer.from([3]));
+  else await vi.advanceTimersByTimeAsync(5000);
+  await result;
+  expect(fetch).toHaveBeenCalledTimes(outcome === "scan-cancel" ? 1 : 3);
+  if (outcome === "success") {
+    expect(credentialManager.saveToFile).toHaveBeenCalledWith(expect.objectContaining({ sessdata: "synthetic-qr", dedeuserid: "20002" }));
+    expect(asr).toHaveBeenCalledWith("small", "auto");
+  } else {
+    expect(credentialManager.saveToFile).not.toHaveBeenCalled();
+    expect(asr).not.toHaveBeenCalled();
+    expect(process.exitCode).toBe(outcome === "mismatch" ? 1 : 130);
   }
+  if (outcome === "scan-cancel") expect(ask).toHaveBeenCalledOnce();
+  await expect(stat(path)).rejects.toMatchObject({ code: "ENOENT" });
+  expect(input.setRawMode.mock.calls).toEqual([[true], [false]]);
+  expect(input.listenerCount("data")).toBe(0);
+  expect(vi.getTimerCount()).toBe(0);
 });
