@@ -1,5 +1,7 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import * as asrState from "../src/asr/state.js";
+import { buildStructuredErrorPayload } from "../src/utils/error-guidance.js";
 import { getMcpHandler } from "./helpers/mcp.js";
 
 const mockGetVideoInfoWithSubtitle = vi.fn();
@@ -305,36 +307,183 @@ describe("generic MCP error credential next_steps", () => {
     expect(payload.next_steps_en.join(" ")).toContain("resource");
     expect(payload.next_steps_zh.join(" ")).toContain("资源");
   });
+});
 
-  it("adds bilingual next_steps when transcript subtitles are unavailable", async () => {
+describe("SUBTITLE_UNAVAILABLE next steps", () => {
+  const unavailableAsr = {
+    status: "not_installed",
+    model: null,
+    device: null,
+    compute_type: null,
+    device_readiness: "not_ready",
+    migration_status: null,
+    failure_category: null,
+  } satisfies asrState.LocalAsrSummary;
+  const setupAsr = "npx -y @xzxzzx/bilibili-mcp@latest setup --asr";
+  const asrCases = [
+    { label: "not installed", asr: unavailableAsr, action: setupAsr },
+    { label: "incomplete", asr: { ...unavailableAsr, status: "incomplete" }, action: setupAsr },
+    {
+      label: "v2 ready",
+      asr: {
+        status: "ready",
+        model: "small",
+        device: "cpu",
+        compute_type: "int8",
+        device_readiness: "ready",
+        migration_status: "completed",
+        failure_category: null,
+      },
+      action: "fallback_to_asr: true",
+    },
+    {
+      label: "v1 migration pending",
+      asr: {
+        ...unavailableAsr,
+        status: "ready",
+        model: "base",
+        device_readiness: "migration_pending",
+        migration_status: "pending",
+      },
+      action: "fallback_to_asr: true",
+    },
+  ] satisfies { label: string; asr: asrState.LocalAsrSummary; action: string }[];
+
+  beforeEach(() => {
+    vi.stubEnv("BILIBILI_SESSDATA", undefined);
+    vi.stubEnv("BILIBILI_BILI_JCT", undefined);
+    vi.stubEnv("BILIBILI_DEDEUSERID", undefined);
+    vi.spyOn(credentialManager, "loadFromFile").mockReturnValue(null);
+    httpMock.checkLoginStatus.mockClear();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    credentialManager.clearCredentials();
+  });
+
+  async function callTranscript(arguments_: Record<string, unknown> = {}) {
     mockGetVideoTranscriptData.mockRejectedValueOnce(
-      new NoSubtitleError("No subtitles"),
+      new NoSubtitleError("No subtitles; SESSDATA=synthetic-upstream-session"),
     );
 
-    const handler = getCallToolHandler();
-    const response = await handler({
+    const response = await getCallToolHandler()({
       method: "tools/call",
       jsonrpc: "2.0",
       id: 1,
       params: {
         name: "get_video_transcript",
-        arguments: { bvid_or_url: "BV1T6PQzQErF" },
+        arguments: { bvid_or_url: "BV1T6PQzQErF", ...arguments_ },
       },
     });
     const payload = JSON.parse(response.content[0].text);
 
     expect(response.isError).toBe(true);
+    expect(response).not.toHaveProperty("structuredContent");
     expectStructuredError(payload, "SUBTITLE_UNAVAILABLE", {
       retryable: false,
       userActionRequired: true,
     });
-    expect(payload.next_steps_en).toContain("Run: npx -y @xzxzzx/bilibili-mcp@latest setup");
-    expect(payload.next_steps_en.join(" ")).toContain(
-      "fallback_to_description: true",
-    );
-    expect(payload.next_steps_zh.join(" ")).toContain(
-      "fallback_to_description: true",
-    );
+    expect(response.content[0].text).not.toContain("synthetic-upstream-session");
+    expect(response.content[0].text).not.toMatch(/synthetic-local-(session|jct)|123456789/);
+    expect(httpMock.checkLoginStatus).not.toHaveBeenCalled();
+    return payload;
+  }
+
+  function configureCredentials() {
+    vi.stubEnv("BILIBILI_SESSDATA", "synthetic-local-session");
+    vi.stubEnv("BILIBILI_BILI_JCT", "synthetic-local-jct");
+    vi.stubEnv("BILIBILI_DEDEUSERID", "123456789");
+  }
+
+  describe.each(asrCases)("$label", ({ asr, action }) => {
+    beforeEach(() => {
+      vi.spyOn(asrState, "buildLocalAsrSummary").mockReturnValue(asr);
+    });
+
+    it.each([false, true])("prioritizes QR login without credentials (AI excluded: %s)", async (excludeAi) => {
+      const payload = await callTranscript({ exclude_ai_subtitles: excludeAi });
+
+      expect(payload.next_steps_en[0]).toMatch(/sign in/i);
+      expect(payload.next_steps_en.join(" ")).toContain("npx -y @xzxzzx/bilibili-mcp@latest setup");
+      expect(payload.next_steps_en.join(" ")).toContain("QR code");
+      expect(payload.next_steps_zh[0]).toMatch(/登录/);
+      expect(payload.next_steps_zh.join(" ")).toContain("扫码");
+      expect(payload.next_steps_en.join(" ")).toContain("fallback_to_description: true");
+      expect(payload.next_steps_zh.join(" ")).toContain("fallback_to_description: true");
+      expect(payload.next_steps_en.join(" ")).not.toContain(action);
+      expect(payload.next_steps_zh.join(" ")).not.toContain(action);
+      if (excludeAi) {
+        expect(payload.next_steps_en.join(" ")).toContain("exclude_ai_subtitles: false");
+        expect(payload.next_steps_zh.join(" ")).toContain("exclude_ai_subtitles: false");
+      }
+    });
+
+    it.each([false, true])("recommends the local ASR action with credentials (AI excluded: %s)", async (excludeAi) => {
+      configureCredentials();
+      const payload = await callTranscript({ exclude_ai_subtitles: excludeAi });
+      const stepsEn = payload.next_steps_en.join(" ");
+      const stepsZh = payload.next_steps_zh.join(" ");
+
+      expect(payload.next_steps_en[0]).toContain(action);
+      expect(payload.next_steps_zh[0]).toContain(action);
+      expect(stepsEn).not.toMatch(/sign in|QR code|Cookie/);
+      expect(stepsZh).not.toMatch(/登录|扫码|Cookie/);
+      if (action === setupAsr) {
+        expect(stepsEn).toContain("outside MCP");
+        expect(stepsZh).toContain("MCP 外的终端");
+        expect(stepsEn).not.toContain("fallback_to_asr: true");
+        expect(stepsZh).not.toContain("fallback_to_asr: true");
+      } else {
+        expect(stepsEn).not.toContain(setupAsr);
+        expect(stepsZh).not.toContain(setupAsr);
+      }
+      expect(stepsEn).toContain("fallback_to_description: true");
+      expect(stepsZh).toContain("fallback_to_description: true");
+      if (excludeAi) {
+        expect(stepsEn).toMatch(/AI subtitles were excluded.*exclude_ai_subtitles: false/);
+        expect(stepsZh).toMatch(/已排除.*AI 字幕.*exclude_ai_subtitles: false/);
+      } else {
+        expect(stepsEn).not.toContain("exclude_ai_subtitles: false");
+        expect(stepsZh).not.toContain("exclude_ai_subtitles: false");
+      }
+    });
+  });
+
+  it.each([
+    { query: "keyword" },
+    { include_timestamps: true },
+    { start_seconds: 2 },
+    { end_seconds: 20 },
+    { fallback_to_description: true, query: "keyword" },
+  ])("omits description fallback for %j", async (args) => {
+    configureCredentials();
+    vi.spyOn(asrState, "buildLocalAsrSummary").mockReturnValue(unavailableAsr);
+    const payload = await callTranscript(args);
+
+    expect(payload.next_steps_en[0]).toContain(setupAsr);
+    expect(payload.next_steps_en.join(" ")).not.toContain("fallback_to_description");
+    expect(payload.next_steps_zh.join(" ")).not.toContain("fallback_to_description");
+  });
+
+  it("omits description fallback for a timestamped request without credentials", async () => {
+    vi.spyOn(asrState, "buildLocalAsrSummary").mockReturnValue(unavailableAsr);
+    const payload = await callTranscript({ include_timestamps: true });
+
+    expect(payload.next_steps_en[0]).toMatch(/sign in/i);
+    expect(payload.next_steps_en.join(" ")).not.toContain("fallback_to_description");
+    expect(payload.next_steps_zh.join(" ")).not.toContain("fallback_to_description");
+  });
+
+  it("defaults to QR login when constructed without local context", () => {
+    const payload = buildStructuredErrorPayload(new NoSubtitleError("No subtitles"));
+
+    expect(payload.next_steps_en[0]).toMatch(/sign in/i);
+    expect(payload.next_steps_en.join(" ")).toContain("QR code");
+    expect(payload.next_steps_zh.join(" ")).toContain("扫码");
+    expect(payload.next_steps_en.join(" ")).not.toContain("fallback_to_description");
+    expect(payload.next_steps_zh.join(" ")).not.toContain("fallback_to_description");
   });
 });
 
@@ -590,33 +739,31 @@ describe("structured MCP error categories", () => {
 });
 
 describe("check_bilibili_credentials network errors", () => {
+  afterEach(() => vi.restoreAllMocks());
+
   it("returns NETWORK_ERROR when checkLoginStatus rejects with NetworkError", async () => {
-    const spy = vi.spyOn(credentialManager, "getCredentialSource").mockReturnValue("env");
-    try {
-      httpMock.checkLoginStatus.mockRejectedValueOnce(
-        new NetworkError("Network request failed"),
-      );
+    vi.spyOn(credentialManager, "getCredentialSource").mockReturnValue("env");
+    vi.spyOn(credentialManager, "getShadowedSources").mockReturnValue([]);
+    const asr = asrState.buildLocalAsrSummary(() => ({ kind: "not_installed" }));
+    vi.spyOn(asrState, "buildLocalAsrSummary").mockReturnValue(asr);
+    httpMock.checkLoginStatus.mockRejectedValueOnce(new NetworkError("Network request failed"));
 
-      const handler = getCallToolHandler();
-      const response = await handler({
-        method: "tools/call",
-        jsonrpc: "2.0",
-        id: 1,
-        params: {
-          name: "check_bilibili_credentials",
-          arguments: {},
-        },
-      });
-      const payload = JSON.parse(response.content[0].text);
+    const response = await getCallToolHandler()({
+      method: "tools/call",
+      jsonrpc: "2.0",
+      id: 1,
+      params: {
+        name: "check_bilibili_credentials",
+        arguments: {},
+      },
+    });
+    const payload = JSON.parse(response.content[0].text);
 
-      expect(response.isError).toBe(true);
-      expectStructuredError(payload, "NETWORK_ERROR", {
-        retryable: true,
-        userActionRequired: false,
-      });
-      expect(JSON.stringify(payload)).not.toMatch(/SESSDATA|bili_jct|DedeUserID/i);
-    } finally {
-      spy.mockRestore();
-    }
+    expect(response.isError).toBe(true);
+    expectStructuredError(payload, "NETWORK_ERROR", {
+      retryable: true,
+      userActionRequired: false,
+    });
+    expect(JSON.stringify(payload)).not.toMatch(/SESSDATA|bili_jct|DedeUserID/i);
   });
 });

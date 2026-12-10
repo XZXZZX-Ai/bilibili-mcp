@@ -1,3 +1,4 @@
+import { buildLocalAsrSummary, type LocalAsrSummary } from "../asr/state.js";
 import { credentialManager, type CredentialSource } from "./credentials.js";
 
 export type { CredentialSource };
@@ -19,6 +20,8 @@ export interface CredentialStatus {
   configured: boolean;
   source: CredentialSource;
   logged_in: boolean;
+  shadowed_sources: Exclude<CredentialSource, "none">[];
+  asr: LocalAsrSummary;
   next_steps: string[];
   next_steps_en: string[];
   next_steps_zh: string[];
@@ -102,20 +105,35 @@ export function hasSecretLikeValue(value: string): boolean {
 
 export async function buildCredentialStatus(
   checkLoginStatus: () => Promise<{ isLogin: boolean }>,
+  readLocalAsrSummary: () => LocalAsrSummary = buildLocalAsrSummary,
 ): Promise<CredentialStatus> {
   const source = credentialManager.getCredentialSource();
   const configured = source !== "none";
+  const shadowedSources = credentialManager.getShadowedSources();
+  const asr = readLocalAsrSummary();
   const logged_in = configured
     ? (await checkLoginStatus()).isLogin
     : false;
+  const nextStepsEn = logged_in ? [] : [...buildCredentialNextStepsEn()];
+  const nextStepsZh = logged_in ? [] : [...buildCredentialNextStepsZh()];
+  if (shadowedSources.length > 0) {
+    nextStepsEn.unshift(
+      "Credential Shadowing detected. Credentials from the MCP process environment variables or project .env override the global_config login. Update or remove the overriding credentials, then check again.",
+    );
+    nextStepsZh.unshift(
+      "检测到凭据遮蔽（Credential Shadowing）。MCP 进程的环境变量或项目 .env 中的凭据覆盖了 global_config 登录。请更新或移除覆盖它的凭据，再重新检查。",
+    );
+  }
 
   return {
     configured,
     source,
     logged_in,
-    next_steps: configured && logged_in ? [] : buildCredentialNextSteps(),
-    next_steps_en: configured && logged_in ? [] : buildCredentialNextStepsEn(),
-    next_steps_zh: configured && logged_in ? [] : buildCredentialNextStepsZh(),
+    shadowed_sources: shadowedSources,
+    asr,
+    next_steps: nextStepsEn,
+    next_steps_en: nextStepsEn,
+    next_steps_zh: nextStepsZh,
     security_notes: [
       "This response never includes raw Cookie values.",
       "Configure credentials outside MCP client config files.",

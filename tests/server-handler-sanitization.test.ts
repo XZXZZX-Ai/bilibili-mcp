@@ -1,6 +1,8 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import * as asrState from "../src/asr/state.js";
 import { SECURITY_LIMITS } from "../src/security/limits.js";
+import { credentialManager } from "../src/utils/credentials.js";
 import { getMcpHandler } from "./helpers/mcp.js";
 
 const mockGetVideoInfoWithSubtitle = vi.fn();
@@ -99,6 +101,8 @@ describe("handler validation and transcript output", () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
+
+  afterEach(() => vi.restoreAllMocks());
 
   it("passes ai-zh unchanged to get_video_info subtitle selection", async () => {
     mockGetVideoInfoWithSubtitle.mockResolvedValueOnce({
@@ -398,6 +402,9 @@ describe("handler validation and transcript output", () => {
   });
 
   it("keeps transcript errors text-only", async () => {
+    const asr = asrState.buildLocalAsrSummary(() => ({ kind: "not_installed" }));
+    vi.spyOn(asrState, "buildLocalAsrSummary").mockReturnValue(asr);
+    vi.spyOn(credentialManager, "getCredentialSource").mockReturnValue("none");
     mockGetVideoTranscriptData.mockRejectedValueOnce(
       new NoSubtitleError("No subtitles"),
     );

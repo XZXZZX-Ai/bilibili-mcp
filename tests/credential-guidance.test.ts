@@ -71,6 +71,17 @@ describe("credential guidance", () => {
 });
 
 describe("credential status", () => {
+  const asr = {
+    status: "ready",
+    model: "base",
+    device: null,
+    compute_type: null,
+    device_readiness: "migration_pending",
+    migration_status: "pending",
+    failure_category: null,
+  } as const;
+  const readLocalAsrSummary = () => asr;
+
   beforeEach(() => {
     vi.stubEnv("BILIBILI_SESSDATA", undefined);
     vi.stubEnv("BILIBILI_BILI_JCT", undefined);
@@ -86,11 +97,15 @@ describe("credential status", () => {
   it("reports none when no credentials are configured", async () => {
     hideGlobalCredentialConfig();
 
-    const result = await buildCredentialStatus(async () => ({ isLogin: false }));
+    const checkLoginStatus = vi.fn(async () => ({ isLogin: true }));
+    const result = await buildCredentialStatus(checkLoginStatus, readLocalAsrSummary);
 
     expect(result.configured).toBe(false);
     expect(result.source).toBe("none");
     expect(result.logged_in).toBe(false);
+    expect(result.shadowed_sources).toEqual([]);
+    expect(result.asr).toEqual(asr);
+    expect(checkLoginStatus).not.toHaveBeenCalled();
     expect(result.next_steps).toContain(
       "Run: npx -y @xzxzzx/bilibili-mcp@latest setup",
     );
@@ -104,16 +119,21 @@ describe("credential status", () => {
   });
 
   it("reports env without exposing Cookie values", async () => {
+    hideGlobalCredentialConfig();
     process.env.BILIBILI_SESSDATA = "secret-sessdata";
     process.env.BILIBILI_BILI_JCT = "secret-jct";
     process.env.BILIBILI_DEDEUSERID = "123456789";
 
-    const result = await buildCredentialStatus(async () => ({ isLogin: true }));
+    const result = await buildCredentialStatus(async () => ({ isLogin: true }), readLocalAsrSummary);
     const serialized = JSON.stringify(result);
 
     expect(result.configured).toBe(true);
     expect(result.source).toBe("env");
     expect(result.logged_in).toBe(true);
+    expect(result.shadowed_sources).toEqual([]);
+    expect(result.next_steps).toEqual([]);
+    expect(result.next_steps_en).toEqual([]);
+    expect(result.next_steps_zh).toEqual([]);
     expect(serialized).not.toContain("secret-sessdata");
     expect(serialized).not.toContain("secret-jct");
     expect(serialized).not.toContain("123456789");

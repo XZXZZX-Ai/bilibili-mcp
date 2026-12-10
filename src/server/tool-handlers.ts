@@ -1,3 +1,4 @@
+import { buildLocalAsrSummary } from "../asr/state.js";
 import { getVideoChaptersData } from "../bilibili/chapters.js";
 import { getVideoCommentsData } from "../bilibili/comments.js";
 import { getBilibiliCreatorContent } from "../bilibili/creator-content.js";
@@ -17,6 +18,7 @@ import {
   buildCredentialSetupInstructions,
   buildCredentialStatus,
 } from "../utils/credential-guidance.js";
+import { credentialManager } from "../utils/credentials.js";
 import { buildStructuredErrorPayload } from "../utils/error-guidance.js";
 import {
   AsrError,
@@ -206,12 +208,21 @@ export async function handleToolCall(
           result as unknown as Record<string, unknown>,
         );
       } catch (error) {
-        if (error instanceof NoSubtitleError || error instanceof AsrError) {
+        if (error instanceof NoSubtitleError) {
+          const asr = buildLocalAsrSummary();
           return toErrorTextContent(
             buildStructuredErrorPayload(error, {
-              fallbackToDescriptionAvailable: !includeTimestamps && startSeconds === undefined && endSeconds === undefined && fallbackToDescription !== true,
+              credentialsConfigured: credentialManager.getCredentialSource() !== "none",
+              asrStatus: asr.status,
+              asrDeviceReadiness: asr.device_readiness,
+              excludeAiSubtitles,
+              fallbackToDescriptionAvailable: !fallbackToDescription && !includeTimestamps &&
+                startSeconds === undefined && endSeconds === undefined && searchOptions === undefined,
             }),
           );
+        }
+        if (error instanceof AsrError) {
+          return toErrorTextContent(buildStructuredErrorPayload(error));
         }
         throw error;
       }

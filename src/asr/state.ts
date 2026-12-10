@@ -103,6 +103,16 @@ export interface AsrState {
   failureCategory?: AsrFailureCategory;
 }
 
+export interface LocalAsrSummary {
+  status: AsrStateKind;
+  model: AsrModelKey | null;
+  device: AsrExecutionProfile["device"] | null;
+  compute_type: AsrExecutionProfile["computeType"] | null;
+  device_readiness: AsrDeviceReadiness;
+  migration_status: AsrMigrationStatus | null;
+  failure_category: AsrFailureCategory | null;
+}
+
 export interface AsrStateWriteOptions {
   executionProfile?: AsrExecutionProfile;
   failureCategory?: AsrFailureCategory;
@@ -341,6 +351,35 @@ export function readAsrState(
     deviceReadiness,
     migrationStatus,
     failureCategory,
+  };
+}
+
+export function buildLocalAsrSummary(
+  readState: typeof readAsrState = readAsrState,
+  paths = deriveAsrPaths(),
+): LocalAsrSummary {
+  const state = readState(paths.stateFile);
+  const executionProfile = state.kind === "ready" && state.executionProfile !== undefined
+    ? resolveExecutionProfile(state.executionProfile.device, state.executionProfile.computeType)
+    : undefined;
+  const readyProfile = state.deviceReadiness === "ready" && state.migrationStatus === "completed"
+    ? executionProfile
+    : undefined;
+  const migrationPending = state.kind === "ready" &&
+    executionProfile === undefined &&
+    (state.version === 1 ||
+      (state.deviceReadiness === "migration_pending" && state.migrationStatus === "pending"));
+
+  return {
+    status: state.kind,
+    model: state.modelKey ?? null,
+    device: readyProfile?.device ?? null,
+    compute_type: readyProfile?.computeType ?? null,
+    device_readiness: readyProfile ? "ready" : migrationPending ? "migration_pending" : "not_ready",
+    migration_status: readyProfile ? "completed" : migrationPending ? "pending" : null,
+    failure_category: readyProfile && isFailureCategory(state.failureCategory)
+      ? state.failureCategory
+      : null,
   };
 }
 

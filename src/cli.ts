@@ -21,17 +21,14 @@ import { buildPackageUpdateInfo } from "./utils/update-check.js";
 import { BoundedStdioServerTransport } from "./server/bounded-stdio-transport.js";
 
 import {
-  ASR_FAILURE_CATEGORIES,
+  buildLocalAsrSummary,
   readAsrState,
   deriveAsrPaths,
   resolveDevicePreference,
   resolveExecutionProfile,
-  type AsrStateKind,
-  type AsrDeviceReadiness,
   type AsrDevicePreference,
-  type AsrExecutionProfile,
   type AsrFailureCategory,
-  type AsrMigrationStatus,
+  type LocalAsrSummary,
   ASR_MODEL_SPECS,
   resolveModelSpec,
   type AsrModelKey,
@@ -322,15 +319,7 @@ export interface DoctorStatus {
     loadable: boolean;
     shadowed_sources: ("env" | "global_config")[];
   };
-  asr: {
-    status: AsrStateKind;
-    model: AsrModelKey | null;
-    device: AsrExecutionProfile["device"] | null;
-    compute_type: AsrExecutionProfile["computeType"] | null;
-    device_readiness: AsrDeviceReadiness;
-    migration_status: AsrMigrationStatus | null;
-    failure_category: AsrFailureCategory | null;
-  };
+  asr: LocalAsrSummary;
   status: "locally_ready" | "needs_credentials";
   next_steps: string[];
 }
@@ -346,28 +335,6 @@ export function buildDoctorStatus(
   const isReady = configured && loadable;
   const shadowedSources = credentialManager.getShadowedSources();
 
-  const asrState = readAsrStateFn(asrPaths.stateFile);
-  const asrModelKey: AsrModelKey | null = asrState.modelKey ?? null;
-  const executionProfile = asrState.kind === "ready" && asrState.executionProfile !== undefined
-    ? resolveExecutionProfile(
-        asrState.executionProfile.device,
-        asrState.executionProfile.computeType,
-      )
-    : undefined;
-  const profileReady = executionProfile !== undefined &&
-    asrState.deviceReadiness === "ready" &&
-    asrState.migrationStatus === "completed";
-  const migrationPending = asrState.kind === "ready" &&
-    executionProfile === undefined &&
-    (asrState.version === 1 ||
-      (asrState.deviceReadiness === "migration_pending" &&
-        asrState.migrationStatus === "pending"));
-  const failureCategory = profileReady &&
-    typeof asrState.failureCategory === "string" &&
-    (ASR_FAILURE_CATEGORIES as readonly string[]).includes(asrState.failureCategory)
-    ? asrState.failureCategory
-    : null;
-
   return {
     package_name: "@xzxzzx/bilibili-mcp",
     version: packageJson.version,
@@ -382,23 +349,7 @@ export function buildDoctorStatus(
       loadable,
       shadowed_sources: shadowedSources,
     },
-    asr: {
-      status: asrState.kind,
-      model: asrModelKey,
-      device: profileReady ? executionProfile.device : null,
-      compute_type: profileReady ? executionProfile.computeType : null,
-      device_readiness: profileReady
-        ? "ready"
-        : migrationPending
-          ? "migration_pending"
-          : "not_ready",
-      migration_status: profileReady
-        ? "completed"
-        : migrationPending
-          ? "pending"
-          : null,
-      failure_category: failureCategory,
-    },
+    asr: buildLocalAsrSummary(readAsrStateFn, asrPaths),
     status: isReady ? "locally_ready" : "needs_credentials",
     next_steps: isReady
       ? []

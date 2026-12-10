@@ -1,3 +1,4 @@
+import type { AsrDeviceReadiness, AsrStateKind } from "../asr/state.js";
 import {
   AsrError,
   BilibiliAPIError,
@@ -14,6 +15,7 @@ import {
   buildCredentialNextStepsEn,
   buildCredentialNextStepsZh,
   CREDENTIAL_EXPIRED_EN,
+  CREDENTIAL_SETUP_COMMAND,
 } from "./credential-guidance.js";
 import { boundedRemoteText } from "./bounded-text.js";
 import { redactSecrets } from "./logger.js";
@@ -64,7 +66,11 @@ export interface StructuredErrorPayload {
 }
 
 export interface StructuredErrorContext {
-  fallbackToDescriptionAvailable?: boolean;
+  credentialsConfigured: boolean;
+  asrStatus: AsrStateKind;
+  asrDeviceReadiness: AsrDeviceReadiness;
+  excludeAiSubtitles: boolean;
+  fallbackToDescriptionAvailable: boolean;
 }
 
 function withCompatibilityNextSteps(
@@ -84,7 +90,7 @@ function safeValidationMessage(error: unknown): string {
 
 export function buildStructuredErrorPayload(
   error: unknown,
-  context: StructuredErrorContext = {},
+  context?: StructuredErrorContext,
 ): StructuredErrorPayload {
   if (
     error instanceof ValidationError ||
@@ -122,12 +128,35 @@ export function buildStructuredErrorPayload(
   }
 
   if (error instanceof NoSubtitleError) {
-    const fallbackStepEn = context.fallbackToDescriptionAvailable
-      ? "Retry get_video_transcript with fallback_to_description: true if description fallback is acceptable."
-      : "If description fallback is acceptable, use get_video_info or retry transcript with fallback_to_description: true.";
-    const fallbackStepZh = context.fallbackToDescriptionAvailable
-      ? "如果接受降级为视频简介，请用 fallback_to_description: true 重新调用 get_video_transcript。"
-      : "如果接受降级为视频简介，请使用 get_video_info，或用 fallback_to_description: true 重试字幕工具。";
+    const nextStepsEn: string[] = [];
+    const nextStepsZh: string[] = [];
+    if (!context?.credentialsConfigured) {
+      nextStepsEn.push(
+        "Sign in to Bilibili first. Many subtitles require login.",
+        ...buildCredentialNextStepsEn(),
+      );
+      nextStepsZh.push(
+        "请先登录 Bilibili，许多字幕需要登录后才能获取。",
+        ...buildCredentialNextStepsZh(),
+      );
+    } else if (
+      context.asrStatus === "ready" &&
+      (context.asrDeviceReadiness === "ready" || context.asrDeviceReadiness === "migration_pending")
+    ) {
+      nextStepsEn.push("Retry get_video_transcript with fallback_to_asr: true.");
+      nextStepsZh.push("请设置 fallback_to_asr: true 后重新调用 get_video_transcript。");
+    } else {
+      nextStepsEn.push(`Run ${CREDENTIAL_SETUP_COMMAND} --asr in a terminal outside MCP to install or repair Managed Local ASR.`);
+      nextStepsZh.push(`请在 MCP 外的终端运行 ${CREDENTIAL_SETUP_COMMAND} --asr，安装或修复托管本地 ASR。`);
+    }
+    if (context?.excludeAiSubtitles) {
+      nextStepsEn.push("Bilibili AI subtitles were excluded. Retry with exclude_ai_subtitles: false to allow them.");
+      nextStepsZh.push("本次已排除 Bilibili AI 字幕，可设置 exclude_ai_subtitles: false 后重试。");
+    }
+    if (context?.fallbackToDescriptionAvailable) {
+      nextStepsEn.push("Retry get_video_transcript with fallback_to_description: true if description fallback is acceptable.");
+      nextStepsZh.push("如果接受降级为视频简介，请用 fallback_to_description: true 重新调用 get_video_transcript。");
+    }
     return withCompatibilityNextSteps({
       error: true,
       message: "No subtitles are available for this video.",
@@ -137,16 +166,8 @@ export function buildStructuredErrorPayload(
       category: "content",
       retryable: false,
       user_action_required: true,
-      next_steps_en: [
-        "If you expected subtitles, sign in to Bilibili.",
-        ...buildCredentialNextStepsEn(),
-        fallbackStepEn,
-      ],
-      next_steps_zh: [
-        "如果你预期该视频应该有字幕，请先登录 Bilibili。",
-        ...buildCredentialNextStepsZh(),
-        fallbackStepZh,
-      ],
+      next_steps_en: nextStepsEn,
+      next_steps_zh: nextStepsZh,
     });
   }
 
