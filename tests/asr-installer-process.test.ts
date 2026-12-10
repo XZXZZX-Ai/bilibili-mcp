@@ -1,9 +1,10 @@
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { fetchModelFixture } from "./fixtures/asr-model.js";
 
 const { spawnMock } = vi.hoisted(() => ({
   spawnMock: vi.fn(),
@@ -11,6 +12,9 @@ const { spawnMock } = vi.hoisted(() => ({
 
 vi.mock("child_process", () => ({
   spawn: spawnMock,
+}));
+vi.mock("../src/asr/model-manifest.js", async () => ({
+  modelFileManifest: (await import("./fixtures/asr-model.js")).modelFixtureManifest,
 }));
 
 import { discoverPython, runAsrInstallation, runAsrPreflight } from "../src/asr/installer.js";
@@ -97,10 +101,22 @@ describe("ASR installer heartbeat", () => {
       }
     });
     const controller = new AbortController();
+    const milestones = new EventEmitter();
+    const downloadReached = once(milestones, "download");
+    const verifyReached = once(milestones, "verify");
+    const fetchFn: typeof fetch = async (input, init) => {
+      if (String(input).endsWith("/model.bin")) {
+        const gate = once(milestones, "continue");
+        milestones.emit("download");
+        await gate;
+      }
+      return fetchModelFixture(input, init);
+    };
     const children: { args: string[]; child: ReturnType<typeof createChild> }[] = [];
     spawnMock.mockImplementation((_file: string, args: string[]) => {
       const child = createChild();
       children.push({ args, child });
+      if (args[2]?.includes("WhisperModel")) milestones.emit("verify");
       return child;
     });
     const finish = async (index: number, stdout = "", code = 0) => {
@@ -114,6 +130,7 @@ describe("ASR installer heartbeat", () => {
       const installation = runAsrInstallation({
         asrBase, pythonOverride: "synthetic-python", modelKey: "tiny", devicePreference: "cpu",
         onStage, heartbeatIntervalMs: 1_000, signal: controller.signal,
+        fetchFn, installEnv: { https_proxy: "http://synthetic-proxy.example" },
       });
       await finish(0, "Python 3.12.0\n");
       expect(children[1].args).toContain("venv");
@@ -140,25 +157,26 @@ describe("ASR installer heartbeat", () => {
       } else {
         await finish(1);
         expect(children[2].args).toContain("pip");
+        expect(spawnMock.mock.calls[2][2].env.HTTPS_PROXY).toBe("http://synthetic-proxy.example");
         await vi.advanceTimersByTimeAsync(1_000);
         expect(onStage).toHaveBeenLastCalledWith("正在安装受控 ASR 运行时...（已耗时 1 秒）");
         await finish(2);
-        expect(children[3].args[2]).toContain("snapshot_download");
+        await downloadReached;
         await vi.advanceTimersByTimeAsync(1_000);
-        expect(onStage).toHaveBeenLastCalledWith(expect.stringMatching(/正在下载模型.*Hugging Face.*已耗时 1 秒/));
-        for (const file of ["model.bin", "config.json", "tokenizer.json", "vocabulary.txt"]) {
-          fs.writeFileSync(path.join(children[3].args[5], file), "placeholder");
-        }
-        await finish(3, "DOWNLOADED\n");
-        expect(children[4].args[2]).toContain("WhisperModel");
+        expect(onStage).toHaveBeenLastCalledWith(expect.stringMatching(/正在下载模型.*ModelScope 20 \/ 84 字节.*已耗时 1 秒/));
+        milestones.emit("continue");
+        await verifyReached;
+        expect(children[3].args[2]).toContain("WhisperModel");
+        expect(spawnMock.mock.calls[3][2].env).toMatchObject({ HF_HUB_OFFLINE: "1", TRANSFORMERS_OFFLINE: "1" });
+        expect(spawnMock.mock.calls[3][2].env).not.toHaveProperty("HTTPS_PROXY");
         await vi.advanceTimersByTimeAsync(1_000);
         expect(onStage).toHaveBeenLastCalledWith(expect.stringMatching(/正在验证.*已耗时 1 秒/));
-        await finish(4, "VERIFIED\n");
+        await finish(3, "VERIFIED\n");
         expect(await installation).toMatchObject({ success: true });
       }
 
       expect(vi.getTimerCount()).toBe(0);
-      expect(children).toHaveLength(outcome === "success" ? 5 : 2);
+      expect(children).toHaveLength(outcome === "success" ? 4 : 2);
     } finally {
       fs.rmSync(temp, { recursive: true, force: true });
     }

@@ -68,7 +68,8 @@
     "commander": "^14.0.3",
     "dotenv": "^17.2.4",
     "qrcode-generator": "2.0.4",
-    "quick-lru": "^7.3.0"
+    "quick-lru": "^7.3.0",
+    "undici": "6.29.0"
   },
   "devDependencies": {
     "@types/node": "^22.19.8",

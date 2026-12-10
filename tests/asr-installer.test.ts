@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { EventEmitter, once } from "node:events";
 import fs from "fs";
 import os from "os";
 import path from "path";
@@ -8,8 +9,9 @@ import { credentialManager } from "../src/utils/credentials.js";
 
 import {
   buildAsrChildEnv,
+  buildAsrInstallEnv,
   discoverPython,
-  runAsrInstallation,
+  runAsrInstallation as runInstallation,
   runAsrPreflight,
   verifyModel,
   downloadModel,
@@ -36,6 +38,16 @@ import {
   type AsrModelKey,
   type AsrState,
 } from "../src/asr/state.js";
+
+import { fetchModelFixture, modelFixtureBody } from "./fixtures/asr-model.js";
+
+vi.mock("../src/asr/model-manifest.js", async () => ({
+  modelFileManifest: (await import("./fixtures/asr-model.js")).modelFixtureManifest,
+}));
+
+function runAsrInstallation(options: NonNullable<Parameters<typeof runInstallation>[0]>) {
+  return runInstallation({ installEnv: {}, fetchFn: fetchModelFixture, ...options });
+}
 
 const CPU_PROFILE = { device: "cpu", computeType: "int8" } as const;
 const CUDA_PROFILE = { device: "cuda", computeType: "float16" } as const;
@@ -979,15 +991,49 @@ describe("createVenv", () => {
 });
 
 describe("installRuntime", () => {
+  it("stops at Aliyun when the TUNA subprocess rejects and Aliyun succeeds", async () => {
+    const spawnFn = vi.fn()
+      .mockRejectedValueOnce(new Error("pip subprocess output exceeded its limit"))
+      .mockResolvedValueOnce({ code: 0, stdout: "", stderr: "" });
+    const onStage = vi.fn();
+    await installRuntime({ executable: "python", prefixArgs: [] }, spawnFn, { env: {}, onStage });
+    expect(spawnFn.mock.calls.map(([, args]) => args[args.indexOf("--index-url") + 1])).toEqual([
+      "https://pypi.tuna.tsinghua.edu.cn/simple",
+      "https://mirrors.aliyun.com/pypi/simple/",
+    ]);
+    expect(onStage).toHaveBeenCalledExactlyOnceWith("ASR 运行时安装源 清华 TUNA 失败。");
+  });
+
+  it("tries custom, TUNA, Aliyun, and official PyPI in order without logging pip output", async () => {
+    const spawnFn = vi.fn(async (_file: string, args: string[]) => ({
+      code: args.includes("https://pypi.org/simple") ? 0 : 1,
+      stdout: "",
+      stderr: "http://user:synthetic-secret@proxy.example",
+    }));
+    const onStage = vi.fn();
+    await installRuntime({ executable: "python", prefixArgs: [] }, spawnFn, {
+      env: { pip_index_url: "https://custom.example/simple", https_proxy: "http://user:synthetic-secret@proxy.example" },
+      onStage,
+    });
+    expect(spawnFn.mock.calls.map(([, args]) => args[args.indexOf("--index-url") + 1])).toEqual([
+      "https://custom.example/simple",
+      "https://pypi.tuna.tsinghua.edu.cn/simple",
+      "https://mirrors.aliyun.com/pypi/simple/",
+      "https://pypi.org/simple",
+    ]);
+    expect(onStage).toHaveBeenCalledWith(expect.stringContaining("阿里云"));
+    expect(JSON.stringify(onStage.mock.calls)).not.toContain("synthetic-secret");
+  });
+
   it.each([
     { name: "plain Python", prefixArgs: [] },
     { name: "Python with prefix arguments", prefixArgs: ["-X", "utf8"] },
   ])("runs $name with pinned runtime dependencies", async ({ prefixArgs }) => {
     const spawnFn = spawnOk();
     const venvPython: PythonCommand = { executable: "/tmp/venv/bin/python", prefixArgs };
-    await installRuntime(venvPython, spawnFn);
+    await installRuntime(venvPython, spawnFn, { env: {} });
 
-    expect(spawnFn).toHaveBeenCalledWith(
+    expect(spawnFn).toHaveBeenCalledExactlyOnceWith(
       "/tmp/venv/bin/python",
       [
         ...prefixArgs,
@@ -996,10 +1042,14 @@ describe("installRuntime", () => {
         "pip",
         "install",
         "--quiet",
+        "--index-url",
+        "https://pypi.tuna.tsinghua.edu.cn/simple",
         "faster-whisper==1.2.1",
         "ctranslate2==4.8.0",
         "av>=11,<19",
       ],
+      undefined,
+      expect.objectContaining({ PIP_NO_INPUT: "1" }),
     );
   });
 
@@ -1011,7 +1061,7 @@ describe("installRuntime", () => {
     }));
     let caught: unknown;
     try {
-      await installRuntime({ executable: "python3", prefixArgs: [] }, spawnFn);
+      await installRuntime({ executable: "python3", prefixArgs: [] }, spawnFn, { env: {} });
     } catch (error) {
       caught = error;
     }
@@ -1022,37 +1072,276 @@ describe("installRuntime", () => {
 });
 
 describe("downloadModel", () => {
-  it("passes model_id, revision, local_dir via argv", async () => {
-    const spawnFn = vi.fn(() => Promise.resolve({ code: 0, stdout: "DOWNLOADED\n", stderr: "" }));
-    const mkdirSyncFn = vi.fn();
-
-    await downloadModel(
-      { executable: "python3", prefixArgs: [] },
-      "/tmp/models",
-      ASR_PINNED_MODEL,
-      ASR_PINNED_REVISION,
-      spawnFn,
-      mkdirSyncFn,
-    );
-
-    const args = spawnFn.mock.calls[0][1];
-    expect(args).toContain(ASR_PINNED_MODEL);
-    expect(args).toContain(ASR_PINNED_REVISION);
-    expect(args).toContain("/tmp/models");
+  it("downloads sequentially from ModelScope into verified cache files", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "bilibili-model-download-"));
+    try {
+      const fetchFn = vi.fn(fetchModelFixture);
+      const modelSpec = resolveModelSpec("tiny");
+      const cache = await downloadModel({ asrRoot: root, modelSpec, installEnv: {}, fetchFn });
+      expect(cache).toBe(path.join(root, ".download-cache", `tiny-${modelSpec.revision}`));
+      expect(fs.readdirSync(cache).sort()).toEqual(["config.json", "model.bin", "tokenizer.json", "vocabulary.txt"]);
+      expect(fs.readFileSync(path.join(cache, "model.bin"), "utf8")).toBe(modelFixtureBody("tiny", "model.bin"));
+      expect(fetchFn.mock.calls.map(([url]) => String(url))).toEqual(
+        ["config.json", "model.bin", "tokenizer.json", "vocabulary.txt"].map(
+          (name) => `https://modelscope.cn/models/Systran/faster-whisper-tiny/resolve/master/${name}`,
+        ),
+      );
+      expect(fetchFn).toHaveBeenNthCalledWith(1, expect.any(URL), expect.objectContaining({
+        redirect: "manual", credentials: "omit",
+      }));
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 
-  it("throws when stdout is not exactly DOWNLOADED", async () => {
-    const spawnFn = vi.fn(() => Promise.resolve({ code: 0, stdout: "DOWNLOADED with extra text\n", stderr: "" }));
-    await expect(
-      downloadModel({ executable: "python3", prefixArgs: [] }, "/tmp/models", ASR_PINNED_MODEL, ASR_PINNED_REVISION, spawnFn, vi.fn()),
-    ).rejects.toThrow("did not confirm completion");
-  });
+  describe("mirror fallbacks and resumable files", () => {
+    const modelSpec = resolveModelSpec("tiny");
+    const modelBin = modelFixtureBody("tiny", "model.bin");
+    const partial = modelBin.slice(0, 5);
+    let root: string;
+    let cache: string;
+    let part: string;
 
-  it("throws on non-zero exit", async () => {
-    const spawnFn = vi.fn(() => Promise.resolve({ code: 1, stdout: "", stderr: "network error" }));
-    await expect(
-      downloadModel({ executable: "python3", prefixArgs: [] }, "/tmp/models", ASR_PINNED_MODEL, ASR_PINNED_REVISION, spawnFn, vi.fn()),
-    ).rejects.toThrow("Model download failed");
+    beforeEach(() => {
+      root = fs.mkdtempSync(path.join(os.tmpdir(), "bilibili-model-resume-"));
+      cache = path.join(root, ".download-cache", `tiny-${modelSpec.revision}`);
+      part = path.join(cache, "model.bin.part");
+    });
+
+    afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
+
+    function install(fetchFn: typeof fetch, installEnv: NodeJS.ProcessEnv = {}) {
+      return downloadModel({ asrRoot: root, modelSpec, installEnv, fetchFn });
+    }
+
+    function savePart() {
+      fs.mkdirSync(cache, { recursive: true });
+      fs.writeFileSync(part, partial);
+    }
+
+    it("prefers a custom HF endpoint and retries ModelScope then official Hugging Face in order", async () => {
+      const fetchFn = vi.fn<typeof fetch>(async (input, init) => {
+        const url = new URL(String(input));
+        if (url.hostname !== "huggingface.co") return new Response(null, { status: 503 });
+        return fetchModelFixture(input, init);
+      });
+      await install(fetchFn, { hf_endpoint: "https://custom.example/prefix/" });
+      const repo = "Systran/faster-whisper-tiny";
+      expect(fetchFn.mock.calls.map(([url]) => String(url))).toEqual(
+        ["config.json", "model.bin", "tokenizer.json", "vocabulary.txt"].flatMap((file) => [
+          `https://custom.example/prefix/${repo}/resolve/${modelSpec.revision}/${file}`,
+          `https://modelscope.cn/models/${repo}/resolve/master/${file}`,
+          `https://huggingface.co/${repo}/resolve/${modelSpec.revision}/${file}`,
+        ]),
+      );
+      expect(fs.readFileSync(path.join(cache, "model.bin"), "utf8")).toBe(modelBin);
+    });
+
+    it("accepts HTTPS redirects and rejects an HTTP downgrade before making the redirected request", async () => {
+      const fetchFn = vi.fn<typeof fetch>(async (input, init) => {
+        const url = new URL(String(input));
+        if (url.hostname === "modelscope.cn") {
+          return Response.redirect("https://cdn.example/model.bin", 302);
+        }
+        if (url.hostname === "cdn.example") return Response.redirect("http://insecure.example/model.bin", 302);
+        return fetchModelFixture(input, init);
+      });
+      await install(fetchFn);
+      expect(fetchFn.mock.calls.map(([url]) => new URL(String(url)).hostname)).toEqual([
+        "modelscope.cn", "cdn.example", "huggingface.co",
+        "modelscope.cn", "cdn.example", "huggingface.co",
+        "modelscope.cn", "cdn.example", "huggingface.co",
+        "modelscope.cn", "cdn.example", "huggingface.co",
+      ]);
+      expect(fetchFn).toHaveBeenNthCalledWith(2, expect.any(URL), expect.objectContaining({
+        redirect: "manual", credentials: "omit",
+      }));
+      expect(new Headers(fetchFn.mock.calls[1][1]?.headers).has("cookie")).toBe(false);
+    });
+
+    it("caps redirects at five hops per request", async () => {
+      const fetchFn = vi.fn<typeof fetch>(async (input) =>
+        new Response(null, new URL(String(input)).hostname === "modelscope.cn"
+          ? { status: 302, headers: { location: "/loop" } }
+          : { status: 503 }),
+      );
+      await expect(install(fetchFn)).rejects.toThrow("ModelScope: invalid redirect");
+      expect(fetchFn.mock.calls.map(([url]) => new URL(String(url)).hostname)).toEqual([
+        "modelscope.cn", "modelscope.cn", "modelscope.cn",
+        "modelscope.cn", "modelscope.cn", "modelscope.cn", "huggingface.co",
+      ]);
+    });
+
+    it("abandons a stalled mirror and downloads from the next source", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const milestones = new EventEmitter();
+      const requested = once(milestones, "requested");
+      const fetchFn = vi.fn<typeof fetch>(async (input, init) => {
+        if (String(input).startsWith("https://modelscope.cn/") && String(input).endsWith("/config.json")) {
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => reject(new Error("synthetic timeout")), { once: true });
+            milestones.emit("requested");
+          });
+        }
+        return fetchModelFixture(input, init);
+      });
+      try {
+        const download = install(fetchFn);
+        await requested;
+        await vi.advanceTimersByTimeAsync(60_000);
+        await expect(download).resolves.toBe(cache);
+        expect(fetchFn.mock.calls.map(([url]) => new URL(String(url)).hostname)).toEqual([
+          "modelscope.cn", "huggingface.co", "modelscope.cn", "modelscope.cn", "modelscope.cn",
+        ]);
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("preserves real streamed bytes on interruption and resumes from the matching 206 on the next run", async () => {
+      const firstFetch = vi.fn<typeof fetch>(async (input, init) => {
+        const url = new URL(String(input));
+        if (!url.pathname.endsWith("/model.bin")) return fetchModelFixture(input, init);
+        if (url.hostname === "huggingface.co") return new Response(null, { status: 503 });
+        let sent = false;
+        return new Response(new ReadableStream({
+          pull(controller) {
+            if (sent) controller.error(new Error("synthetic disconnect"));
+            else {
+              controller.enqueue(new TextEncoder().encode(partial));
+              sent = true;
+            }
+          },
+        }, { highWaterMark: 0 }));
+      });
+      await expect(install(firstFetch)).rejects.toThrow("response interrupted");
+      expect(fs.readFileSync(part, "utf8")).toBe(partial);
+      expect(fs.readdirSync(cache).sort()).toEqual(["config.json", "model.bin.part"]);
+      const onProgress = vi.fn();
+      const nextFetch = vi.fn<typeof fetch>(async (input, init) => {
+        if (!String(input).endsWith("/model.bin")) return fetchModelFixture(input, init);
+        return new Response(modelBin.slice(partial.length), {
+          status: 206,
+          headers: { "content-range": `bytes ${partial.length}-${modelBin.length - 1}/${modelBin.length}` },
+        });
+      });
+      await downloadModel({ asrRoot: root, modelSpec, installEnv: {}, fetchFn: nextFetch, onProgress });
+      expect(nextFetch.mock.calls.map(([url, options]) => [
+        new URL(String(url)).pathname.split("/").at(-1), new Headers(options?.headers).get("range"),
+      ])).toEqual([["model.bin", "bytes=5-"], ["tokenizer.json", null], ["vocabulary.txt", null]]);
+      expect(fs.readFileSync(path.join(cache, "model.bin"), "utf8")).toBe(modelBin);
+      expect(fs.existsSync(part)).toBe(false);
+      expect(onProgress).toHaveBeenCalledWith({
+        source: "ModelScope", downloadedBytes: 25, totalBytes: 84,
+      });
+      expect(onProgress).toHaveBeenLastCalledWith({ source: "已校验", downloadedBytes: 84, totalBytes: 84 });
+    });
+
+    it.each(["full response", "200 with Content-Range", "416"])("restarts safely after receiving %s for a range", async (scenario) => {
+      savePart();
+      const ranges: (string | null)[] = [];
+      const fetchFn: typeof fetch = async (input, init) => {
+        if (!String(input).endsWith("/model.bin")) return fetchModelFixture(input, init);
+        const range = new Headers(init?.headers).get("range");
+        ranges.push(range);
+        if (range && scenario === "416") return new Response(null, { status: 416 });
+        if (range && scenario === "200 with Content-Range") {
+          return new Response(modelBin.slice(partial.length), {
+            headers: { "content-range": `bytes ${partial.length}-${modelBin.length - 1}/${modelBin.length}` },
+          });
+        }
+        return new Response(modelBin);
+      };
+      await install(fetchFn);
+      expect(ranges).toEqual(scenario === "full response" ? ["bytes=5-"] : ["bytes=5-", null]);
+      expect(fs.readFileSync(path.join(cache, "model.bin"), "utf8")).toBe(modelBin);
+      expect(fs.existsSync(part)).toBe(false);
+    });
+
+    it("rejects mismatched Content-Range and keeps the original bytes for the next mirror", async () => {
+      savePart();
+      const ranges: (string | null)[] = [];
+      const fetchFn: typeof fetch = async (input, init) => {
+        const url = new URL(String(input));
+        if (!url.pathname.endsWith("/model.bin")) return fetchModelFixture(input, init);
+        ranges.push(new Headers(init?.headers).get("range"));
+        const start = url.hostname === "modelscope.cn" ? partial.length + 1 : partial.length;
+        return new Response(modelBin.slice(start), {
+          status: 206,
+          headers: { "content-range": `bytes ${start}-${modelBin.length - 1}/${modelBin.length}` },
+        });
+      };
+      await install(fetchFn);
+      expect(ranges).toEqual(["bytes=5-", "bytes=5-"]);
+      expect(fs.readFileSync(path.join(cache, "model.bin"), "utf8")).toBe(modelBin);
+    });
+
+    it("retries the last source from zero if the saved prefix fails SHA-256", async () => {
+      savePart();
+      fs.writeFileSync(part, "xxxxx");
+      const requests: [string, string | null][] = [];
+      const fetchFn: typeof fetch = async (input, init) => {
+        const url = new URL(String(input));
+        if (!url.pathname.endsWith("/model.bin")) return fetchModelFixture(input, init);
+        const range = new Headers(init?.headers).get("range");
+        requests.push([url.hostname, range]);
+        if (url.hostname === "modelscope.cn") return new Response(null, { status: 503 });
+        if (!range) return new Response(modelBin);
+        return new Response(modelBin.slice(partial.length), {
+          status: 206,
+          headers: { "content-range": `bytes ${partial.length}-${modelBin.length - 1}/${modelBin.length}` },
+        });
+      };
+      await install(fetchFn);
+      expect(requests).toEqual([
+        ["modelscope.cn", "bytes=5-"], ["huggingface.co", "bytes=5-"], ["huggingface.co", null],
+      ]);
+      expect(fs.readFileSync(path.join(cache, "model.bin"), "utf8")).toBe(modelBin);
+      expect(fs.existsSync(part)).toBe(false);
+    });
+
+    it.each([0, -1, 1])("deletes a tampered model.bin with size delta %s before trying the next source", async (delta) => {
+      const fetchFn = vi.fn<typeof fetch>(async (input, init) => {
+        const url = new URL(String(input));
+        if (!url.pathname.endsWith("/model.bin")) return fetchModelFixture(input, init);
+        if (url.hostname === "modelscope.cn") return new Response("x".repeat(modelBin.length + delta));
+        expect(fs.existsSync(part)).toBe(false);
+        expect(fs.existsSync(path.join(cache, "model.bin"))).toBe(false);
+        expect(new Headers(init?.headers).has("range")).toBe(false);
+        return new Response(modelBin);
+      });
+      await install(fetchFn);
+      expect(fetchFn.mock.calls.map(([url]) => new URL(String(url)).hostname)).toEqual([
+        "modelscope.cn", "modelscope.cn", "huggingface.co", "modelscope.cn", "modelscope.cn",
+      ]);
+      expect(fs.readFileSync(path.join(cache, "model.bin"), "utf8")).toBe(modelBin);
+    });
+
+    it("fails closed when all sources return equal-sized corrupt files", async () => {
+      const fetchFn = vi.fn<typeof fetch>(async () => new Response("x".repeat(20)));
+      await expect(install(fetchFn)).rejects.toThrow(/config\.json.*SHA-256 mismatch/);
+      expect(fetchFn).toHaveBeenCalledTimes(2);
+      expect(fs.readdirSync(cache)).toEqual([]);
+    });
+
+    it("rejects a symlinked cache directory before making a request", async () => {
+      const outside = path.join(root, "outside");
+      fs.mkdirSync(outside);
+      fs.symlinkSync(outside, path.join(root, ".download-cache"), "junction");
+      const fetchFn = vi.fn<typeof fetch>();
+      await expect(install(fetchFn)).rejects.toThrow("unsafe");
+      expect(fetchFn).not.toHaveBeenCalled();
+      expect(fs.readdirSync(outside)).toEqual([]);
+    });
+
+    it("rejects an invalid custom source before contacting any mirror", async () => {
+      const fetchFn = vi.fn<typeof fetch>();
+      await expect(install(fetchFn, { HF_ENDPOINT: "http://user:synthetic-secret@mirror.example" }))
+        .rejects.toThrow(/^HF_ENDPOINT must be a valid HTTPS URL without credentials$/);
+      expect(fetchFn).not.toHaveBeenCalled();
+      expect(fs.readdirSync(root)).toEqual([]);
+    });
   });
 });
 
@@ -1370,6 +1659,23 @@ describe("runAsrPreflight", () => {
     expect(fs.readdirSync(temp)).toEqual([]);
   });
 
+  it("subtracts already occupied model bytes from the read-only preflight budget", async () => {
+    const asrBase = path.join(temp, "asr");
+    const modelSpec = resolveModelSpec("tiny");
+    const cache = path.join(asrBase, ".download-cache", `tiny-${modelSpec.revision}`);
+    const options = {
+      asrBase, modelKey: "tiny" as const, pythonOverride: "synthetic-python",
+      spawnFn: vi.fn(async () => pythonVersion),
+    };
+    const initial = await runAsrPreflight(options);
+    if (!initial.ok) throw new Error(initial.reason);
+    fs.mkdirSync(cache, { recursive: true });
+    fs.writeFileSync(path.join(cache, "config.json"), modelFixtureBody("tiny", "config.json"));
+    fs.writeFileSync(path.join(cache, "model.bin.part"), "new-t");
+    expect(await runAsrPreflight(options)).toMatchObject({ ok: true, requiredBytes: initial.requiredBytes - 25 });
+    expect(fs.readFileSync(path.join(cache, "model.bin.part"), "utf8")).toBe("new-t");
+  });
+
   it.each([true, false])("budgets only the runtime for a reused model (working venv Python: %s)", async (useVenvPython) => {
     const mib = 1024 * 1024;
     vi.spyOn(fs, "statfsSync").mockReturnValue({
@@ -1504,6 +1810,89 @@ describe("runAsrInstallation root guard", () => {
 });
 
 describe("runAsrInstallation", () => {
+  it("keeps a second setup from mutating an installation already downloading to the same root", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "bilibili-asr-concurrent-"));
+    const milestones = new EventEmitter();
+    const inDownload = once(milestones, "download");
+    const firstSpawn = mockInstallerSpawn(async (_file, args) => {
+      materializeMockVenv(args);
+      return { code: 0, stdout: args[2]?.includes("WhisperModel") ? "VERIFIED\n" : "", stderr: "" };
+    });
+    const first = runAsrInstallation({
+      asrBase: root, modelKey: "tiny", devicePreference: "cpu", spawnFn: firstSpawn,
+      fetchFn: async (input, init) => {
+        if (String(input).endsWith("/config.json")) {
+          const gate = once(milestones, "continue");
+          milestones.emit("download");
+          await gate;
+        }
+        return fetchModelFixture(input, init);
+      },
+    });
+    try {
+      await inDownload;
+      const secondSpawn = mockInstallerSpawn(async () => ({ code: 0, stdout: "", stderr: "" }));
+      expect(await runAsrInstallation({ asrBase: root, modelKey: "base", spawnFn: secondSpawn }))
+        .toMatchObject({ success: false, error: expect.stringContaining("另一个 ASR 安装") });
+      expect(secondSpawn).toHaveBeenCalledTimes(1);
+      milestones.emit("continue");
+      expect(await first).toMatchObject({ success: true });
+      expect(readAsrState(deriveAsrPaths(root).stateFile)).toMatchObject({ kind: "ready", modelKey: "tiny" });
+    } finally {
+      milestones.emit("continue");
+      await first;
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each(["device probe", "state publication"])("keeps verified cache after failed %s and cleans it after publish", async (failure) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "bilibili-asr-publish-"));
+    const modelSpec = resolveModelSpec("tiny");
+    const cacheRoot = path.join(root, ".download-cache");
+    const cache = path.join(cacheRoot, `tiny-${modelSpec.revision}`);
+    const otherCache = path.join(cacheRoot, `base-${resolveModelSpec("base").revision}`);
+    const { model, stateFile } = deriveAsrPaths(root);
+    const fetchFn = vi.fn(fetchModelFixture);
+    let allowPublish = false;
+    const rename = fs.renameSync;
+    const renameSpy = vi.spyOn(fs, "renameSync").mockImplementation((source, target) => {
+      if (!allowPublish && failure === "state publication" && target === stateFile) {
+        throw new Error("synthetic state publication failure");
+      }
+      rename(source, target);
+    });
+    const spawnFn = mockInstallerSpawn(async (_file, args) => {
+      materializeMockVenv(args);
+      if (args.includes("venv") || args.includes("pip")) return { code: 0, stdout: "", stderr: "" };
+      return !allowPublish && failure === "device probe"
+        ? { code: 23, stdout: "FAILED:model_probe_failed\n", stderr: "" }
+        : { code: 0, stdout: "VERIFIED\n", stderr: "" };
+    });
+    const options = { asrBase: root, modelKey: "tiny" as const, devicePreference: "cpu" as const, spawnFn, fetchFn };
+    try {
+      fs.mkdirSync(otherCache, { recursive: true });
+      expect(await runAsrInstallation(options)).toMatchObject({
+        success: false,
+        error: expect.stringContaining(failure === "device probe" ? "model_probe_failed" : "Failed to write ASR state atomically"),
+      });
+      expect(fetchFn).toHaveBeenCalledTimes(4);
+      expect(fs.readdirSync(cache).sort()).toEqual(["config.json", "model.bin", "tokenizer.json", "vocabulary.txt"]);
+      expect(fs.existsSync(model)).toBe(false);
+      expect(fs.existsSync(stateFile)).toBe(false);
+
+      allowPublish = true;
+      fetchFn.mockClear();
+      expect(await runAsrInstallation(options)).toMatchObject({ success: true });
+      expect(fetchFn).not.toHaveBeenCalled();
+      expect(readAsrState(stateFile)).toMatchObject({ kind: "ready", modelKey: "tiny" });
+      expect(fs.readFileSync(path.join(model, "model.bin"), "utf8")).toBe(modelFixtureBody("tiny", "model.bin"));
+      expect(fs.readdirSync(cacheRoot)).toEqual([path.basename(otherCache)]);
+    } finally {
+      renameSpy.mockRestore();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("recovers a venv with no state file and registers tiny CPU readiness", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "bilibili-mcp-asr-recovery-"));
     const paths = deriveAsrPaths(root);
@@ -1514,11 +1903,6 @@ describe("runAsrInstallation", () => {
       let stdout = "";
       if (args.includes("--version")) {
         stdout = "Python 3.12.0\n";
-      } else if (args[2]?.includes("snapshot_download")) {
-        for (const file of ["model.bin", "config.json", "tokenizer.json", "vocabulary.txt"]) {
-          fs.writeFileSync(path.join(args[5], file), "placeholder");
-        }
-        stdout = "DOWNLOADED\n";
       } else if (args[2]?.includes("WhisperModel")) {
         stdout = "VERIFIED\n";
       }
@@ -1562,9 +1946,10 @@ describe("runAsrInstallation", () => {
   it("succeeds when all steps pass and writes ready marker", async () => {
     let step = 0;
     const outputs = [
-      "Python 3.12.0\n", "", "", "DOWNLOADED\n", "VERIFIED\n",
+      "Python 3.12.0\n", "", "", "VERIFIED\n",
     ];
-    const spawnFn = vi.fn(() => Promise.resolve({ code: 0, stdout: outputs[step++] ?? "", stderr: "" }));
+    const spawnFn = vi.fn((_file: string, _args: string[]) =>
+      Promise.resolve({ code: 0, stdout: outputs[step++] ?? "", stderr: "" }));
     const tmpBase = path.join(os.tmpdir(), "bilibili-mcp-asr-int-" + Date.now());
     fs.mkdirSync(tmpBase, { recursive: true });
     // Create expected artifact directories so readAsrState finds them
@@ -1580,14 +1965,11 @@ describe("runAsrInstallation", () => {
     const result = await runAsrInstallation({ spawnFn, fsMkdirSync: fs.mkdirSync, asrBase: tmpBase });
     expect(result.success).toBe(true);
 
-    // pip, download, verify all use the derived venv Python
-    const calls = spawnFn.mock.calls.map((c) => c[0]);
+    const calls = spawnFn.mock.calls
+      .filter(([, args]) => args.includes("pip") || args[2]?.includes("WhisperModel"))
+      .map(([file]) => file);
     const venvPythonExe = process.platform === "win32" ? "python.exe" : "python";
-    // skip: discovery (0), venv creation (1)
-    const postVenv = calls.slice(2);
-    expect(postVenv.length).toBeGreaterThanOrEqual(3);
-    expect(postVenv.every((exe) => path.basename(exe) === venvPythonExe)).toBe(true);
-    // Ready marker was written
+    expect(calls.map((exe) => path.basename(exe))).toEqual([venvPythonExe, venvPythonExe]);
     expect(fs.existsSync(path.join(tmpBase, "state.json"))).toBe(true);
     expect(readAsrState(path.join(tmpBase, "state.json")).kind).toBe("ready");
 
@@ -1598,7 +1980,6 @@ describe("runAsrInstallation", () => {
     let step = 0;
     const outputs = [
       "Python 3.12.0\n", "", "",
-      "DOWNLOADED\n",
       { code: 1, stdout: "", stderr: "model load failed" },
     ];
     let verifyReached = false;
@@ -1707,27 +2088,14 @@ describe("runAsrInstallation", () => {
     fs.unlinkSync(path.join(modelsDir, "model.bin"));
     expect(readAsrState(stateFile).kind).toBe("incomplete");
 
-    // Retry: discover → venv → pip → download (restores model.bin) → verify fails
     let step = 0;
     const outputs = [
-      "Python 3.12.0\n",   // 0: discoverPython ok
-      "",                    // 1: createVenv ok
-      "",                    // 2: installRuntime (pip) ok
-      "DOWNLOADED\n",        // 3: downloadModel — actually write model.bin
-      { code: 1, stdout: "", stderr: "verify error" }, // 4: verifyModel FAILS
+      "Python 3.12.0\n", "", "",
+      { code: 1, stdout: "", stderr: "verify error" },
     ];
     let verifyReached = false;
     const spawnFn = vi.fn((_file: string, args: string[]) => {
       const out = outputs[step++];
-      // Download call restores model.bin in the managed staging directory.
-      if (typeof out === "string" && out.trim() === "DOWNLOADED") {
-        const staging = args.find(
-          (arg) => arg.includes(".models-staging-"),
-        );
-        if (!staging) throw new Error("missing staging path");
-        fs.writeFileSync(path.join(staging, "model.bin"), "restored");
-      }
-      // Track that verifyModel was called (script contains WhisperModel)
       if (typeof out !== "string" && args.some((a) => a.includes("WhisperModel"))) {
         verifyReached = true;
       }
@@ -1776,6 +2144,44 @@ describe("runAsrInstallation", () => {
     expect(result.CUDA_PATH_EVIL).toBeUndefined();
     expect(result.PIP_NO_INPUT).toBe("1");
     expect(result.PYTHONNOUSERSITE).toBe("1");
+    expect(result.HF_HUB_OFFLINE).toBe("1");
+    expect(result.TRANSFORMERS_OFFLINE).toBe("1");
+  });
+
+  it("allows validated mirrors and proxies for installation only", () => {
+    const source = {
+      pip_index_url: "https://pypi.example/simple",
+      HF_ENDPOINT: "https://hf.example/prefix",
+      http_proxy: "http://proxy.example:8080",
+      HTTPS_PROXY: "http://user:synthetic-secret@proxy.example",
+      all_proxy: "https://proxy.example",
+      no_proxy: "localhost,.example.org,127.0.0.1,10.0.0.0/8,::1/128",
+      BILIBILI_SESSDATA: "synthetic-secret",
+    };
+    expect(buildAsrInstallEnv(source)).toMatchObject({
+      PIP_INDEX_URL: source.pip_index_url,
+      HF_ENDPOINT: source.HF_ENDPOINT,
+      HTTP_PROXY: source.http_proxy,
+      HTTPS_PROXY: source.HTTPS_PROXY,
+      ALL_PROXY: source.all_proxy,
+      NO_PROXY: source.no_proxy,
+    });
+    expect(buildAsrInstallEnv(source)).not.toHaveProperty("BILIBILI_SESSDATA");
+    const offline = buildAsrChildEnv(source);
+    expect(offline).not.toHaveProperty("HF_ENDPOINT");
+    for (const key of ["PIP_INDEX_URL", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"]) {
+      expect(offline).not.toHaveProperty(key);
+    }
+  });
+
+  it.each([
+    ["PIP_INDEX_URL", "http://synthetic-secret.example"],
+    ["HF_ENDPOINT", "file:///synthetic-secret"],
+    ["HF_ENDPOINT", "https://user:synthetic-secret@hf.example"],
+    ["HTTPS_PROXY", "file:///synthetic-secret"],
+    ["NO_PROXY", "synthetic-secret/8"],
+  ])("rejects unsafe %s using a redacted error", (key, value) => {
+    expect(() => buildAsrInstallEnv({ [key]: value })).toThrow(new RegExp(`^${key} (?!.*synthetic-secret)`));
   });
 
   it("does not clear an invalid stale marker before installation succeeds", async () => {
@@ -1819,7 +2225,7 @@ describe("runAsrInstallation", () => {
     fs.writeFileSync(path.join(binDir, process.platform === "win32" ? "python.exe" : "python"), "fake");
     const unlockFn = vi.fn();
     let step = 0;
-    const outputs = ["Python 3.12.0\n", "", "", "DOWNLOADED\n", "VERIFIED\n"];
+    const outputs = ["Python 3.12.0\n", "", "", "VERIFIED\n"];
     const spawnFn = vi.fn(() => Promise.resolve({
       code: 0,
       stdout: outputs[step++] ?? "",
@@ -1857,7 +2263,7 @@ describe("runAsrInstallation", () => {
 
       let step = 0;
       const outputs = [
-        "Python 3.11.0\n", "", "", "DOWNLOADED\n", "VERIFIED\n",
+        "Python 3.11.0\n", "", "", "VERIFIED\n",
       ];
       const spawnFn = vi.fn(() => Promise.resolve({ code: 0, stdout: outputs[step++] ?? "", stderr: "" }));
 
@@ -1882,7 +2288,7 @@ describe("runAsrInstallation", () => {
 
       let step = 0;
       const outputs = [
-        "Python 3.11.0\n", "", "", "DOWNLOADED\n", "VERIFIED\n",
+        "Python 3.11.0\n", "", "", "VERIFIED\n",
       ];
       const spawnFn = vi.fn(() => Promise.resolve({ code: 0, stdout: outputs[step++] ?? "", stderr: "" }));
 
@@ -1921,19 +2327,11 @@ describe("runAsrInstallation", () => {
     await createVenv({ executable: "python3", prefixArgs: [] }, "/tmp/venv", vv, vi.fn());
     expect(vv.mock.calls[0][1]).toEqual(["-I", "-m", "venv", "--copies", "/tmp/venv"]);
 
-    // pip
     const pip = vi.fn(() => Promise.resolve({ code: 0, stdout: "", stderr: "" }));
-    await installRuntime({ executable: "/tmp/venv/bin/python", prefixArgs: [] }, pip);
+    await installRuntime({ executable: "/tmp/venv/bin/python", prefixArgs: [] }, pip, { env: {} });
     expect(pip.mock.calls[0][1][0]).toBe("-I");
     expect(pip.mock.calls[0][1][1]).toBe("-m");
 
-    // download
-    const dl = vi.fn(() => Promise.resolve({ code: 0, stdout: "DOWNLOADED\n", stderr: "" }));
-    await downloadModel({ executable: "python3", prefixArgs: [] }, "/tmp/models", ASR_PINNED_MODEL, ASR_PINNED_REVISION, dl, vi.fn());
-    expect(dl.mock.calls[0][1][0]).toBe("-I");
-    expect(dl.mock.calls[0][1][1]).toBe("-c");
-
-    // verify
     const vrfy = vi.fn(() => Promise.resolve({ code: 0, stdout: "VERIFIED\n", stderr: "" }));
     await verifyModel({ executable: "python3", prefixArgs: [] }, "/tmp/models", CPU_PROFILE, vrfy);
     expect(vrfy.mock.calls[0][1][0]).toBe("-I");
@@ -2265,7 +2663,7 @@ describe("writeAsrState Phase 2", () => {
 describe("runAsrInstallation with modelKey", () => {
   it("installs tiny model when modelKey is 'tiny'", async () => {
     let step = 0;
-    const outputs = ["Python 3.12.0\n", "", "", "DOWNLOADED\n", "VERIFIED\n"];
+    const outputs = ["Python 3.12.0\n", "", "", "VERIFIED\n"];
     const spawnFn = vi.fn(() => Promise.resolve({ code: 0, stdout: outputs[step++] ?? "", stderr: "" }));
     const tmpBase = path.join(os.tmpdir(), "bilibili-mcp-asr-p2-tiny-" + Date.now());
     fs.mkdirSync(tmpBase, { recursive: true });
@@ -2291,7 +2689,7 @@ describe("runAsrInstallation with modelKey", () => {
 
   it("defaults to small when no modelKey is provided", async () => {
     let step = 0;
-    const outputs = ["Python 3.12.0\n", "", "", "DOWNLOADED\n", "VERIFIED\n"];
+    const outputs = ["Python 3.12.0\n", "", "", "VERIFIED\n"];
     const spawnFn = vi.fn(() => Promise.resolve({ code: 0, stdout: outputs[step++] ?? "", stderr: "" }));
     const tmpBase = path.join(os.tmpdir(), "bilibili-mcp-asr-p2-def-" + Date.now());
     fs.mkdirSync(tmpBase, { recursive: true });
@@ -2342,19 +2740,11 @@ describe("runAsrInstallation with modelKey", () => {
     writeAsrState(stateFile, "tiny");
     expect(readAsrState(stateFile).kind).toBe("ready");
 
-    // Now install small. The downloaded staging tree is published only after verification.
     let step = 0;
-    const outputs = ["", "", "DOWNLOADED\n", "VERIFIED\n"];
+    const outputs = ["", "", "VERIFIED\n"];
     const spawnFn = mockInstallerSpawn((_file: string, args: string[]) => {
       materializeMockVenv(args);
       const stdout = outputs[step++] ?? "";
-      if (stdout.trim() === "DOWNLOADED") {
-        const staging = args.find((arg) => arg.includes(".models-staging-"));
-        if (!staging) throw new Error("missing staging path");
-        for (const file of ["model.bin", "config.json", "tokenizer.json", "vocabulary.txt"]) {
-          fs.writeFileSync(path.join(staging, file), `new-${file}`);
-        }
-      }
       return Promise.resolve({ code: 0, stdout, stderr: "" });
     });
 
@@ -2526,7 +2916,7 @@ describe("runAsrInstallation with modelKey", () => {
   it("shows correct model size in progress message", async () => {
     const stages: string[] = [];
     let step = 0;
-    const outputs = ["Python 3.12.0\n", "", "", "DOWNLOADED\n", "VERIFIED\n"];
+    const outputs = ["Python 3.12.0\n", "", "", "VERIFIED\n"];
     const spawnFn = vi.fn(() => Promise.resolve({ code: 0, stdout: outputs[step++] ?? "", stderr: "" }));
     const tmpBase = path.join(os.tmpdir(), "bilibili-mcp-asr-p2-size-" + Date.now());
     fs.mkdirSync(tmpBase, { recursive: true });
@@ -2570,14 +2960,11 @@ describe("runAsrInstallation with modelKey", () => {
     const previousState = fs.readFileSync(stateFile, "utf8");
     const previousModel = fs.readFileSync(path.join(modelsDir, "model.bin"), "utf8");
 
-    // Switch to small — pass discovery/venv/pip/download, fail verify
     let step = 0;
     const outputs = [
-      "Python 3.12.0\n",
-      "",                    // venv OK
-      "",                    // pip OK
-      "DOWNLOADED\n",        // download OK
-      { code: 1, stdout: "", stderr: "model load failed" }, // verify FAILS
+      "",
+      "",
+      { code: 1, stdout: "", stderr: "model load failed" },
     ];
     const spawnFn = mockInstallerSpawn((_file: string, args: string[]) => {
       const out = outputs[step++];
@@ -2932,14 +3319,6 @@ describe("runAsrInstallation device readiness", () => {
       if (args.includes("venv") || args.includes("pip")) {
         return Promise.resolve({ code: 0, stdout: "", stderr: "" });
       }
-      if (args.some((arg) => arg.includes("snapshot_download"))) {
-        const staging = args.find((arg) => arg.includes(".models-staging-"));
-        if (!staging) throw new Error("missing staging path");
-        for (const fileName of ["model.bin", "config.json", "tokenizer.json", "vocabulary.txt"]) {
-          fs.writeFileSync(path.join(staging, fileName), `new-${fileName}`);
-        }
-        return Promise.resolve({ code: 0, stdout: "DOWNLOADED\n", stderr: "" });
-      }
       return Promise.resolve({ code: 0, stdout: "VERIFIED\n", stderr: "" });
     });
 
@@ -3195,9 +3574,6 @@ describe("runAsrInstallation device readiness", () => {
         pipExecutables.push(file);
         return Promise.resolve({ code: 0, stdout: "", stderr: "" });
       }
-      if (args.some((arg) => arg.includes("snapshot_download"))) {
-        return Promise.resolve({ code: 0, stdout: "DOWNLOADED\n", stderr: "" });
-      }
       if (args.slice(-2).join("/") === "cuda/float16") {
         return Promise.resolve({ code: 21, stdout: "FAILED:cuda_runtime_missing\n", stderr: "private" });
       }
@@ -3300,14 +3676,6 @@ describe("runAsrInstallation device readiness", () => {
       materializeMockVenv(args);
       if (args.includes("venv") || args.includes("pip")) {
         return Promise.resolve({ code: 0, stdout: "", stderr: "" });
-      }
-      if (args.some((arg) => arg.includes("snapshot_download"))) {
-        const staging = args.find((arg) => arg.includes(".models-staging-"));
-        if (!staging) throw new Error("missing staging path");
-        for (const file of ["model.bin", "config.json", "tokenizer.json", "vocabulary.txt"]) {
-          fs.writeFileSync(path.join(staging, file), `new-small-${file}`);
-        }
-        return Promise.resolve({ code: 0, stdout: "DOWNLOADED\n", stderr: "" });
       }
       return Promise.resolve({ code: 0, stdout: "VERIFIED\n", stderr: "" });
     });

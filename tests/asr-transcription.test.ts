@@ -153,6 +153,7 @@ describe("ASR child isolation and lifecycle", () => {
     expect(options.env).not.toHaveProperty("BILIBILI_SESSDATA");
     expect(options.env).not.toHaveProperty("API_TOKEN");
     expect(options.env.HF_HUB_OFFLINE).toBe("1");
+    expect(options.env.TRANSFORMERS_OFFLINE).toBe("1");
   });
 
   it("kills the child on cancellation and waits for close before rejecting", async () => {
@@ -253,6 +254,13 @@ describe("ASR child isolation and lifecycle", () => {
       PYTHONHOME: "injected",
       API_TOKEN: "secret",
       HTTPS_PROXY: "http://secret-proxy",
+      http_proxy: "http://secret-proxy",
+      ALL_PROXY: "http://secret-proxy",
+      no_proxy: "secret-host",
+      HF_ENDPOINT: "https://secret-hf",
+      pip_index_url: "https://secret-pypi",
+      HF_HUB_OFFLINE: "0",
+      TRANSFORMERS_OFFLINE: "0",
     });
 
     expect(env).toMatchObject({
@@ -260,11 +268,18 @@ describe("ASR child isolation and lifecycle", () => {
       SYSTEMROOT: "safe-root",
       CUDA_PATH: "C:\\CUDA\\v12.8",
       LD_LIBRARY_PATH: "/opt/cuda/lib64",
+      HF_HUB_OFFLINE: "1",
+      TRANSFORMERS_OFFLINE: "1",
     });
     expect(JSON.stringify(env)).not.toContain("secret");
     expect(env).not.toHaveProperty("PYTHONPATH");
     expect(env).not.toHaveProperty("PYTHONHOME");
     expect(env).not.toHaveProperty("HTTPS_PROXY");
+    expect(env).not.toHaveProperty("HTTP_PROXY");
+    expect(env).not.toHaveProperty("ALL_PROXY");
+    expect(env).not.toHaveProperty("NO_PROXY");
+    expect(env).not.toHaveProperty("HF_ENDPOINT");
+    expect(env).not.toHaveProperty("PIP_INDEX_URL");
     expect(env).not.toHaveProperty("LD_PRELOAD");
   });
 });

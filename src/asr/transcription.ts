@@ -196,10 +196,10 @@ export function buildAsrRuntimeEnv(
     "NO_COLOR",
     "CUDA_PATH",
     "LD_LIBRARY_PATH",
+    "HF_HUB_OFFLINE",
+    "TRANSFORMERS_OFFLINE",
   ]);
   const env: Record<string, string> = {
-    HF_HUB_OFFLINE: "1",
-    TRANSFORMERS_OFFLINE: "1",
     OMP_NUM_THREADS: "4",
     MKL_NUM_THREADS: "4",
     OPENBLAS_NUM_THREADS: "4",

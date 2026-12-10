@@ -5,6 +5,13 @@ import os from "os";
 import path from "path";
 import { createAbortError, linkAbortSignal, throwIfAborted } from "../security/operation-context.js";
 import {
+  downloadModel as downloadVerifiedModel,
+  modelDownloadBudget,
+  nearestSafeDirectory,
+  parseNoProxySubnets,
+} from "./model-download.js";
+import { modelFileManifest } from "./model-manifest.js";
+import {
   ASR_CUDA_EXECUTION_PROFILE,
   ASR_CPU_EXECUTION_PROFILE,
   ASR_FAILURE_CATEGORIES,
@@ -44,6 +51,40 @@ const MODEL_BUDGET_MULTIPLIER = 1.5;
 const MODEL_BUDGET_OVERHEAD_BYTES = 64 * 1024 * 1024;
 const VENV_RUNTIME_BUDGET_BYTES = 512 * 1024 * 1024;
 const PYTHON_PREFLIGHT_TIMEOUT_MS = 5_000;
+const INSTALL_OWNER = /^\.setup-owner-([1-9]\d{0,9})$/;
+
+function acquireAsrInstallLock(root: string): () => void {
+  if (nearestSafeDirectory(root) === null) throw new Error("ASR installation path is unsafe");
+  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+  const busy = "另一个 ASR 安装正在使用此目录，请等它结束后重试。";
+  const ownMarker = path.join(root, `.setup-owner-${process.pid}`);
+  try {
+    fs.writeFileSync(ownMarker, "", { flag: "wx", mode: 0o600 });
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "EEXIST") throw new Error(busy);
+    throw error;
+  }
+  const release = () => fs.rmSync(ownMarker, { force: true });
+  try {
+    for (const name of fs.readdirSync(root)) {
+      const owner = INSTALL_OWNER.exec(name);
+      if (owner === null || Number(owner[1]) === process.pid) continue;
+      try {
+        process.kill(Number(owner[1]), 0);
+      } catch (error) {
+        if (error instanceof Error && "code" in error && error.code === "ESRCH") {
+          fs.rmSync(path.join(root, name), { force: true });
+          continue;
+        }
+      }
+      throw new Error(busy);
+    }
+    return release;
+  } catch (error) {
+    release();
+    throw error;
+  }
+}
 
 export interface PythonCommand {
   executable: string;
@@ -85,7 +126,7 @@ const ASR_CHILD_ENV_ALLOWLIST = new Set([
   "LD_LIBRARY_PATH",
 ]);
 
-export function buildAsrChildEnv(
+function buildAsrBaseEnv(
   source: Record<string, string | undefined>,
 ): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = {
@@ -108,10 +149,40 @@ export function buildAsrChildEnv(
   return env;
 }
 
+export function buildAsrChildEnv(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return { ...buildAsrBaseEnv(source), HF_HUB_OFFLINE: "1", TRANSFORMERS_OFFLINE: "1" };
+}
+
+export function buildAsrInstallEnv(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    ...buildAsrBaseEnv(source),
+    PIP_CONFIG_FILE: process.platform === "win32" ? "nul" : os.devNull,
+  };
+  const overrides = new Map(Object.entries(source).map(([key, value]) => [key.toUpperCase(), value]));
+  for (const key of ["PIP_INDEX_URL", "HF_ENDPOINT", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"]) {
+    const value = (source[key.toLowerCase()] ?? source[key] ?? overrides.get(key))?.trim();
+    if (!value) continue;
+    if (key === "NO_PROXY") {
+      parseNoProxySubnets(value);
+    } else {
+      const mirror = key === "HF_ENDPOINT" || key === "PIP_INDEX_URL";
+      const url = URL.canParse(value) ? new URL(value) : undefined;
+      const validSyntax = /^https?:\/\/[^/?#]/i.test(value) && !/[\u0000-\u0020\\\u007f]/.test(value);
+      if (url === undefined || !validSyntax ||
+          (mirror && (url.protocol !== "https:" || url.username || url.password))) {
+        throw new Error(mirror
+          ? `${key} must be a valid HTTPS URL without credentials`
+          : `${key} must be a valid HTTP or HTTPS proxy URL`);
+      }
+    }
+    env[key] = value;
+  }
+  return env;
+}
+
 function inferProcessTimeout(args: string[]): number {
   const joined = args.join("\n");
   if (args.includes("--version")) return 15_000;
-  if (joined.includes("snapshot_download")) return 45 * 60 * 1_000;
   if (joined.includes("WhisperModel")) return 15 * 60 * 1_000;
   if (args.includes("venv")) return 5 * 60 * 1_000;
   if (args.includes("pip")) return 15 * 60 * 1_000;
@@ -125,7 +196,7 @@ function terminateProcessTree(child: ReturnType<typeof spawn>): void {
         "taskkill.exe",
         ["/PID", String(child.pid), "/T", "/F"],
         {
-          env: buildAsrChildEnv(process.env) as NodeJS.ProcessEnv,
+          env: buildAsrChildEnv(process.env),
           shell: false,
           stdio: "ignore",
           windowsHide: true,
@@ -153,13 +224,13 @@ function execFile(
   file: string,
   args: string[],
   signal?: AbortSignal,
+  env: NodeJS.ProcessEnv = buildAsrChildEnv(process.env),
 ): Promise<{ code: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(createAbortError());
       return;
     }
-    const env = buildAsrChildEnv(process.env);
     if (process.platform === "win32" && args.includes("--version")) {
       env.PYTHON_MANAGER_AUTOMATIC_INSTALL = "0";
     }
@@ -332,23 +403,45 @@ export async function createVenv(
 export async function installRuntime(
   venvPython: PythonCommand,
   spawnFn: typeof execFile = execFile,
+  { env = process.env, signal, onStage }: InstallRuntimeOptions = {},
 ): Promise<void> {
-  const result = await spawnFn(
-    venvPython.executable,
-    toPythonArgs(
-      venvPython,
-      "-m",
-      "pip",
-      "install",
-      "--quiet",
-      ASR_PINNED_RUNTIME,
-      ASR_PINNED_CTRANSLATE2,
-      ASR_PINNED_PYAV,
-    ),
-  );
-  if (result.code !== 0) {
-    throw new Error("pip install for the managed ASR runtime failed");
+  return installRuntimeFromSources(venvPython, spawnFn, { env: buildAsrInstallEnv(env), signal, onStage });
+}
+
+interface InstallRuntimeOptions {
+  env?: NodeJS.ProcessEnv;
+  signal?: AbortSignal;
+  onStage?: (stage: string) => void;
+}
+
+async function installRuntimeFromSources(
+  venvPython: PythonCommand,
+  spawnFn: typeof execFile,
+  { env, signal, onStage: logStage }: InstallRuntimeOptions & { env: NodeJS.ProcessEnv },
+): Promise<void> {
+  const indices = [
+    { name: "Custom PIP_INDEX_URL", url: env.PIP_INDEX_URL },
+    { name: "清华 TUNA", url: "https://pypi.tuna.tsinghua.edu.cn/simple" },
+    { name: "阿里云", url: "https://mirrors.aliyun.com/pypi/simple/" },
+    { name: "PyPI", url: "https://pypi.org/simple" },
+  ];
+  for (const { name, url } of indices) {
+    if (url === undefined) continue;
+    throwIfAborted(signal);
+    try {
+      const result = await spawnFn(venvPython.executable, toPythonArgs(
+        venvPython, "-m", "pip", "install", "--quiet", "--index-url", url,
+        ASR_PINNED_RUNTIME, ASR_PINNED_CTRANSLATE2, ASR_PINNED_PYAV,
+      ), signal, env);
+      throwIfAborted(signal);
+      if (result.code === 0) return;
+    } catch (error) {
+      if (error instanceof Error && error.name === "AbortError") throw createAbortError();
+      throwIfAborted(signal);
+    }
+    logStage?.(`ASR 运行时安装源 ${name} 失败。`);
   }
+  throw new Error("pip install for the managed ASR runtime failed on all configured indices");
 }
 
 export function modelInstallBudgetBytes(modelSpec: AsrModelSpec): number {
@@ -398,67 +491,14 @@ export function validateModelInstallTree(
 }
 
 export async function downloadModel(
-  venvPython: PythonCommand,
-  modelPath: string,
-  modelId: string,
-  revision: string,
-  spawnFn: typeof execFile = execFile,
-  mkdirSyncFn: typeof fs.mkdirSync = fs.mkdirSync,
-  maxBytes: number = 2 * 1024 * 1024 * 1024,
-): Promise<void> {
-  mkdirSyncFn(modelPath, { recursive: true });
-
-  const script = [
-    "import os, sys, threading",
-    "from huggingface_hub import snapshot_download",
-    "model_id, revision, local_dir = sys.argv[1], sys.argv[2], sys.argv[3]",
-    "byte_budget, file_budget = int(sys.argv[4]), int(sys.argv[5])",
-    "stop = threading.Event()",
-    "def validate_tree():",
-    "    total = 0",
-    "    count = 0",
-    "    for base, dirs, files in os.walk(local_dir, followlinks=False):",
-    "        for name in dirs + files:",
-    "            target = os.path.join(base, name)",
-    "            if os.path.islink(target):",
-    "                os._exit(86)",
-    "        for name in files:",
-    "            count += 1",
-    "            total += os.path.getsize(os.path.join(base, name))",
-    "            if count > file_budget or total > byte_budget:",
-    "                os._exit(86)",
-    "def watch():",
-    "    while not stop.wait(0.25):",
-    "        validate_tree()",
-    "watcher = threading.Thread(target=watch, daemon=True)",
-    "watcher.start()",
-    "snapshot_download(model_id, revision=revision, local_dir=local_dir, local_dir_use_symlinks=False)",
-    "stop.set()",
-    "validate_tree()",
-    "print('DOWNLOADED')",
-  ].join("\n");
-
-  const result = await spawnFn(
-    venvPython.executable,
-    toPythonArgs(
-      venvPython,
-      "-c",
-      script,
-      modelId,
-      revision,
-      modelPath,
-      String(maxBytes),
-      String(MAX_MODEL_FILES),
-    ),
-      );
-  if (result.code !== 0) {
-    throw new Error(
-      `Model download failed: ${result.stderr.slice(0, 500)}`,
-    );
-  }
-
-  if (result.stdout.trim() !== "DOWNLOADED") {
-    throw new Error("Model download did not confirm completion");
+  options: Omit<Parameters<typeof downloadVerifiedModel>[0], "installEnv"> & { installEnv?: NodeJS.ProcessEnv },
+): Promise<string> {
+  const installEnv = buildAsrInstallEnv(options.installEnv ?? process.env);
+  const release = acquireAsrInstallLock(options.asrRoot);
+  try {
+    return await downloadVerifiedModel({ ...options, installEnv });
+  } finally {
+    release();
   }
 }
 
@@ -691,25 +731,6 @@ export async function verifyInstalledDeviceReadiness(
   );
 }
 
-function prepareModelStaging(asrPaths: AsrPaths, preserveExistingModel: boolean): string {
-  const root = path.resolve(asrPaths.root);
-  const model = path.resolve(asrPaths.model);
-  if (path.dirname(model) !== root || path.basename(model) !== "models") {
-    throw new Error("ASR model path is outside the managed root");
-  }
-  const staging = path.join(root, `.models-staging-${randomUUID()}`);
-  if (fs.existsSync(model) && !preserveExistingModel) {
-    const stat = fs.lstatSync(model);
-    if (!stat.isDirectory() || stat.isSymbolicLink()) {
-      throw new Error("Existing ASR model path is unsafe");
-    }
-    fs.renameSync(model, staging);
-  } else {
-    fs.mkdirSync(staging, { recursive: false, mode: 0o700 });
-  }
-  return staging;
-}
-
 function cleanupModelStaging(asrPaths: AsrPaths, staging: string): void {
   const root = path.resolve(asrPaths.root);
   const target = path.resolve(staging);
@@ -773,20 +794,13 @@ export async function runAsrPreflight(options: AsrPreflightOptions = {}): Promis
   const paths = deriveAsrPaths(options.asrBase);
   const lstatSync = options.fsLstatSync ?? fs.lstatSync;
   const pathSuggestion = "请确认 ASR 目录及其上级路径可访问、可写，且目标目录没有被文件或符号链接占用。";
-  let existingPath = path.resolve(paths.root);
+  let existingPath: string;
   try {
-    let entry = lstatSync(existingPath, { throwIfNoEntry: false });
-    while (entry === undefined) {
-      const parent = path.dirname(existingPath);
-      if (parent === existingPath) {
-        return { ok: false, reason: "找不到 ASR 路径可访问的上级目录。", suggestion: pathSuggestion };
-      }
-      existingPath = parent;
-      entry = lstatSync(existingPath, { throwIfNoEntry: false });
-    }
-    if (entry.isSymbolicLink() || !entry.isDirectory()) {
+    const existing = nearestSafeDirectory(paths.root, lstatSync);
+    if (existing === null) {
       return { ok: false, reason: "ASR 路径被文件或符号链接占用。", suggestion: pathSuggestion };
     }
+    existingPath = existing;
     fs.accessSync(existingPath, fs.constants.R_OK | fs.constants.W_OK | fs.constants.X_OK);
   } catch {
     return { ok: false, reason: "无法检查或访问 ASR 安装目录。", suggestion: pathSuggestion };
@@ -802,6 +816,16 @@ export async function runAsrPreflight(options: AsrPreflightOptions = {}): Promis
   const hasReadyInstallation = existingState.kind === "ready";
   const sameModel = hasReadyInstallation && existingState.model === modelSpec.repository &&
     existingState.revision === modelSpec.revision;
+  const modelBudgetBytes = sameModel ? 0 : modelInstallBudgetBytes(modelSpec);
+  let requiredBytes = VENV_RUNTIME_BUDGET_BYTES + modelBudgetBytes;
+  if (!sameModel) {
+    try {
+      const { modelBytes, cachedBytes } = modelDownloadBudget(paths.root, modelSpec);
+      requiredBytes += modelBytes - cachedBytes;
+    } catch {
+      return { ok: false, reason: "ASR 下载缓存包含不安全或不可访问的路径。", suggestion: pathSuggestion };
+    }
+  }
   const pythonOverride = options.pythonOverride ?? process.env.BILIBILI_ASR_PYTHON;
   const candidates = hasReadyInstallation && !pythonOverride?.trim()
     ? [pythonCommandForVenv(paths.venv), ...defaultCandidates()]
@@ -832,8 +856,6 @@ export async function runAsrPreflight(options: AsrPreflightOptions = {}): Promis
     unlinkAbort();
   }
 
-  const modelBudgetBytes = sameModel ? 0 : modelInstallBudgetBytes(modelSpec);
-  const requiredBytes = VENV_RUNTIME_BUDGET_BYTES + modelBudgetBytes;
   let availableBytes: number;
   try {
     const stats = fs.statfsSync(existingPath);
@@ -858,24 +880,27 @@ export async function runAsrPreflight(options: AsrPreflightOptions = {}): Promis
 interface AsrInstallationOptions extends AsrPreflightOptions {
   fsMkdirSync?: typeof fs.mkdirSync;
   fsUnlinkSync?: typeof fs.unlinkSync;
+  installEnv?: NodeJS.ProcessEnv;
+  fetchFn?: typeof fetch;
   devicePreference?: AsrDevicePreference;
   onStage?: (stage: string) => void;
   heartbeatIntervalMs?: number;
 }
 
 async function withHeartbeat<T>(
-  stage: string,
+  stage: string | (() => string),
   operation: () => Promise<T>,
   { onStage, heartbeatIntervalMs = 5_000, signal }: AsrInstallationOptions,
 ): Promise<T> {
   throwIfAborted(signal);
-  onStage?.(stage);
+  const status = typeof stage === "string" ? () => stage : stage;
+  onStage?.(status());
   const started = performance.now();
   let observerError: { cause: unknown } | undefined;
   const timer = onStage && setInterval(() => {
     const elapsedSeconds = Math.floor((performance.now() - started) / 1_000);
     try {
-      onStage(`${stage}（已耗时 ${elapsedSeconds} 秒）`);
+      onStage(`${status()}（已耗时 ${elapsedSeconds} 秒）`);
     } catch (cause) {
       observerError = { cause };
       clearInterval(timer);
@@ -915,33 +940,59 @@ export async function runAsrInstallation(options: AsrInstallationOptions = {}): 
   const spawnProcess = options.spawnFn ?? execFile;
   const spawnFn: typeof execFile = options.signal === undefined
     ? spawnProcess
-    : (file, args) => spawnProcess(file, args, options.signal);
+    : (file, args, signal, env) => spawnProcess(file, args, signal ?? options.signal, env);
   const logStage = options.onStage ?? (() => {});
   let venvStaging: string | undefined;
   let venvBackup: string | undefined;
   let modelStaging: string | undefined;
   let modelBackup: string | undefined;
+  let modelCache: string | undefined;
+  let modelPublished = false;
   let stateBackup: string | undefined;
+  let releaseInstallLock: (() => void) | undefined;
 
   try {
     throwIfAborted(options.signal);
+    const installEnv = buildAsrInstallEnv(options.installEnv ?? process.env);
+    releaseInstallLock = acquireAsrInstallLock(asrPaths.root);
+    const current = readAsrState(asrPaths.stateFile);
+    const ready = current.kind === "ready";
+    const reusesModel = ready && current.model === modelSpec.repository && current.revision === modelSpec.revision;
+    if (ready !== hasReadyInstallation || reusesModel !== (modelBudgetBytes === 0)) {
+      throw new Error("ASR 安装状态在预检期间发生变化，请重新运行 setup --asr。");
+    }
     if (hasReadyInstallation) {
       venvStaging = prepareRuntimeStaging(asrPaths);
     }
     const venvPython = await withHeartbeat("正在创建虚拟环境...", () =>
       createVenv(python, venvStaging ?? asrPaths.venv, spawnFn, mkdirSyncFn), options);
 
-    await withHeartbeat("正在安装受控 ASR 运行时...", () => installRuntime(venvPython, spawnFn), options);
+    await withHeartbeat("正在安装受控 ASR 运行时...", () => installRuntimeFromSources(
+      venvPython, spawnFn, { env: installEnv, signal: options.signal, onStage: logStage },
+    ), options);
 
     let candidateModel = asrPaths.model;
     if (modelBudgetBytes > 0) {
-      const staging = prepareModelStaging(asrPaths, hasReadyInstallation);
+      const downloadStage = `正在下载模型（约 ${modelSpec.approximateMB} MB）`;
+      let downloadStatus = downloadStage;
+      const cache = await withHeartbeat(() => downloadStatus, () =>
+        downloadVerifiedModel({
+          asrRoot: asrPaths.root, modelSpec, installEnv, fetchFn: options.fetchFn, signal: options.signal,
+          onProgress: ({ source, downloadedBytes, totalBytes }) => {
+            downloadStatus = `${downloadStage} ${source} ${downloadedBytes} / ${totalBytes} 字节`;
+          },
+        }), options);
+      modelCache = cache;
+      const staging = path.join(asrPaths.root, `.models-staging-${randomUUID()}`);
+      fs.mkdirSync(staging, { mode: 0o700 });
       modelStaging = staging;
-
-      await withHeartbeat(`正在下载模型（Hugging Face，约 ${modelSpec.approximateMB} MB）...`, () =>
-        downloadModel(
-          venvPython, staging, modelSpec.repository, modelSpec.revision, spawnFn, mkdirSyncFn, modelBudgetBytes,
-        ), options);
+      for (const { name } of modelFileManifest(modelSpec.key)) {
+        throwIfAborted(options.signal);
+        await fs.promises.copyFile(
+          path.join(cache, name), path.join(staging, name),
+          fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE,
+        );
+      }
       candidateModel = staging;
     }
 
@@ -985,6 +1036,7 @@ export async function runAsrInstallation(options: AsrInstallationOptions = {}): 
       }
       fs.renameSync(modelStaging, asrPaths.model);
       modelStaging = undefined;
+      modelPublished = true;
     }
 
     writeAsrState(
@@ -1011,6 +1063,7 @@ export async function runAsrInstallation(options: AsrInstallationOptions = {}): 
       try { unlinkSyncFn(stateBackup); } catch { /* best-effort */ }
       stateBackup = undefined;
     }
+    if (modelCache !== undefined) await fs.promises.rm(modelCache, { recursive: true, force: true }).catch(() => undefined);
     return {
       success: true,
       pythonPath: hasReadyInstallation
@@ -1022,12 +1075,12 @@ export async function runAsrInstallation(options: AsrInstallationOptions = {}): 
     };
   } catch (error) {
     let rollbackFailed = false;
-    if (modelBackup !== undefined) {
+    if (modelPublished || modelBackup !== undefined) {
       try {
-        if (fs.existsSync(asrPaths.model)) {
+        if (modelPublished) {
           fs.rmSync(asrPaths.model, { recursive: true, force: true });
         }
-        if (fs.existsSync(modelBackup)) {
+        if (modelBackup !== undefined && fs.existsSync(modelBackup)) {
           fs.renameSync(modelBackup, asrPaths.model);
         }
         modelBackup = undefined;
@@ -1098,5 +1151,7 @@ export async function runAsrInstallation(options: AsrInstallationOptions = {}): 
       gpuFailureCategory: readinessError?.gpuFailureCategory,
       asrPaths,
     };
+  } finally {
+    releaseInstallLock?.();
   }
 }
