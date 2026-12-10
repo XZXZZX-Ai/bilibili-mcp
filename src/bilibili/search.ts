@@ -1,3 +1,4 @@
+import { runWithUpstreamRisk } from "./upstream-risk.js";
 import { CREDENTIAL_EXPIRED_EN, CREDENTIAL_EXPIRED_RECOVERY_EN } from "../utils/credential-guidance.js";
 import { credentialManager } from "../utils/credentials.js";
 import {
@@ -149,22 +150,24 @@ async function fetchSearchRows(
     page_size: limit,
   };
 
-  for (let attempt = 0; attempt < 2; attempt++) {
-    throwIfAborted(signal);
-    const data = await fetchWithoutWBI(
-      VIDEO_SEARCH_PATH,
-      params,
-      authHeaders,
-    );
-    if (isRecord(data) && Array.isArray(data.result)) {
-      return data.result;
+  return runWithUpstreamRisk("search", async () => {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      throwIfAborted(signal);
+      const data = await fetchWithoutWBI(
+        VIDEO_SEARCH_PATH,
+        params,
+        authHeaders,
+      );
+      if (isRecord(data) && Array.isArray(data.result)) {
+        return data.result;
+      }
+      if (attempt === 0) {
+        await abortableDelay(SEARCH_SHAPE_RETRY_DELAY_MS, signal);
+      }
     }
-    if (attempt === 0) {
-      await abortableDelay(SEARCH_SHAPE_RETRY_DELAY_MS, signal);
-    }
-  }
 
-  throw new UpstreamResponseError(invalidResponseMessage);
+    throw new UpstreamResponseError(invalidResponseMessage);
+  });
 }
 
 export async function searchBilibiliVideos(

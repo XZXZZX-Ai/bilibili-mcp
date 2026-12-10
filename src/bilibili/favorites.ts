@@ -1,3 +1,4 @@
+import { runWithUpstreamRisk } from "./upstream-risk.js";
 import { CREDENTIAL_EXPIRED_EN, CREDENTIAL_EXPIRED_RECOVERY_EN } from "../utils/credential-guidance.js";
 import { credentialManager } from "../utils/credentials.js";
 import {
@@ -341,86 +342,88 @@ export async function listBilibiliFavoriteVideos(
     throw createCredentialError();
   }
 
-  const authenticatedMid = await fetchAuthenticatedMid(authHeaders);
+  return runWithUpstreamRisk("favorites", async () => {
+    const authenticatedMid = await fetchAuthenticatedMid(authHeaders);
 
-  const folderListData = await fetchWithoutWBI(
-    FOLDERS_PATH,
-    { up_mid: authenticatedMid },
-    authHeaders,
-  );
+    const folderListData = await fetchWithoutWBI(
+      FOLDERS_PATH,
+      { up_mid: authenticatedMid },
+      authHeaders,
+    );
 
-  const folders = normalizeFolderList(folderListData, authenticatedMid);
+    const folders = normalizeFolderList(folderListData, authenticatedMid);
 
-  if (folders.length === 0) {
-    if (startFolderId !== undefined) {
-      throw createStaleCursorError();
+    if (folders.length === 0) {
+      if (startFolderId !== undefined) {
+        throw createStaleCursorError();
+      }
+      return {
+        folders_total: 0,
+        videos: [],
+        skipped_count: 0,
+      };
     }
-    return {
-      folders_total: 0,
-      videos: [],
-      skipped_count: 0,
-    };
-  }
 
-  let folderIndex = 0;
-  let page = 1;
-  if (startFolderId !== undefined && startPage !== undefined) {
-    const idx = folders.findIndex((folder) => folder.id === startFolderId);
-    if (idx < 0) {
-      throw createStaleCursorError();
+    let folderIndex = 0;
+    let page = 1;
+    if (startFolderId !== undefined && startPage !== undefined) {
+      const idx = folders.findIndex((folder) => folder.id === startFolderId);
+      if (idx < 0) {
+        throw createStaleCursorError();
+      }
+      folderIndex = idx;
+      page = startPage;
     }
-    folderIndex = idx;
-    page = startPage;
-  }
 
-  const currentFolder = folders[folderIndex];
+    const currentFolder = folders[folderIndex];
 
-  const resourceData = await fetchWithoutWBI(
-    RESOURCES_PATH,
-    {
-      media_id: currentFolder.id,
-      pn: page,
-      ps: PAGE_SIZE,
-      keyword: "",
-      order: "mtime",
-      type: 0,
-      tid: 0,
-      platform: "web",
-    },
-    authHeaders,
-  );
+    const resourceData = await fetchWithoutWBI(
+      RESOURCES_PATH,
+      {
+        media_id: currentFolder.id,
+        pn: page,
+        ps: PAGE_SIZE,
+        keyword: "",
+        order: "mtime",
+        type: 0,
+        tid: 0,
+        platform: "web",
+      },
+      authHeaders,
+    );
 
-  const {
-    videos,
-    hasMore,
-    skippedCount,
-    isEmptyPage,
-  } = normalizeVideoPage(resourceData);
+    const {
+      videos,
+      hasMore,
+      skippedCount,
+      isEmptyPage,
+    } = normalizeVideoPage(resourceData);
 
-  let nextCursor: string | undefined;
-  if (isEmptyPage) {
-    if (folderIndex + 1 < folders.length) {
+    let nextCursor: string | undefined;
+    if (isEmptyPage) {
+      if (folderIndex + 1 < folders.length) {
+        nextCursor = encodeFavoritesCursor(folders[folderIndex + 1].id, 1);
+      }
+    } else if (hasMore) {
+      nextCursor = encodeFavoritesCursor(currentFolder.id, page + 1);
+    } else if (folderIndex + 1 < folders.length) {
       nextCursor = encodeFavoritesCursor(folders[folderIndex + 1].id, 1);
     }
-  } else if (hasMore) {
-    nextCursor = encodeFavoritesCursor(currentFolder.id, page + 1);
-  } else if (folderIndex + 1 < folders.length) {
-    nextCursor = encodeFavoritesCursor(folders[folderIndex + 1].id, 1);
-  }
 
-  const result: FavoriteVideoPage = {
-    folders_total: folders.length,
-    folder: {
-      id: currentFolder.id,
-      title: currentFolder.title,
-      media_count: currentFolder.media_count,
-    },
-    page,
-    videos,
-    skipped_count: skippedCount,
-  };
-  if (nextCursor) {
-    result.next_cursor = nextCursor;
-  }
-  return result;
+    const result: FavoriteVideoPage = {
+      folders_total: folders.length,
+      folder: {
+        id: currentFolder.id,
+        title: currentFolder.title,
+        media_count: currentFolder.media_count,
+      },
+      page,
+      videos,
+      skipped_count: skippedCount,
+    };
+    if (nextCursor) {
+      result.next_cursor = nextCursor;
+    }
+    return result;
+  });
 }

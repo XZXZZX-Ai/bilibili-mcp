@@ -15,10 +15,10 @@ import {
   linkAbortSignal,
   runWithOperationSignal,
   throwIfAborted,
+  waitForSharedOperation,
 } from "../security/operation-context.js";
 import { parseBoundedJsonResponse } from "../utils/bounded-response.js";
 
-// WBI 缓存
 let cachedWBI: {
   imgKey: string;
   subKey: string;
@@ -31,6 +31,13 @@ let inFlightWBI: Promise<{
   mixKey: string;
 }> | null = null;
 let activeWbiWaiters = 0;
+let cacheRevision = 0;
+
+export function clearWbiCache(): void {
+  cacheRevision += 1;
+  cachedWBI = null;
+  inFlightWBI = null;
+}
 
 const REQUEST_TIMEOUT_MS = config.requestTimeoutMs;
 const BASE_URL = config.baseUrl;
@@ -68,6 +75,7 @@ interface WbiOperationContext {
 }
 
 async function fetchAndCacheWBI(
+  revision: number,
   operation: WbiOperationContext = {},
 ): Promise<{
   imgKey: string;
@@ -144,12 +152,9 @@ async function fetchAndCacheWBI(
     }
 
     const mixKey = getMixKey(imgKey, subKey);
-    cachedWBI = {
-      imgKey,
-      subKey,
-      mixKey,
-      expireTime: Date.now() + CACHE_EXPIRATION_MS,
-    };
+    if (revision === cacheRevision) {
+      cachedWBI = { imgKey, subKey, mixKey, expireTime: Date.now() + CACHE_EXPIRATION_MS };
+    }
     return { imgKey, subKey, mixKey };
   } catch (error) {
     if (signal?.aborted) {
@@ -177,64 +182,6 @@ async function fetchAndCacheWBI(
   }
 }
 
-function waitForCaller<T>(
-  promise: Promise<T>,
-  signal?: AbortSignal,
-  deadlineAt?: number,
-): Promise<T> {
-  throwIfAborted(signal);
-  const remainingMs =
-    deadlineAt === undefined ? undefined : deadlineAt - Date.now();
-  if (remainingMs !== undefined && remainingMs <= 0) {
-    return Promise.reject(
-      new TimeoutError("WBI request deadline exceeded", REQUEST_TIMEOUT_MS),
-    );
-  }
-  if (!signal && remainingMs === undefined) return promise;
-  return new Promise<T>((resolve, reject) => {
-    let settled = false;
-    const timer =
-      remainingMs === undefined
-        ? undefined
-        : setTimeout(() => {
-            if (settled) return;
-            settled = true;
-            signal?.removeEventListener("abort", onAbort);
-            reject(
-              new TimeoutError(
-                "WBI request deadline exceeded",
-                REQUEST_TIMEOUT_MS,
-              ),
-            );
-          }, remainingMs);
-    const cleanup = () => {
-      if (timer !== undefined) clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
-    };
-    const onAbort = () => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(createAbortError());
-    };
-    signal?.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      (value) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        resolve(value);
-      },
-      (error) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(error);
-      },
-    );
-  });
-}
-
 export async function getWBI(
   operation: WbiOperationContext = {},
 ): Promise<{
@@ -259,12 +206,11 @@ export async function getWBI(
     };
   }
   if (!inFlightWBI) {
-    inFlightWBI = runWithOperationSignal(
-      undefined,
-      async () => await fetchAndCacheWBI(),
-    ).finally(() => {
-        inFlightWBI = null;
-      });
+    const revision = cacheRevision;
+    const pending = runWithOperationSignal(undefined, () => fetchAndCacheWBI(revision));
+    inFlightWBI = pending.finally(() => {
+      if (revision === cacheRevision) inFlightWBI = null;
+    });
   }
   if (activeWbiWaiters >= SECURITY_LIMITS.bootstrapWaiters) {
     throw new ResourceLimitError(
@@ -275,10 +221,11 @@ export async function getWBI(
   }
   activeWbiWaiters += 1;
   try {
-    return await waitForCaller(
+    return await waitForSharedOperation(
       inFlightWBI,
       signal,
       operation.deadlineAt,
+      () => new TimeoutError("WBI request deadline exceeded", REQUEST_TIMEOUT_MS),
     );
   } finally {
     activeWbiWaiters -= 1;

@@ -6,6 +6,7 @@ const credentialsMock = vi.hoisted(() => ({
 
 vi.mock("../src/utils/credentials.js", () => ({
   credentialManager: {
+    getCredentialScope: () => ({ fingerprint: 'anon', revision: 0 }),
     getAuthHeaders: credentialsMock.getAuthHeaders,
   },
 }));

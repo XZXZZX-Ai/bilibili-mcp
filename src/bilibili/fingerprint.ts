@@ -1,20 +1,19 @@
 // B站 buvid 指纹模块
 import { config } from "../config.js";
 import { logger } from "../utils/logger.js";
-import { throttledFetch } from "./http.js";
+import { throttledFetch, type HttpOperationContext } from "./http.js";
 import { SECURITY_LIMITS } from "../security/limits.js";
 import { parseBoundedJsonResponse } from "../utils/bounded-response.js";
 import {
-  createAbortError,
   getOperationSignal,
   runWithOperationSignal,
   throwIfAborted,
+  waitForSharedOperation,
 } from "../security/operation-context.js";
-import { ResourceLimitError } from "../utils/errors.js";
+import { ResourceLimitError, TimeoutError } from "../utils/errors.js";
 
 const BASE_URL = config.baseUrl;
 
-// buvid 指纹缓存（用于规避反爬验证）
 let cachedBuvid: {
   buvid3: string;
   buvid4: string;
@@ -23,8 +22,15 @@ let cachedBuvid: {
 let inFlightBuvid: Promise<{ buvid3: string; buvid4: string } | null> | null =
   null;
 let activeBuvidWaiters = 0;
+let cacheRevision = 0;
 
-async function fetchAndCacheBuvid(): Promise<{
+export function clearBuvidCache(): void {
+  cacheRevision += 1;
+  cachedBuvid = null;
+  inFlightBuvid = null;
+}
+
+async function fetchAndCacheBuvid(revision: number): Promise<{
   buvid3: string;
   buvid4: string;
 } | null> {
@@ -61,21 +67,15 @@ async function fetchAndCacheBuvid(): Promise<{
         return null;
       }
 
-      cachedBuvid = {
-        buvid3,
-        buvid4,
-        expireTime: Date.now() + 24 * 60 * 60 * 1000,
-      };
-
-      logger.info("Buvid fingerprint fetched", {
-        buvid3: buvid3.substring(0, 8) + "...",
-      });
-      return { buvid3: cachedBuvid.buvid3, buvid4: cachedBuvid.buvid4 };
+      if (revision === cacheRevision) {
+        cachedBuvid = { buvid3, buvid4, expireTime: Date.now() + 24 * 60 * 60 * 1000 };
+      }
+      return { buvid3, buvid4 };
     });
   } catch (error) {
     logger.warn(
       "Failed to fetch buvid fingerprint, continuing without it",
-      { error: error instanceof Error ? error.message : error },
+      { error: error instanceof Error ? error.name : "UnknownError" },
     );
     return null;
   }
@@ -86,25 +86,27 @@ async function fetchAndCacheBuvid(): Promise<{
  * buvid3/buvid4 是 Bilibili 用来识别浏览器的指纹 Cookie，
  * 无需登录即可从 /x/frontend/finger/spi 接口获取
  */
-export async function getBuvid(): Promise<{
+export async function getBuvid(operation?: HttpOperationContext): Promise<{
   buvid3: string;
   buvid4: string;
 } | null> {
-  const signal = getOperationSignal();
+  const signal = getOperationSignal(operation?.signal);
   throwIfAborted(signal);
   const now = Date.now();
+  if (operation && operation.deadlineAt <= now) {
+    throw new TimeoutError("Fingerprint request deadline exceeded", config.requestTimeoutMs);
+  }
 
   if (cachedBuvid && cachedBuvid.expireTime > now) {
     return { buvid3: cachedBuvid.buvid3, buvid4: cachedBuvid.buvid4 };
   }
 
   if (!inFlightBuvid) {
-    inFlightBuvid = runWithOperationSignal(
-      undefined,
-      async () => await fetchAndCacheBuvid(),
-    ).finally(() => {
-        inFlightBuvid = null;
-      });
+    const revision = cacheRevision;
+    const pending = runWithOperationSignal(undefined, () => fetchAndCacheBuvid(revision));
+    inFlightBuvid = pending.finally(() => {
+      if (revision === cacheRevision) inFlightBuvid = null;
+    });
   }
 
   if (activeBuvidWaiters >= SECURITY_LIMITS.bootstrapWaiters) {
@@ -116,22 +118,26 @@ export async function getBuvid(): Promise<{
   }
   activeBuvidWaiters += 1;
   try {
-    if (!signal) return await inFlightBuvid;
-    return await new Promise((resolve, reject) => {
-      const onAbort = () => reject(createAbortError());
-      signal.addEventListener("abort", onAbort, { once: true });
-      inFlightBuvid!.then(
-        (value) => {
-          signal.removeEventListener("abort", onAbort);
-          resolve(value);
-        },
-        (error) => {
-          signal.removeEventListener("abort", onAbort);
-          reject(error);
-        },
-      );
-    });
+    return await waitForSharedOperation(
+      inFlightBuvid,
+      signal,
+      operation?.deadlineAt,
+      () => new TimeoutError("Fingerprint request deadline exceeded", config.requestTimeoutMs),
+    );
   } finally {
     activeBuvidWaiters -= 1;
   }
+}
+
+
+export async function withBuvidHeaders(
+  headers: Record<string, string>,
+  operation?: HttpOperationContext,
+): Promise<Record<string, string>> {
+  const buvid = await getBuvid(operation);
+  const { Cookie, ...rest } = headers;
+  const cookies = (Cookie ?? "").split(";").map((value) => value.trim())
+    .filter((value) => value && !/^buvid[34]=/i.test(value));
+  if (buvid) cookies.push(`buvid3=${buvid.buvid3}`, `buvid4=${buvid.buvid4}`);
+  return cookies.length > 0 ? { ...rest, Cookie: cookies.join("; ") } : rest;
 }

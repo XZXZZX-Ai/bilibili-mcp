@@ -1,4 +1,5 @@
 // 评论处理逻辑
+import { runWithUpstreamRisk } from "./upstream-risk.js";
 import { getVideoComments } from "./client.js";
 import {
   Comment,
@@ -227,52 +228,18 @@ export async function getVideoCommentsData(
     // 评论数量：优先使用显式 limit，否则根据 detailLevel 决定
     const commentCount = limit ?? (detailLevel === "brief" ? 10 : 20);
 
-    // 获取评论：limit ≤ 20 单次请求，> 20 顺序分页拉取
-    let rawComments: Comment[];
-    if (commentCount <= 20) {
-      const commentsData = await getVideoComments(
-        bvidOrUrl,
-        1,
-        commentCount,
-        sort,
-        includeReplies,
-      );
-      rawComments = acceptCommentPage(
-        commentsData,
-        commentCount,
-        commentCount,
-        includeReplies,
-      ).comments;
-    } else {
-      rawComments = [];
-      let page = 1;
-      let remaining = commentCount;
-      // Bilibili uses page-number/page-size pagination. Changing ps on the
-      // final request changes that page's offset, so keep ps stable and
-      // enforce the caller-visible limit locally.
-      const pageSize = 20;
+    const rawComments = await runWithUpstreamRisk("comments", async () => {
+      const pageSize = Math.min(commentCount, 20);
       const maxPages = Math.ceil(commentCount / pageSize);
-      while (remaining > 0 && page <= maxPages) {
-        const pageData = await getVideoComments(
-          bvidOrUrl,
-          page,
-          pageSize,
-          sort,
-          includeReplies,
-        );
-        const acceptedPage = acceptCommentPage(
-          pageData,
-          remaining,
-          pageSize,
-          includeReplies,
-        );
-        if (acceptedPage.rawIsEmpty) break;
-        rawComments.push(...acceptedPage.comments);
-        remaining -= acceptedPage.comments.length;
-        page++;
+      const comments: Comment[] = [];
+      for (let page = 1; page <= maxPages && comments.length < commentCount; page++) {
+        const data = await getVideoComments(bvidOrUrl, page, pageSize, sort, includeReplies);
+        const accepted = acceptCommentPage(data, commentCount - comments.length, pageSize, includeReplies);
+        if (accepted.rawIsEmpty) break;
+        comments.push(...accepted.comments);
       }
-      rawComments = rawComments.slice(0, commentCount);
-    }
+      return comments;
+    });
 
     // 处理评论
     let processedComments = rawComments.map((comment) =>

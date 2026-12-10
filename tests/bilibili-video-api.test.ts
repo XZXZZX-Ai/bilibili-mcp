@@ -465,7 +465,7 @@ describe("getVideoInfo", () => {
 
     await expect(
       getVideoInfo("BV1tQH96XEgH"),
-    ).rejects.toMatchObject({ name: "NetworkError", statusCode: 412 });
+    ).rejects.toMatchObject({ name: "UpstreamRiskControlError", causeKind: "http_412", endpointFamily: "video", statusCode: 412 });
   });
 });
 

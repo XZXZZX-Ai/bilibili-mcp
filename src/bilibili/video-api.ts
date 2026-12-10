@@ -3,6 +3,7 @@ import { config } from "../config.js";
 import { credentialManager } from "../utils/credentials.js";
 import {
   NetworkError,
+  isHttp412,
   ResourceLimitError,
   UpstreamResponseError,
   ValidationError,
@@ -13,7 +14,8 @@ import {
   boundedRemoteText,
   sanitizeRemoteText,
 } from "../utils/bounded-text.js";
-import { getBuvid } from "./fingerprint.js";
+import { withBuvidHeaders } from "./fingerprint.js";
+import { runWithUpstreamRisk } from "./upstream-risk.js";
 import {
   fetchWithWBI,
   fetchWithoutWBI,
@@ -256,24 +258,15 @@ function parseSubtitleContent(raw: unknown): {
  * 若新接口也遇到 412 风控，自动降级到旧接口重试一次。
  */
 export async function getVideoInfo(bvid: string) {
-  const authHeaders = credentialManager.getAuthHeaders();
-  try {
-    return parseVideoInfoResponse(
-      await fetchWithWBI("/x/web-interface/wbi/view", { bvid }, authHeaders),
-    );
-  } catch (error) {
-    if (!(error instanceof NetworkError && error.statusCode === 412)) {
-      throw error;
+  return runWithUpstreamRisk("video", async () => {
+    const authHeaders = credentialManager.getAuthHeaders();
+    try {
+      return parseVideoInfoResponse(await fetchWithWBI("/x/web-interface/wbi/view", { bvid }, authHeaders));
+    } catch (error) {
+      if (!isHttp412(error)) throw error;
+      return parseVideoInfoResponse(await fetchWithoutWBI("/x/web-interface/view", { bvid }, authHeaders));
     }
-    logger.warn(
-      "WBI video info API returned HTTP 412, falling back to /x/web-interface/view",
-      { bvid },
-      { type: "video-api", operation: "getVideoInfo" },
-    );
-    return parseVideoInfoResponse(
-      await fetchWithoutWBI("/x/web-interface/view", { bvid }, authHeaders),
-    );
-  }
+  });
 }
 
 /**
@@ -284,81 +277,20 @@ export async function getVideoInfo(bvid: string) {
  * 自动降级到 /x/player/v2 重试一次。
  */
 export async function getVideoSubtitle(bvid: string, cid: number) {
-  const authHeaders = credentialManager.getAuthHeaders();
-
-  // 获取 buvid 指纹 Cookie，规避 B站近期将 -352 风控扩展到播放器接口的问题
-  const buvidFingerprint = await getBuvid();
-  const headersWithBuvid: Record<string, string> = { ...authHeaders };
-  if (buvidFingerprint) {
-    const existingCookie = headersWithBuvid["Cookie"] || "";
-    const buvidCookie = `buvid3=${buvidFingerprint.buvid3}; buvid4=${buvidFingerprint.buvid4}`;
-    headersWithBuvid["Cookie"] = existingCookie
-      ? `${existingCookie}; ${buvidCookie}`
-      : buvidCookie;
-  }
-
-  // 第一次尝试：WBI 签名接口
-  let wbiResult: SubtitleResponse | undefined;
-  try {
-    wbiResult = parseSubtitleResponse(await fetchWithWBI(
-      "/x/player/wbi/v2",
-      { bvid, cid },
-      headersWithBuvid,
-    ));
-  } catch (error) {
-    if (!(error instanceof NetworkError && error.statusCode === 412)) {
-      throw error;
+  return runWithUpstreamRisk("video", async (operation) => {
+    const auth = credentialManager.getAuthHeaders();
+    try {
+      const headers = await withBuvidHeaders(auth, operation);
+      const result = parseSubtitleResponse(await fetchWithWBI("/x/player/wbi/v2", { bvid, cid }, headers));
+      if (result.subtitle.subtitles.length > 0) return result;
+    } catch (error) {
+      if (!isHttp412(error)) throw error;
     }
-    logger.warn(
-      "WBI subtitle API returned HTTP 412, falling back to /x/player/v2",
-      { bvid, cid },
-      { type: "video-api", operation: "getVideoSubtitle" },
-    );
-  }
-
-  if (
-    wbiResult?.subtitle?.subtitles &&
-    wbiResult.subtitle.subtitles.length > 0
-  ) {
-    return wbiResult;
-  }
-
-  if (wbiResult) {
-    logger.debug(
-      "WBI subtitle API returned empty subtitles, falling back to /x/player/v2",
-      { bvid, cid },
-      { type: "video-api", operation: "getVideoSubtitle" },
-    );
-  }
-  const fallbackResult = parseSubtitleResponse(await fetchWithoutWBI(
-    "/x/player/v2",
-    { bvid, cid },
-    headersWithBuvid,
-  ));
-
-  if (
-    fallbackResult?.subtitle?.subtitles &&
-    fallbackResult.subtitle.subtitles.length > 0
-  ) {
-    logger.info(
-      "Subtitle fallback succeeded",
-      { bvid, cid, subtitleCount: fallbackResult.subtitle.subtitles.length },
-      { type: "video-api", operation: "getVideoSubtitle" },
-    );
-  } else {
-    logger.info(
-      "Subtitle fallback also returned no subtitles",
-      { bvid, cid },
-      { type: "video-api", operation: "getVideoSubtitle" },
-    );
-  }
-
-  return fallbackResult;
+    const headers = await withBuvidHeaders(auth, operation);
+    return parseSubtitleResponse(await fetchWithoutWBI("/x/player/v2", { bvid, cid }, headers));
+  });
 }
 
-/**
- * 获取播放器数据（用于章节等不需要字幕的场景）
- */
 export async function getPlayerData(bvid: string, cid: number): Promise<{
   view_points?: Array<{
     content?: string;
@@ -367,53 +299,47 @@ export async function getPlayerData(bvid: string, cid: number): Promise<{
     to: number;
   }>;
 }> {
-  const authHeaders = credentialManager.getAuthHeaders();
-  const buvidFingerprint = await getBuvid();
-  const headers: Record<string, string> = { ...authHeaders };
-  if (buvidFingerprint) {
-    const existingCookie = headers["Cookie"] || "";
-    const buvidCookie = `buvid3=${buvidFingerprint.buvid3}; buvid4=${buvidFingerprint.buvid4}`;
-    headers["Cookie"] = existingCookie ? `${existingCookie}; ${buvidCookie}` : buvidCookie;
-  }
-
-  const raw = await fetchWithoutWBI("/x/player/v2", { bvid, cid }, headers);
-  if (!isRecord(raw)) {
-    throw new UpstreamResponseError("Bilibili returned invalid player metadata");
-  }
-  if (raw.view_points === undefined) return {};
-  if (!Array.isArray(raw.view_points)) {
-    throw new UpstreamResponseError("Bilibili returned invalid chapter metadata");
-  }
-  if (raw.view_points.length > MAX_PLAYER_CHAPTERS) {
-    throw new ResourceLimitError(
-      "Video chapter list exceeded its item limit",
-      "video_chapters",
-      MAX_PLAYER_CHAPTERS,
-    );
-  }
-  return {
-    view_points: raw.view_points.map((entry) => {
-      if (
-        !isRecord(entry) ||
-        typeof entry.from !== "number" ||
-        !Number.isFinite(entry.from) ||
-        entry.from < 0 ||
-        typeof entry.to !== "number" ||
-        !Number.isFinite(entry.to) ||
-        entry.to < entry.from
-      ) {
-        throw new UpstreamResponseError(
-          "Bilibili returned invalid chapter metadata",
-        );
-      }
-      return {
-        content: boundedRemoteText(entry.content, 500),
-        title: boundedRemoteText(entry.title, 500),
-        from: entry.from,
-        to: entry.to,
-      };
-    }),
-  };
+  return runWithUpstreamRisk("video", async (operation) => {
+    const headers = await withBuvidHeaders(credentialManager.getAuthHeaders(), operation);
+    const raw = await fetchWithoutWBI("/x/player/v2", { bvid, cid }, headers);
+    if (!isRecord(raw)) {
+      throw new UpstreamResponseError("Bilibili returned invalid player metadata");
+    }
+    if (raw.view_points === undefined) return {};
+    if (!Array.isArray(raw.view_points)) {
+      throw new UpstreamResponseError("Bilibili returned invalid chapter metadata");
+    }
+    if (raw.view_points.length > MAX_PLAYER_CHAPTERS) {
+      throw new ResourceLimitError(
+        "Video chapter list exceeded its item limit",
+        "video_chapters",
+        MAX_PLAYER_CHAPTERS,
+      );
+    }
+    return {
+      view_points: raw.view_points.map((entry) => {
+        if (
+          !isRecord(entry) ||
+          typeof entry.from !== "number" ||
+          !Number.isFinite(entry.from) ||
+          entry.from < 0 ||
+          typeof entry.to !== "number" ||
+          !Number.isFinite(entry.to) ||
+          entry.to < entry.from
+        ) {
+          throw new UpstreamResponseError(
+            "Bilibili returned invalid chapter metadata",
+          );
+        }
+        return {
+          content: boundedRemoteText(entry.content, 500),
+          title: boundedRemoteText(entry.title, 500),
+          from: entry.from,
+          to: entry.to,
+        };
+      }),
+    };
+  });
 }
 
 /**
@@ -506,9 +432,9 @@ export async function getSubtitleContent(url: string): Promise<{
 
         if (!response.ok) {
           throw new NetworkError(
-            `HTTP ${response.status}: ${response.statusText}`,
+            "Bilibili subtitle request failed",
             undefined,
-            url.toString(),
+            undefined,
             response.status,
           );
         }

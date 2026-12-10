@@ -43,6 +43,49 @@ export class NetworkError extends Error {
   }
 }
 
+export type UpstreamEndpointFamily =
+  | "search"
+  | "comments"
+  | "creator_content"
+  | "favorites"
+  | "video";
+
+type UpstreamRiskCause =
+  | { kind: "risk_352" }
+  | { kind: "http_412" }
+  | { kind: "cooldown"; retryAfterSeconds: number };
+
+export class UpstreamRiskControlError extends Error {
+  constructor(
+    readonly endpointFamily: UpstreamEndpointFamily,
+    readonly risk: UpstreamRiskCause,
+  ) {
+    super("Bilibili upstream risk control");
+    this.name = "UpstreamRiskControlError";
+  }
+
+  get causeKind(): UpstreamRiskCause["kind"] {
+    return this.risk.kind;
+  }
+
+  get apiCode(): -352 | undefined {
+    return this.risk.kind === "risk_352" ? -352 : undefined;
+  }
+
+  get statusCode(): 412 | undefined {
+    return this.risk.kind === "http_412" ? 412 : undefined;
+  }
+
+  get retryAfterSeconds(): number | undefined {
+    return this.risk.kind === "cooldown" ? this.risk.retryAfterSeconds : undefined;
+  }
+}
+
+export function isHttp412(error: unknown): boolean {
+  return (error instanceof NetworkError || error instanceof UpstreamRiskControlError)
+    && error.statusCode === 412;
+}
+
 export class TimeoutError extends Error {
   constructor(message: string, public timeoutMs: number) {
     super(message);

@@ -9,12 +9,16 @@ import {
   ResourceLimitError,
   TimeoutError,
   UpstreamResponseError,
+  UpstreamRiskControlError,
+  type UpstreamEndpointFamily,
   ValidationError,
 } from "../utils/errors.js";
 import { logger } from "../utils/logger.js";
 import { withRetry } from "../utils/retry.js";
 import { credentialManager, isCookieValue, type BilibiliCredentials } from "../utils/credentials.js";
-import { generateWBISign, getWBI } from "./wbi.js";
+import { clearWbiCache, generateWBISign, getWBI } from "./wbi.js";
+import { clearBuvidCache, withBuvidHeaders } from "./fingerprint.js";
+import { endpointFamily, runWithUpstreamRisk } from "./upstream-risk.js";
 import { SECURITY_LIMITS } from "../security/limits.js";
 import {
   abortableDelay,
@@ -188,9 +192,9 @@ export async function throttledFetch<T>(
 export async function retryableFetch<T>(
   fetchFn: (context: HttpOperationContext) => Promise<T>,
   signal?: AbortSignal,
+  deadlineAt = Date.now() + REQUEST_TIMEOUT_MS,
 ): Promise<T> {
   const operationSignal = getOperationSignal(signal);
-  const deadlineAt = Date.now() + REQUEST_TIMEOUT_MS;
   return withRetry(
     () => fetchFn({ signal: operationSignal, deadlineAt }),
     {
@@ -248,297 +252,125 @@ export async function checkLoginStatus(
   return { isLogin: data.isLogin };
 }
 
-/**
- * 带有 WBI 签名的 GET 请求
- */
-export async function fetchWithWBI(
+async function readApiResponse(
+  response: Response,
+  path: string,
+  family: UpstreamEndpointFamily | undefined,
+  maxResponseBytes: number,
+  signed: boolean,
+): Promise<unknown> {
+  if (family && response.status === 412) {
+    throw new UpstreamRiskControlError(family, { kind: "http_412" });
+  }
+  if (!response.ok) {
+    throw new NetworkError(`Bilibili request failed with HTTP ${response.status}`, undefined, undefined, response.status);
+  }
+
+  const payload = await parseBoundedJsonResponse<unknown>(
+    response,
+    Math.min(maxResponseBytes, SECURITY_LIMITS.httpJsonBytes),
+    signed ? "bilibili_wbi_json" : "bilibili_plain_json",
+  );
+  if (!payload || typeof payload !== "object" || Array.isArray(payload) || !("code" in payload)) {
+    throw new UpstreamResponseError("Invalid Bilibili API response");
+  }
+  const { code } = payload;
+  const message = "message" in payload ? payload.message : undefined;
+  if (code === 0) return "data" in payload ? payload.data : undefined;
+  if (family && code === -352) throw new UpstreamRiskControlError(family, { kind: "risk_352" });
+  if (code === -101) {
+    logger.warn("Bilibili credentials appear expired", { code }, { type: "bilibili-http", code: "COOKIE_EXPIRED" });
+    throw new BilibiliAPIError(
+      `${CREDENTIAL_EXPIRED_EN} ${CREDENTIAL_EXPIRED_RECOVERY_EN}`,
+      "COOKIE_EXPIRED",
+      undefined,
+      { code },
+    );
+  }
+  if (code === -404 && message === "啥都木有") {
+    throw new CommentsDisabledError("该视频的评论功能已被禁用或限制访问");
+  }
+  if (code === -403) {
+    if (isExplicitPaidVideoDenial(path, message)) throw new PaidVideoError("该视频为付费内容，无法获取完整信息");
+    throw new BilibiliAPIError("Bilibili denied access to this resource.", "ACCESS_DENIED", undefined, { code });
+  }
+  throw new BilibiliAPIError("Bilibili API returned an error.", "API_ERROR", undefined, {
+    code: typeof code === "number" ? code : undefined,
+  });
+}
+
+function requestBilibili(
+  path: string,
+  params: Record<string, string | number> | undefined,
+  headers: Record<string, string>,
+  signal: AbortSignal | undefined,
+  maxResponseBytes: number,
+  signed: boolean,
+): Promise<unknown> {
+  const family = endpointFamily(path);
+  const send = async (operation: HttpOperationContext, additionalHeaders: Record<string, string>) => {
+    let query = params;
+    if (signed) {
+      const { mixKey } = await getWBI(operation);
+      const withTimestamp = { ...params, timestamp: Math.floor(Date.now() / 1000) };
+      query = { ...withTimestamp, w_rid: generateWBISign(withTimestamp, mixKey) };
+    }
+    return throttledFetch(async (controller) => {
+      const url = new URL(path, BASE_URL);
+      for (const [key, value] of Object.entries(query ?? {})) {
+        url.searchParams.append(key, String(value));
+      }
+      const response = await fetch(url.toString(), {
+        headers: {
+          "User-Agent": config.userAgent,
+          Referer: config.referer,
+          Accept: "application/json",
+          ...additionalHeaders,
+        },
+        redirect: "manual",
+        signal: controller.signal,
+      });
+      return readApiResponse(response, path, family, maxResponseBytes, signed);
+    }, operation);
+  };
+
+  if (!family) return retryableFetch((operation) => send(operation, headers), signal);
+  return runWithUpstreamRisk(family, async (risk) => {
+    const operation = { signal: getOperationSignal(signal), deadlineAt: risk.deadlineAt };
+    try {
+      return await retryableFetch(() => send(operation, headers), operation.signal, operation.deadlineAt);
+    } catch (error) {
+      if (!(error instanceof UpstreamRiskControlError) || error.causeKind !== "risk_352" ||
+        risk.refreshed || Date.now() >= operation.deadlineAt
+      ) throw error;
+
+      throwIfAborted(operation.signal);
+      risk.refreshed = true;
+      clearBuvidCache();
+      clearWbiCache();
+      const usesBuvid = path === "/x/player/wbi/v2" || path === "/x/player/v2" ||
+        path === "/x/v2/reply/main" || /(?:^|;\s*)buvid[34]=/i.test(headers.Cookie ?? "");
+      const refreshed = usesBuvid ? await withBuvidHeaders(headers, operation) : headers;
+      return send(operation, refreshed);
+    }
+  });
+}
+
+export function fetchWithWBI(
   path: string,
   params: Record<string, string | number>,
   additionalHeaders: Record<string, string> = {},
   signal?: AbortSignal,
 ): Promise<unknown> {
-  const baseParams = { ...params };
-  return retryableFetch(async (operation) => {
-    throwIfAborted(operation.signal);
-    const { mixKey } = await getWBI(operation);
-    return throttledFetch(async (controller) => {
-      try {
-        // 添加时间戳参数（WBI 要求 Unix 秒级时间戳，不是毫秒）
-        const attemptParams = {
-          ...baseParams,
-          timestamp: Math.floor(Date.now() / 1000),
-        };
-
-        // 生成签名
-        const w_rid = generateWBISign(attemptParams, mixKey);
-
-        // 构建 URL
-        const url = new URL(path, BASE_URL);
-        Object.entries({ ...attemptParams, w_rid }).forEach(([key, value]) => {
-          url.searchParams.append(key, String(value));
-        });
-
-        const finalHeaders = {
-          "User-Agent": config.userAgent,
-          Referer: additionalHeaders.Referer || config.referer,
-          Accept: "application/json",
-          ...additionalHeaders,
-        };
-
-        logger.debug(
-          "Sending WBI request",
-          {
-            url: url.toString(),
-            headers: finalHeaders,
-          },
-          { type: "bilibili-http", operation: "fetchWithWBI" },
-        );
-
-        const response = await fetch(url.toString(), {
-          headers: finalHeaders,
-          redirect: "manual",
-          signal: controller.signal,
-        });
-
-        if (!response.ok) {
-          const errorMsg = `HTTP ${response.status}: ${response.statusText}`;
-          logger.warn(
-            "WBI request failed",
-            {
-              error: errorMsg,
-              url: url.toString(),
-              status: response.status,
-              statusText: response.statusText,
-            },
-            { type: "bilibili-http", operation: "fetchWithWBI" },
-          );
-          throw new NetworkError(errorMsg, undefined, url.toString(), response.status);
-        }
-
-        const data = await parseBoundedJsonResponse<{
-          code?: unknown;
-          message?: unknown;
-          data?: unknown;
-        }>(
-          response,
-          SECURITY_LIMITS.httpJsonBytes,
-          "bilibili_wbi_json",
-        );
-
-        if (data.code !== 0) {
-          // Detect specific error types
-          if (data.code === -101) {
-            logger.warn(
-              "Bilibili credentials appear expired",
-              { url: url.toString(), code: data.code },
-              { type: "bilibili-http", code: "COOKIE_EXPIRED" },
-            );
-            throw new BilibiliAPIError(
-              `${CREDENTIAL_EXPIRED_EN} ${CREDENTIAL_EXPIRED_RECOVERY_EN}`,
-              "COOKIE_EXPIRED",
-              undefined,
-              { code: data.code },
-            );
-          }
-
-          if (data.code === -404 && data.message === "啥都木有") {
-            logger.warn(
-              "Bilibili API returned an error",
-              {
-                code: data.code,
-                message: data.message,
-                url: url.toString(),
-                params: attemptParams,
-              },
-              { type: "bilibili-http", operation: "fetchWithWBI" },
-            );
-            throw new CommentsDisabledError(
-              "该视频的评论功能已被禁用或限制访问",
-            );
-          }
-          if (data.code === -403) {
-            if (isExplicitPaidVideoDenial(path, data.message)) {
-              throw new PaidVideoError(
-                "该视频为付费内容，无法获取完整信息",
-              );
-            }
-            logger.warn(
-              "Bilibili API returned an error",
-              {
-                code: data.code,
-                message: data.message,
-                url: url.toString(),
-                params,
-              },
-              { type: "bilibili-http", operation: "fetchWithWBI" },
-            );
-            throw new BilibiliAPIError(
-              "Bilibili denied access to this resource.",
-              "ACCESS_DENIED",
-              undefined,
-              data,
-            );
-          }
-
-          logger.warn(
-            "Bilibili API returned an error",
-            {
-              code: data.code,
-              message: data.message,
-              url: url.toString(),
-              params: attemptParams,
-            },
-            { type: "bilibili-http", operation: "fetchWithWBI" },
-          );
-          throw new BilibiliAPIError(
-            "Bilibili API returned an error.",
-            "API_ERROR",
-            undefined,
-            data,
-          );
-        }
-
-        return data.data;
-      } catch (error) {
-        // 构建URL用于错误日志
-        const tempUrl = new URL(path, BASE_URL);
-        Object.entries(baseParams).forEach(([key, value]) => {
-          tempUrl.searchParams.append(key, String(value));
-        });
-
-        logger.error(
-          "WBI request threw",
-          {
-            error: error instanceof Error ? error.message : String(error),
-            path,
-            params: baseParams,
-            url: tempUrl.toString(),
-          },
-          { type: "bilibili-http", operation: "fetchWithWBI" },
-        );
-
-        logger.error(
-          `Error fetching ${path}`,
-          { error: error instanceof Error ? error.message : error },
-          { type: "fetch-error", path },
-        );
-        throw error;
-      }
-    }, operation);
-  }, signal);
+  return requestBilibili(path, { ...params }, additionalHeaders, signal, SECURITY_LIMITS.httpJsonBytes, true);
 }
 
-/**
- * 普通的 GET 请求（不需要 WBI 签名）
- */
-export async function fetchWithoutWBI(
+export function fetchWithoutWBI(
   path: string,
   params?: Record<string, string | number>,
   additionalHeaders: Record<string, string> = {},
   signal?: AbortSignal,
   maxResponseBytes: number = SECURITY_LIMITS.httpJsonBytes,
 ): Promise<unknown> {
-  logger.debug(
-    "fetchWithoutWBI request",
-    { path, params },
-    { type: "bilibili-http", operation: "fetchWithoutWBI" },
-  );
-  return retryableFetch(async (operation) => {
-    return throttledFetch(async (controller) => {
-      try {
-        const url = new URL(path, BASE_URL);
-        if (params) {
-          Object.entries(params).forEach(([key, value]) => {
-            url.searchParams.append(key, String(value));
-          });
-        }
-        logger.debug(
-          "fetchWithoutWBI URL",
-          { url: url.toString() },
-          { type: "bilibili-http", operation: "fetchWithoutWBI" },
-        );
-
-        const response = await fetch(url.toString(), {
-          headers: {
-            "User-Agent": config.userAgent,
-            Referer: config.referer,
-            Accept: "application/json",
-            ...additionalHeaders,
-          },
-          redirect: "manual",
-          signal: controller.signal,
-        });
-
-        if (!response.ok) {
-          throw new NetworkError(
-            `HTTP ${response.status}: ${response.statusText}`,
-            undefined,
-            url.toString(),
-            response.status,
-          );
-        }
-
-        const data = await parseBoundedJsonResponse<{
-          code?: unknown;
-          message?: unknown;
-          data?: unknown;
-        }>(
-          response,
-          Math.min(maxResponseBytes, SECURITY_LIMITS.httpJsonBytes),
-          "bilibili_plain_json",
-        );
-
-        if (data.code !== 0) {
-          // Detect specific error types
-          if (data.code === -101) {
-            logger.warn(
-              "Bilibili credentials appear expired",
-              { url: url.toString(), code: data.code },
-              { type: "bilibili-http", code: "COOKIE_EXPIRED" },
-            );
-            throw new BilibiliAPIError(
-              `${CREDENTIAL_EXPIRED_EN} ${CREDENTIAL_EXPIRED_RECOVERY_EN}`,
-              "COOKIE_EXPIRED",
-              undefined,
-              { code: data.code },
-            );
-          }
-
-          if (data.code === -404 && data.message === "啥都木有") {
-            throw new CommentsDisabledError(
-              "该视频的评论功能已被禁用或限制访问",
-            );
-          }
-          if (data.code === -403) {
-            if (isExplicitPaidVideoDenial(path, data.message)) {
-              throw new PaidVideoError(
-                "该视频为付费内容，无法获取完整信息",
-              );
-            }
-            throw new BilibiliAPIError(
-              "Bilibili denied access to this resource.",
-              "ACCESS_DENIED",
-              undefined,
-              data,
-            );
-          }
-          throw new BilibiliAPIError(
-            "Bilibili API returned an error.",
-            "API_ERROR",
-            undefined,
-            data,
-          );
-        }
-
-        return data.data;
-      } catch (error) {
-        logger.error(
-          `Error fetching ${path}`,
-          { error: error instanceof Error ? error.message : error },
-          { type: "fetch-error", path },
-        );
-        throw error;
-      }
-    }, operation);
-  }, signal);
+  return requestBilibili(path, params, additionalHeaders, signal, maxResponseBytes, false);
 }

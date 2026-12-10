@@ -1,3 +1,4 @@
+import { runWithUpstreamRisk } from "./upstream-risk.js";
 import { CREDENTIAL_EXPIRED_EN, CREDENTIAL_EXPIRED_RECOVERY_EN } from "../utils/credential-guidance.js";
 import { credentialManager } from "../utils/credentials.js";
 import {
@@ -404,35 +405,37 @@ export async function getBilibiliCreatorContent(
     throw createCredentialError();
   }
 
-  const loginStatus = await checkLoginStatus();
-  if (!loginStatus.isLogin) {
-    throw createCredentialError();
-  }
+  return runWithUpstreamRisk("creator_content", async () => {
+    const loginStatus = await checkLoginStatus();
+    if (!loginStatus.isLogin) {
+      throw createCredentialError();
+    }
 
-  if (section === "overview") {
-    return fetchCreatorOverview(mid, authHeaders);
-  }
-  if (section === "dynamics") {
-    return fetchCreatorDynamicPage(mid, dynamicOffset, authHeaders);
-  }
-  if (
-    (section === "collections" || section === "series") &&
-    containerId === undefined
-  ) {
-    return fetchCreatorContainerListPage(mid, section, page, authHeaders);
-  }
-  if (section === "collections" && containerId !== undefined) {
-    return fetchCreatorCollectionMemberPage(
-      mid,
-      containerId,
-      page,
-      authHeaders,
-    );
-  }
-  if (section === "series" && containerId !== undefined) {
-    return fetchCreatorSeriesMemberPage(mid, containerId, page, authHeaders);
-  }
-  return fetchCreatorVideoPage(mid, page, authHeaders);
+    if (section === "overview") {
+      return fetchCreatorOverview(mid, authHeaders);
+    }
+    if (section === "dynamics") {
+      return fetchCreatorDynamicPage(mid, dynamicOffset, authHeaders);
+    }
+    if (
+      (section === "collections" || section === "series") &&
+      containerId === undefined
+    ) {
+      return fetchCreatorContainerListPage(mid, section, page, authHeaders);
+    }
+    if (section === "collections" && containerId !== undefined) {
+      return fetchCreatorCollectionMemberPage(
+        mid,
+        containerId,
+        page,
+        authHeaders,
+      );
+    }
+    if (section === "series" && containerId !== undefined) {
+      return fetchCreatorSeriesMemberPage(mid, containerId, page, authHeaders);
+    }
+    return fetchCreatorVideoPage(mid, page, authHeaders);
+  });
 }
 
 function normalizeDynamicId(value: unknown): string | undefined {

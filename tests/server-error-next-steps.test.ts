@@ -56,6 +56,7 @@ vi.mock("../src/bilibili/http.js", () => ({
 const {
   AsrError,
   BilibiliAPIError,
+  UpstreamRiskControlError,
   CommentsDisabledError,
   NetworkError,
   NoSubtitleError,
@@ -766,4 +767,25 @@ describe("check_bilibili_credentials network errors", () => {
     });
     expect(JSON.stringify(payload)).not.toMatch(/SESSDATA|bili_jct|DedeUserID/i);
   });
+});
+
+
+it.each([
+  [new UpstreamRiskControlError("search", { kind: "risk_352" }), { endpoint_family: "search", api_code: -352 }, /-352/],
+  [new UpstreamRiskControlError("comments", { kind: "http_412" }), { endpoint_family: "comments", status_code: 412 }, /412/],
+  [new UpstreamRiskControlError("video", { kind: "cooldown", retryAfterSeconds: 15 }), { endpoint_family: "video", retry_after_seconds: 15 }, /15/],
+] as const)("maps upstream risk to non-retryable bilingual guidance", (error, details, cue) => {
+  const payload = buildStructuredErrorPayload(error);
+  expect(payload).toMatchObject({
+    code: "UPSTREAM_RISK_CONTROL",
+    category: "rate_limit",
+    retryable: false,
+    user_action_required: true,
+    details,
+  });
+  expect(payload.message_en).toMatch(cue);
+  expect(payload.message_zh).toMatch(cue);
+  expect(payload.next_steps_en).toHaveLength(1);
+  expect(payload.next_steps_zh).toHaveLength(1);
+  expect(payload.next_steps).toEqual(payload.next_steps_en);
 });

@@ -14,6 +14,7 @@ vi.mock("../src/bilibili/http.js", () => ({
 
 vi.mock("../src/utils/credentials.js", () => ({
   credentialManager: {
+    getCredentialScope: () => ({ fingerprint: 'anon', revision: 0 }),
     getAuthHeaders: credentialMocks.getAuthHeaders,
   },
 }));

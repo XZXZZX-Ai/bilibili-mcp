@@ -9,6 +9,8 @@ import {
   ResourceLimitError,
   TimeoutError,
   UpstreamResponseError,
+  UpstreamRiskControlError,
+  type UpstreamEndpointFamily,
   ValidationError,
 } from "./errors.js";
 import {
@@ -27,6 +29,7 @@ export type StructuredErrorCode =
   | "NETWORK_ERROR"
   | "NETWORK_TIMEOUT"
   | "API_RATE_LIMITED"
+  | "UPSTREAM_RISK_CONTROL"
   | "ACCESS_DENIED"
   | "PAID_VIDEO"
   | "COMMENTS_DISABLED"
@@ -60,6 +63,8 @@ export interface StructuredErrorPayload {
   next_steps_zh: string[];
   details?: {
     status_code?: number;
+    endpoint_family?: UpstreamEndpointFamily;
+    retry_after_seconds?: number;
     timeout_ms?: number;
     api_code?: string | number;
   };
@@ -319,6 +324,51 @@ export function buildStructuredErrorPayload(
     });
   }
 
+  if (error instanceof UpstreamRiskControlError) {
+    const wait = error.retryAfterSeconds;
+    const messages = {
+      risk_352: [
+        "Bilibili requested a risk-control challenge (-352).",
+        "Bilibili 返回了风控验证（-352）。",
+      ],
+      http_412: [
+        "Bilibili blocked this request (HTTP 412).",
+        "Bilibili 拦截了这次请求（HTTP 412）。",
+      ],
+      cooldown: [
+        `Bilibili ${error.endpointFamily} requests are cooling down. Wait at least ${wait} seconds.`,
+        `Bilibili ${error.endpointFamily} 请求正在冷却，请至少等待 ${wait} 秒。`,
+      ],
+    } satisfies Record<UpstreamRiskControlError["causeKind"], [string, string]>;
+    const [messageEn, messageZh] = messages[error.causeKind];
+    return withCompatibilityNextSteps({
+      error: true,
+      message: messageEn,
+      message_en: messageEn,
+      message_zh: messageZh,
+      code: "UPSTREAM_RISK_CONTROL",
+      category: "rate_limit",
+      retryable: false,
+      user_action_required: true,
+      next_steps_en: wait !== undefined
+        ? [`Wait at least ${wait} seconds before trying this endpoint family again.`]
+        : error.causeKind === "risk_352"
+          ? ["Pause automated calls. If login needs attention, sign in again with setup."]
+          : ["Pause automated calls and try later from a stable connection."],
+      next_steps_zh: wait !== undefined
+        ? [`至少等待 ${wait} 秒，再尝试调用该类接口。`]
+        : error.causeKind === "risk_352"
+          ? ["暂停自动调用。如需重新登录，请运行 setup。"]
+          : ["暂停自动调用，稍后在稳定的网络环境下重试。"],
+      details: {
+        endpoint_family: error.endpointFamily,
+        ...(error.apiCode === undefined ? {} : { api_code: error.apiCode }),
+        ...(error.statusCode === undefined ? {} : { status_code: error.statusCode }),
+        ...(wait === undefined ? {} : { retry_after_seconds: wait }),
+      },
+    });
+  }
+
   if (error instanceof NetworkError) {
     const rateLimited = error.statusCode === 429;
     return withCompatibilityNextSteps({
@@ -334,8 +384,8 @@ export function buildStructuredErrorPayload(
         : "网络请求失败。",
       code: rateLimited ? "API_RATE_LIMITED" : "NETWORK_ERROR",
       category: rateLimited ? "rate_limit" : "network",
-      retryable: true,
-      user_action_required: rateLimited,
+      retryable: error.statusCode !== 412,
+      user_action_required: rateLimited || error.statusCode === 412,
       next_steps_en: rateLimited
         ? [
             "Wait and retry later.",

@@ -63,3 +63,34 @@ export function abortableDelay(
     signal?.addEventListener("abort", onAbort, { once: true });
   });
 }
+
+export function waitForSharedOperation<T>(
+  promise: Promise<T>,
+  signal?: AbortSignal,
+  deadlineAt?: number,
+  timeoutError: () => Error = () => new Error("Shared operation deadline exceeded"),
+): Promise<T> {
+  if (signal?.aborted) return Promise.reject(createAbortError());
+  if (deadlineAt !== undefined && deadlineAt <= Date.now()) return Promise.reject(timeoutError());
+  if (!signal && deadlineAt === undefined) return promise;
+
+  return new Promise<T>((resolve, reject) => {
+    const timer = deadlineAt === undefined ? undefined : setTimeout(() => {
+      cleanup();
+      reject(timeoutError());
+    }, Math.max(0, deadlineAt - Date.now()));
+    const cleanup = () => {
+      if (timer !== undefined) clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const onAbort = () => {
+      cleanup();
+      reject(createAbortError());
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => { cleanup(); resolve(value); },
+      (error: unknown) => { cleanup(); reject(error); },
+    );
+  });
+}
