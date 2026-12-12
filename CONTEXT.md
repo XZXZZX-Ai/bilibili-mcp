@@ -128,11 +128,23 @@ user setup flow without sending Part audio to an external host.
 _Avoid_: Cloud ASR, background transcription daemon
 
 **Custom ASR Provider**:
-A user-configured speech recognition backend—either an existing user-supplied
-local model directory or an external OpenAI-compatible transcription endpoint—
-configured only through local user configuration and never mutated through MCP
-tools.
+A speech recognition backend the user supplies and configures locally, such as
+an existing compatible model or a user-operated local transcription service.
+Recognition must stay on the user's machine. MCP tools cannot change the provider.
 _Avoid_: Managed Local ASR, MCP-configurable endpoint
+
+**Automatic ASR**:
+Local transcription initiated under a standing user preference when a transcript
+request meets the user's conditions. Installing a model grants no such permission.
+_Avoid_: Automatic installation, implicit consent
+
+**Standard Verification**:
+Checks of subtitle content and video metadata that do not require audio.
+Passing these checks does not establish agreement with the spoken words.
+
+**Deep Verification**:
+An explicitly requested comparison of subtitles with sampled audio. Its
+findings apply only to the sampled passages.
 
 **Local Readiness Check**:
 An offline diagnostic inspection of local configuration, credential loadability,

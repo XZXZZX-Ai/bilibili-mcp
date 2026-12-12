@@ -1,6 +1,6 @@
 # Project Status & Cross-Agent Handoff
 
-Last updated: 2026-12-11
+Last updated: 2026-12-12
 Active branch: `feat/v2-polish` (branched from `master` at `7f921df` / `v1.14.7`)
 Active tracker: `docs/specs/` (local Markdown per [docs/agents/issue-tracker.md](docs/agents/issue-tracker.md))
 
@@ -28,7 +28,22 @@ Active tracker: `docs/specs/` (local Markdown per [docs/agents/issue-tracker.md]
   - Three-layer `-352`/412 anti-abuse protection (silent single-retry `buvid`/WBI refresh + existing 412 fallback; `retryable: false` dedicated `UPSTREAM_RISK_CONTROL` error on unrecovered failure; per-endpoint-family 15s→30s cap cooldown only after 2 consecutive unrecovered failures within 60s, resetting immediately on credential reload).
   - Dev-only `fast-check` property tests (bounded fast budget) covering 5 pure parsing/security boundaries: BVID/URL extraction, media URL/SSRF validation, pagination cursor tamper resistance, transcript slicing/search, and ASR NDJSON parsing/redaction.
 - [ ] **Wave 3 · Chinese-First & Open ASR Ecosystem**
-  - Add `sherpa-onnx` (`SenseVoiceSmall int8` + VAD Chinese default; optional `FireRedASR2`, `Qwen3-ASR-0.6B`), retain `faster-whisper`; support existing local model reuse and localhost-default OpenAI-compatible `/v1/audio/transcriptions` providers (never mutable via MCP).
+  - [Specification and ticket index](docs/specs/wave-3-local-asr/spec.md#delivery-order) registered. All 13 tickets are unstarted. Scope covers missing-subtitle fallback and explicit transcription even with subtitles. Tickets 01, 11 and 12 are evidence tasks. No new default has qualified yet.
+  - Serve beginners, CPU-only laptop users, NVIDIA users and advanced users with existing local models or inference services. Retain `faster-whisper` compatibility. Choose a balanced Chinese default per supported hardware profile. Prioritize setup without manual dependency configuration. Prefer Python-free delivery when practical and allow a managed runtime.
+  - Official defaults require usable Chinese text and speech segment timing or better. Distinguish word/character alignment, speech segments, fixed windows and untimed text for imports. Report actual precision and limit navigation accordingly.
+  - Compare shortlisted configurations with the existing baseline on a few permitted samples before freezing defaults. No dedicated corpus or exhaustive ranking planned. The official shortlist remains open.
+  - Maintain three support tiers. Official recommendations include managed installation and repair. Compatible imports get format and capability checks without requiring a managed download. User-managed local environments and services use validated adapters. Removing a recommendation must preserve installed models and working configurations.
+  - Offer skippable ASR setup during onboarding, standalone `setup --asr` and guidance when subtitles are unavailable. Show a hardware-based recommendation first, then choices by user goal, then advanced model settings.
+  - Base device recommendations on the model and hardware together. Recommend GPU when acceleration is ready and measurements show a substantial speedup for that combination.
+  - When setup detects an NVIDIA GPU but recommends CPU for a lightweight Chinese model, show “💡 已检测到 NVIDIA 显卡。轻量中文模型在 CPU 上也能高效运行，使用 CPU 可为其他任务保留显卡资源。” Append “你也可以选择 GPU 加速。” only when GPU acceleration is available for the selected model and device.
+  - Reuse of compatible user-owned models without downloading the weights again is required. Discover models in known locations or accept a user-selected directory. Validate compatibility before recommending reuse. Unlink imported models without deleting files. Support existing Python environments through controlled adapters, starting with FunASR. Leave user environments intact.
+  - For range requests, prioritize recognizing only the requested interval with necessary context after full download. Evaluate partial downloads separately. Keep original timestamps and distinguish partial results from full transcripts in cache.
+  - Provide one local management menu for installation, switching, import, testing, diagnostics, repair and removal.
+  - Support explicitly configured loopback services under [ADR 0008](docs/adr/0008-local-only-transcription.md). Exclude LAN and cloud transcription.
+  - Preserve on-demand transcription for existing users. Recommend Smart to new users only with explicit opt-in. Smart uses available subtitles and starts local recognition within budget only after confirming no usable eligible track remains. Suspicion alone never triggers audio work. Offer local transcription first as the third preset and keep source preferences in advanced settings.
+  - Estimate automatic transcription cost using measured device/model speed and the audio duration actually processed. Fall back to a duration limit without a reliable estimate. Require confirmation above the user's budget and always enforce hard limits. Thresholds remain open.
+  - Within the user's language preferences, prefer human tracks, check basic integrity and try eligible alternatives before transcription. When evidence is inconclusive, return usable subtitles with checks performed and limits. Do not serve known-invalid tracks or treat request failures as missing subtitles.
+  - Standard verification (including Smart) uses subtitles and metadata without waiting for audio checks. Deep verification via local audio sampling is an optional candidate requiring an explicit request. Investigate selective gap repair versus full transcription based on evidence, authorization and cost. Preserve per-segment provenance if combining sources. Measure first-result latency and download volume.
 - [ ] **Wave 4 · MCP SDK v2 & Dual-Mode CLI/Skill**
   - 4A: migrate to `@modelcontextprotocol/server@2.5+` dual-era stdio before v1.x maintenance ends (~late Jan 2027).
   - 4B: evaluate optional read-only CLI content commands, provenance-rich Local Source Export (Markdown/JSON), thin companion Skill, and optional compact danmaku / Watch Later.
@@ -48,7 +63,7 @@ A separate CPU profile spent 2,833 of 2,976 samples idle. The fixture logged abo
 
 ## Next Action
 
-Complete the manual pre-release checklist before authorizing any push or release of Wave 2. Wave 3 remains listed in the roadmap for a separate implementation decision.
+Wave 3 planning is complete. Implementation awaits a separate start decision. Begin with [01: qualify a Chinese laptop profile](docs/specs/wave-3-local-asr/tickets/01-qualify-chinese-default.md). Tickets 02 and 08 also have no blockers. Work sequentially. Ticket 03 requires positive qualification. The Wave 2 manual checklist remains pending before any push or release.
 
 ## Release Gate (Always Manual)
 

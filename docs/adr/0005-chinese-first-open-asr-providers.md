@@ -2,6 +2,8 @@
 
 Status: Accepted on 2026-12-10.
 
+Update (2026-12-12): [ADR 0008](0008-local-only-transcription.md) supersedes the endpoint policy below. Only explicitly configured loopback services are in scope.
+
 ## Context
 
 `bilibili-mcp`'s primary audience transcribes Mandarin and bilingual Chinese Bilibili videos, often on consumer laptops without NVIDIA CUDA GPUs. Shipping only `faster-whisper` leaves Chinese accuracy and CPU download/startup footprints suboptimal, while users who already maintain local speech models or local Whisper/ASR servers are forced into duplicate downloads.
