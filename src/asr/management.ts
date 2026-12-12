@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { throwIfAborted } from "../security/operation-context.js";
 import { ASR_TEMP_PREFIX, cleanupAsrTempDir, createAsrTempDir, runNano } from "./transcription.js";
 import { readAsrProvider } from "./provider.js";
 import { modelFileManifest } from "./model-manifest.js";
@@ -12,7 +13,7 @@ import {
 } from "./state.js";
 import { externalDirectory, hasRuntime, regularFile, saveSelection, verifyNano, verifyWeights, type NanoEnvironment } from "./selection.js";
 
-export async function discoverModels(directory?: string) {
+export async function discoverModels(directory?: string, signal?: AbortSignal) {
   const results: { directory: string; model: AsrModelKey }[] = [];
   const hub = path.join(os.homedir(), ".cache", "huggingface", "hub");
   const root = deriveAsrPaths().root;
@@ -23,25 +24,27 @@ export async function discoverModels(directory?: string) {
       : path.resolve(directory);
     if (!externalDirectory(candidate, root)) continue;
     try {
-      if (await verifyWeights(candidate, key)) results.push({ model: key, directory: candidate });
+      if (await verifyWeights(candidate, key, signal)) results.push({ model: key, directory: candidate });
     } catch {
+      throwIfAborted(signal);
       continue;
     }
   }
   return results;
 }
 
-export async function importModel(directory: string, preference: AsrDevicePreference, install = false) {
-  const [item] = await discoverModels(directory);
+export async function importModel(directory: string, preference: AsrDevicePreference, install = false, signal?: AbortSignal) {
+  const [item] = await discoverModels(directory, signal);
   if (!item) throw new Error("不是支持的完整 faster-whisper 模型，或路径不安全。");
   const paths = deriveAsrPaths();
   if (!hasRuntime(paths.venv)) {
     if (!install) throw new Error("请先安装本地运行环境。");
-    await installImportRuntime(paths);
+    await installImportRuntime(paths, undefined, signal);
   }
   const { executionProfile } = await verifyInstalledDeviceReadiness(
-    { venv: paths.venv, model: item.directory }, preference,
+    { venv: paths.venv, model: item.directory }, preference, signal,
   );
+  throwIfAborted(signal);
   saveSelection({ kind: "import", ...item, device: executionProfile.device });
 }
 
@@ -49,13 +52,13 @@ export function unlinkProvider() {
   saveSelection(undefined);
 }
 
-export async function removeManagedModel(confirmed: AsrModelKey) {
+export async function removeManagedModel(confirmed: AsrModelKey, signal?: AbortSignal) {
   const paths = deriveAsrPaths();
   const release = acquireAsrInstallLock(paths.root);
   try {
     const state = readAsrState(paths.stateFile);
     if (state.kind !== "ready" || state.modelKey !== confirmed ||
-        !await verifyWeights(paths.model, confirmed)) {
+        !await verifyWeights(paths.model, confirmed, signal)) {
       throw new Error("托管模型与确认内容不符，已取消移除。");
     }
     const files = modelFileManifest(confirmed).map(({ name }) => path.join(paths.model, name));
@@ -70,11 +73,11 @@ export async function removeManagedModel(confirmed: AsrModelKey) {
   }
 }
 
-async function probeNano(config: NanoEnvironment) {
-  if (!await verifyNano(config).catch(() => false)) throw new Error("FunASR 原始权重或解释器不匹配。");
+async function probeNano(config: NanoEnvironment, signal?: AbortSignal) {
+  if (!await verifyNano(config, signal).catch(() => false)) throw new Error("FunASR 原始权重或解释器不匹配。");
   const scratch = await createAsrTempDir(ASR_TEMP_PREFIX);
   try {
-    await runNano(config, path.join(scratch, "probe"), { timeoutMs: 180_000 }, true);
+    await runNano(config, path.join(scratch, "probe"), { timeoutMs: 180_000, signal }, true);
   } catch {
     throw new Error("FunASR 试跑失败。请检查 Python 环境、依赖和设备。");
   } finally {
@@ -82,34 +85,37 @@ async function probeNano(config: NanoEnvironment) {
   }
 }
 
-export async function connectNano(config: NanoEnvironment) {
-  await probeNano(config);
+export async function connectNano(config: NanoEnvironment, signal?: AbortSignal) {
+  await probeNano(config, signal);
+  throwIfAborted(signal);
   saveSelection(config);
 }
 
-async function probeService(service: LocalService) {
-  await transcribeService(service, probeAudio(), 1, { timeoutMs: 60_000 });
+async function probeService(service: LocalService, signal?: AbortSignal) {
+  await transcribeService(service, probeAudio(), 1, { timeoutMs: 60_000, signal });
 }
 
-export async function connectService(config: LocalService) {
+export async function connectService(config: LocalService, signal?: AbortSignal) {
   const service = parseService(config);
   if (!service) throw new Error("请输入支持的本机回环地址和模型标识。");
-  await probeService(service);
+  await probeService(service, signal);
+  throwIfAborted(signal);
   saveSelection(service);
 }
 
-export async function testProvider(managed = false) {
+export async function testProvider(managed = false, signal?: AbortSignal) {
   const paths = deriveAsrPaths();
   const provider = managed
     ? { kind: "faster-whisper" as const, paths, state: readAsrState(paths.stateFile) }
     : readAsrProvider(paths);
-  if (provider.kind === "service") return probeService(provider);
-  if (provider.kind === "funasr") return probeNano(provider);
+  if (provider.kind === "service") return probeService(provider, signal);
+  if (provider.kind === "funasr") return probeNano(provider, signal);
   const { state } = provider;
   if (state.kind !== "ready" || !state.modelKey || !state.executionProfile ||
-      !await verifyWeights(provider.paths.model, state.modelKey)) {
+      !await verifyWeights(provider.paths.model, state.modelKey, signal)) {
     throw new Error("模型或环境不完整。");
   }
-  await verifyInstalledDeviceReadiness(provider.paths, state.executionProfile.device);
+  await verifyInstalledDeviceReadiness(provider.paths, state.executionProfile.device, signal);
+  throwIfAborted(signal);
   if (managed) unlinkProvider();
 }

@@ -100,12 +100,18 @@ export async function verifyNano(config: NanoEnvironment, signal?: AbortSignal) 
   return true;
 }
 
-function selectionFile(paths: AsrPaths) {
+function selectionFile(paths: AsrPaths, writing = false) {
   const file = paths.root + ".local.json";
   if (nearestSafeDirectory(path.dirname(file)) === null) throw new Error("本机转录配置目录不安全。");
   const stat = fs.lstatSync(file, { throwIfNoEntry: false });
   if (stat && (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.size > 16_384)) {
     throw new Error("本机转录配置文件不安全。");
+  }
+  const uid = process.getuid?.();
+  if (uid !== undefined && (stat || writing)) {
+    for (const item of [stat, fs.lstatSync(path.dirname(file), { throwIfNoEntry: false })]) {
+      if (item && (item.uid !== uid || (item.mode & 0o022))) throw new Error("本机转录配置权限不安全。");
+    }
   }
   return file;
 }
@@ -138,7 +144,7 @@ export function readSelection(paths: AsrPaths): ImportedModel | NanoEnvironment 
 }
 
 export function saveSelection(selection: ImportedModel | NanoEnvironment | LocalService | undefined, paths = deriveAsrPaths()): void {
-  const file = selectionFile(paths);
+  const file = selectionFile(paths, selection !== undefined);
   if (!selection) {
     fs.rmSync(file, { force: true });
     return;

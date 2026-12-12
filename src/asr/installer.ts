@@ -886,8 +886,9 @@ export async function runAsrPreflight(options: AsrPreflightOptions = {}): Promis
   return { ok: true, python, modelSpec, hasReadyInstallation, modelBudgetBytes, requiredBytes, availableBytes };
 }
 
-export async function installImportRuntime(paths: AsrPaths, spawnFn: typeof execFile = execFile) {
-  const check = await runAsrPreflight({ asrBase: paths.root, runtimeOnly: true, spawnFn });
+export async function installImportRuntime(paths: AsrPaths, spawn: typeof execFile = execFile, signal?: AbortSignal) {
+  const spawnFn: typeof execFile = (file, args, operation, env) => spawn(file, args, operation ?? signal, env);
+  const check = await runAsrPreflight({ asrBase: paths.root, runtimeOnly: true, spawnFn, signal });
   if (!check.ok) throw new Error(check.reason);
   const release = acquireAsrInstallLock(paths.root);
   let staging: string | undefined;
@@ -898,6 +899,7 @@ export async function installImportRuntime(paths: AsrPaths, spawnFn: typeof exec
     staging = prepareRuntimeStaging(paths);
     const python = await createVenv(check.python, staging, spawnFn);
     await installRuntime(python, spawnFn);
+    throwIfAborted(signal);
     fs.renameSync(staging, paths.venv);
     staging = undefined;
   } finally {

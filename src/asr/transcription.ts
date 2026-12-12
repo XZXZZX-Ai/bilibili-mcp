@@ -1005,7 +1005,11 @@ export async function transcribeVideoPart(
   try {
     assertDuration(request.durationSeconds);
     throwIfAborted(signal);
-    const provider = dependencies.provider ?? readAsrProvider(dependencies.getPaths?.(), dependencies.getState);
+    const readProvider = () => readAsrProvider(dependencies.getPaths?.(), dependencies.getState);
+    const provider = dependencies.provider ?? readProvider();
+    const identity = providerIdentity(provider);
+    let migrated: string | undefined;
+    let verifyExternal: (() => Promise<boolean>) | undefined;
     let recognize: (file: string) => Promise<Recognition>;
     if (provider.kind === "service") {
       const key = serviceKey(provider);
@@ -1015,10 +1019,7 @@ export async function transcribeVideoPart(
         return transcribeService(provider, file, request.durationSeconds, { signal });
       };
     } else if (provider.kind === "funasr") {
-      if (!await verifyNano(provider, signal).catch(() => false)) {
-        throwIfAborted(signal);
-        throw new AsrError("ASR_NOT_READY", "Verify the selected FunASR environment with setup --asr.");
-      }
+      verifyExternal = () => verifyNano(provider, signal);
       const asr: AsrProvenance = {
         provider: "funasr", ownership: "user", model: "Fun-ASR-Nano-2512",
         device: provider.device, timing: "fixed_window", window_seconds: 30,
@@ -1050,7 +1051,8 @@ export async function transcribeVideoPart(
       ) {
         executionProfile = await migrateLegacyState(paths, state, signal);
         throwIfAborted(signal);
-        dependencies.onMigrated?.(providerIdentity(provider, executionProfile));
+        migrated = providerIdentity(provider, executionProfile);
+        dependencies.onMigrated?.(migrated);
       }
       if (executionProfile === undefined) {
         throw new AsrError(
@@ -1059,10 +1061,8 @@ export async function transcribeVideoPart(
         );
       }
 
-      if (provider.ownership && !await verifyWeights(paths.model, state.modelKey, signal).catch(() => false)) {
-        throwIfAborted(signal);
-        throw new AsrError("ASR_NOT_READY", "Imported weights have changed. Recheck with setup --asr.");
-      }
+      const model = state.modelKey;
+      if (provider.ownership) verifyExternal = () => verifyWeights(paths.model, model, signal);
       const asr: AsrProvenance = {
         provider: provider.kind, model: state.modelKey, device: executionProfile.device, timing: "speech_segment",
         ...(provider.ownership && { ownership: provider.ownership }),
@@ -1072,6 +1072,13 @@ export async function transcribeVideoPart(
         ...await runRuntime(venvPythonExe(paths.venv), paths.model, file, profile, signal), asr,
       });
     }
+    const checkAssets = async () => {
+      if (verifyExternal && !await verifyExternal().catch(() => false)) {
+        throwIfAborted(signal);
+        throw new AsrError("ASR_NOT_READY", "External ASR files changed. Recheck with setup --asr.");
+      }
+    };
+    await checkAssets();
     const playback = await getPlayback(request.bvid, request.cid, signal);
     throwIfAborted(signal);
     if (playback.durationSeconds !== undefined) {
@@ -1087,6 +1094,12 @@ export async function transcribeVideoPart(
     onProgress?.({ stage: "download", receivedBytes: 0 });
     await downloadAudio(playback.candidates, audioPath, signal);
     throwIfAborted(signal);
+    await checkAssets();
+    throwIfAborted(signal);
+    const current = providerIdentity(readProvider());
+    if (current !== identity && current !== migrated) {
+      throw new AsrError("ASR_NOT_READY", "Local ASR selection changed during download. Retry with the current provider.");
+    }
     result = await recognize(audioPath);
   } finally {
     try {

@@ -60,6 +60,9 @@ class AudioResampler:
     fs.writeFileSync(path.join(site, "funasr.py"), `
 import sys, os
 from types import SimpleNamespace
+try: sys.audit("subprocess.Popen", "ffmpeg", ["ffmpeg", "-version"], None, None)
+except FileNotFoundError: pass
+else: raise AssertionError()
 print("library noise")
 class AutoModel:
     def __init__(self, model, **cfg):

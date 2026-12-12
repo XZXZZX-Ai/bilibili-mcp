@@ -683,16 +683,21 @@ export async function setupCredentials(
     const choice = await askMenu("> ");
     if (choice.trim().toLowerCase() === "q") return;
     if (choice.trim().toLowerCase() === "m") {
+      const controller = new AbortController();
+      const cancel = () => controller.abort();
+      process.once("SIGINT", cancel);
       try {
-        const requested = await manageAsr(askMenu, devicePreference);
+        const requested = await manageAsr(askMenu, devicePreference, controller.signal);
         if (!requested) return;
         modelKey = requested;
         repair = true;
         break;
       } catch {
-        console.error("操作未完成。请检查目录、模型格式和设备，再运行 setup --asr 管理或修复。");
-        process.exitCode = 1;
+        console.error(controller.signal.aborted ? "已取消本机转录操作。" : "操作未完成。请检查目录、模型格式和设备，再运行 setup --asr 管理或修复。");
+        process.exitCode = controller.signal.aborted ? 130 : 1;
         return;
+      } finally {
+        process.removeListener("SIGINT", cancel);
       }
     }
     modelKey = parseModelChoice(choice);

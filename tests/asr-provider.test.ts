@@ -660,3 +660,131 @@ it("connects only by trusted setup, partitions services, preserves plain text an
     }
   }
 });
+
+it("stops when setup replaces the managed model during download", async () => {
+  const { deriveAsrPaths, writeAsrState, ASR_CPU_EXECUTION_PROFILE } = await import("../src/asr/state.js");
+  const { stateFile } = deriveAsrPaths();
+  const select = (model: "tiny" | "base") => writeAsrState(stateFile, model, { executionProfile: ASR_CPU_EXECUTION_PROFILE });
+  select("tiny");
+  media.mockImplementationOnce(async () => {
+    select("base");
+    return new Response(new Uint8Array([1, 2]), { headers: { "Content-Type": "audio/mp4" } });
+  });
+  expect(await transcript({ force_asr: true })).toMatchObject({ code: "ASR_NOT_READY" });
+  expect(child).not.toHaveBeenCalled();
+  select("tiny");
+  expect((await transcript({ force_asr: true })).asr.model).toBe("tiny");
+  expect(media).toHaveBeenCalledTimes(2);
+});
+
+it.each(["tool", "direct"])("never uploads audio if setup disconnects the selected service during download via %s", async (source) => {
+  const { transcribeVideoPart } = await import("../src/asr/transcription.js");
+  const { createServer } = await import("node:http");
+  const { once } = await import("node:events");
+  const { saveSelection } = await import("../src/asr/selection.js");
+  let uploads = 0;
+  const server = createServer((_req, res) => {
+    uploads++;
+    res.setHeader("Content-Type", "text/plain");
+    res.end("unexpected");
+  }).listen(0, "127.0.0.1");
+  try {
+    await once(server, "listening");
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("no listener");
+    saveSelection({ kind: "service", model: "local", endpoint: "http://127.0.0.1:" + address.port, format: "json", useKey: false });
+    media.mockImplementationOnce(async () => {
+      saveSelection(undefined);
+      return new Response(new Uint8Array([1, 2]), { headers: { "Content-Type": "audio/mp4" } });
+    });
+    const result = source === "tool" ? await transcript({ force_asr: true })
+      : await transcribeVideoPart({ bvid: "BV1T6PQzQErF", cid: 7, durationSeconds: 7 }).catch(error => error);
+    expect(uploads).toBe(0);
+    expect(result).toMatchObject({ code: "ASR_NOT_READY" });
+  } finally {
+    saveSelection(undefined);
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+it("cancels management probes on Ctrl+C without switching providers", async () => {
+  const { setupCredentials } = await import("../src/cli.js");
+  const { readSelection } = await import("../src/asr/selection.js");
+  const { deriveAsrPaths } = await import("../src/asr/state.js");
+  const { python, directory } = nanoFixture();
+  const answers = ["m", "nano", python, directory, "cpu", "y"];
+  const originalTTY = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+  const exit = process.exitCode;
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  const count = process.listenerCount("SIGINT");
+  try {
+    Object.defineProperty(process.stdin, "isTTY", { configurable: true, value: true });
+    command = "setTimeout(() => process.stdout.write(" + JSON.stringify(success) + "), 600)";
+    const done = setupCredentials(undefined, undefined, async () => answers.shift() ?? "", { asr: true });
+    await vi.waitFor(() => expect(child).toHaveBeenCalledOnce());
+    process.emit("SIGINT");
+    await done;
+    expect(readSelection(deriveAsrPaths())).toBeUndefined();
+    expect(process.exitCode).toBe(130);
+    expect(process.listenerCount("SIGINT")).toBe(count);
+  } finally {
+    const { unlinkProvider } = await import("../src/asr/management.js");
+    unlinkProvider();
+    log.mockRestore();
+    error.mockRestore();
+    process.exitCode = exit;
+    if (originalTTY) Object.defineProperty(process.stdin, "isTTY", originalTTY);
+    else Reflect.deleteProperty(process.stdin, "isTTY");
+  }
+});
+
+it("rejects POSIX associations owned by another user or writable by a group", async () => {
+  const { readSelection, saveSelection } = await import("../src/asr/selection.js");
+  const { deriveAsrPaths } = await import("../src/asr/state.js");
+  const paths = deriveAsrPaths();
+  const file = paths.root + ".local.json";
+  const owner = Object.getOwnPropertyDescriptor(process, "getuid");
+  const stat = fs.lstatSync;
+  saveSelection({ kind: "service", endpoint: "http://127.0.0.1:9901", model: "local", useKey: false, format: "json" });
+  const mock = vi.spyOn(fs, "lstatSync");
+  try {
+    Object.defineProperty(process, "getuid", { configurable: true, value: () => 123 });
+    for (const target of [file, path.dirname(file)]) {
+      for (const wrongOwner of [true, false]) {
+        mock.mockImplementation((name, opts) => {
+          const data = stat(name, opts);
+          if (data && (name === file || name === path.dirname(file))) {
+            Object.assign(data, { uid: 123, mode: (data.mode & ~0o777) | 0o700 });
+            if (name === target) Object.assign(data, wrongOwner ? { uid: 124 } : { mode: data.mode | 0o020 });
+          }
+          return data;
+        });
+        expect(readSelection(paths)?.kind).toBe("invalid");
+      }
+    }
+  } finally {
+    mock.mockRestore();
+    if (owner) Object.defineProperty(process, "getuid", owner);
+    else Reflect.deleteProperty(process, "getuid");
+    saveSelection(undefined);
+  }
+});
+
+it("checks imported assets for same-size replacements during download", async () => {
+  const { importModel, unlinkProvider } = await import("../src/asr/management.js");
+  const dir = fixtureModel(path.join(home, "replaced"), "base");
+  await importModel(dir, "cpu");
+  try {
+    media.mockImplementationOnce(async () => {
+      const model = path.join(dir, "model.bin");
+      fs.writeFileSync(model, "x".repeat(fs.statSync(model).size));
+      return new Response(new Uint8Array([1, 2]), { headers: { "Content-Type": "audio/mp4" } });
+    });
+    expect(await transcript({ force_asr: true })).toMatchObject({ code: "ASR_NOT_READY" });
+    expect(child).not.toHaveBeenCalled();
+  } finally {
+    unlinkProvider();
+  }
+});

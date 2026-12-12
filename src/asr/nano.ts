@@ -1,8 +1,10 @@
 export const NANO_SCRIPT = String.raw`
-def deny_network(event, args):
+def deny_external(event, args):
+    if event == "subprocess.Popen":
+        raise FileNotFoundError("external executables disabled")
     if event in ("socket.connect", "socket.getaddrinfo", "socket.sendto", "urllib.Request"):
         raise RuntimeError("offline only")
-sys.addaudithook(deny_network)
+sys.addaudithook(deny_external)
 import contextlib
 out = sys.stdout
 with contextlib.redirect_stdout(sys.stderr):

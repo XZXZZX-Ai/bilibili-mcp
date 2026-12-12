@@ -42,11 +42,12 @@ function parseResponse(body: Buffer, plain: boolean, duration: number, key?: str
         typeof text !== "string" || text.length > 10_000) return invalid();
     const content = sanitizeRemoteText(text).trim();
     chars += content.length;
-    if (!content || chars > MAX_ASR_TRANSCRIPT_CHARS || (key && content.includes(key))) return invalid();
+    if (!content || chars > MAX_ASR_TRANSCRIPT_CHARS || exposesCredential(content, key)) return invalid();
     segments.push({ from: start, to: end, content });
   }
   if (segments.length) {
-    if (exposesCredential(segments.map(item => item.content).join(""), key)) return invalid();
+    const parts = segments.map(item => item.content);
+    if (exposesCredential(parts.join(""), key) || exposesCredential(parts.join("\n"), key)) return invalid();
     return { segments, timing: "speech_segment" as const };
   }
   if (!("text" in data) || typeof data.text !== "string" || data.text.length > MAX_ASR_TRANSCRIPT_CHARS) return invalid();

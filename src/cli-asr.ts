@@ -6,6 +6,7 @@ import { deriveAsrPaths, readAsrState, type AsrDevicePreference, type AsrModelKe
 export async function manageAsr(
   ask: (question: string) => Promise<string>,
   preference: AsrDevicePreference,
+  signal?: AbortSignal,
 ): Promise<AsrModelKey | undefined> {
   const paths = deriveAsrPaths();
   const current = activeAsrSummary();
@@ -29,7 +30,7 @@ export async function manageAsr(
     if (format !== "verbose_json" && format !== "json") throw new Error("响应格式无效。");
     if (await ask("确认只在本机处理，同意发送一秒合成静音试跑并切换请输入 y > ") !== "y") return;
     try {
-      await connectService({ kind: "service", endpoint, model, useKey, format });
+      await connectService({ kind: "service", endpoint, model, useKey, format }, signal);
     } catch (error) {
       console.error("连接失败。请检查回环地址、模型、鉴权及 /v1/audio/transcriptions 响应格式。");
       throw error;
@@ -44,7 +45,7 @@ export async function manageAsr(
     if (device !== "cpu" && device !== "cuda") return;
     if (await ask("试跑会执行该解释器及其已安装的包，不安装或升级。信任并继续请输入 y > ") !== "y") return;
     try {
-      await connectNano({ kind: "funasr", python, directory, device });
+      await connectNano({ kind: "funasr", python, directory, device }, signal);
     } catch (error) {
       console.error("请检查原始权重及 FunASR、PyTorch、PyAV、NumPy、设备兼容性和 4 GiB 进程上限。未自动修复。");
       throw error;
@@ -65,7 +66,7 @@ export async function manageAsr(
     if (!managed.modelKey) throw new Error("未找到可移除的托管模型。");
     const confirmation = await ask(`仅移除已验证的托管权重并保留运行环境，输入 ${managed.modelKey} 确认 > `);
     if (confirmation !== managed.modelKey) return;
-    await removeManagedModel(managed.modelKey);
+    await removeManagedModel(managed.modelKey, signal);
     console.log("已移除托管权重。");
     return;
   }
@@ -75,14 +76,14 @@ export async function manageAsr(
     return;
   }
   if (action === "test" || action === "managed") {
-    await testProvider(action === "managed");
+    await testProvider(action === "managed", signal);
     console.log(action === "managed" ? "验证通过，已切回托管模型。" : "本机推理测试通过。");
     return;
   }
   if (action === "find" || action === "import") {
     let directory: string;
     if (action === "find") {
-      const matches = await discoverModels();
+      const matches = await discoverModels(undefined, signal);
       if (!matches.length) {
         console.log("未找到可安全导入的兼容模型。不会跟随目录联接或符号链接，请用 import 指定实际目录。");
         return;
@@ -97,7 +98,7 @@ export async function manageAsr(
     if (!directory) return;
     const install = !hasRuntime(paths.venv);
     if (install && await ask("需要安装本地运行库，无需下载权重。输入 y 确认 > ") !== "y") return;
-    await importModel(directory, preference, install);
+    await importModel(directory, preference, install, signal);
     console.log("已验证并切换到用户模型。可随时解除关联。");
     return;
   }

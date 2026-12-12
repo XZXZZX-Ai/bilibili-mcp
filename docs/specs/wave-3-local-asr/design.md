@@ -149,3 +149,18 @@ this fixture.
 | Range hit | 1.76 (1.54–2.53) | 2.86 (2.02–3.28) |
 | Search miss | 1488.49 (1480.03–1493.63) | 1479.25 (1475.40–1487.31) |
 | Search hit | 2.72 (2.19–2.96) | 2.39 (2.17–3.13) |
+
+### Management milestone review
+
+Reproduced a stale model label and an upload to a disconnected mock
+service when setup changed during download. Compare the active provider
+again before recognition, including for direct calls. Accept the known
+v1 migration result. Hash external assets again at use time to catch
+even same-size replacements. Reject credentials within and across text
+segments. Ctrl+C reaches management probes and import installation.
+Check POSIX ownership and group/other write bits on the association and
+its parent. On Windows keep the association under a private user profile.
+Node mode bits cannot attest Windows ACLs. Selecting an interpreter
+still requires trust in that interpreter and its packages. The adapter
+denies Python subprocess creation, including the optional FFmpeg probe,
+and keeps the existing OS process and memory limits.
