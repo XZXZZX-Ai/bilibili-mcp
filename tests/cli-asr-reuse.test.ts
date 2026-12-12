@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createCli, setupCredentials } from "../src/cli.js";
 import { deriveAsrPaths, readAsrState, type AsrState } from "../src/asr/state.js";
 import { runAsrInstallation, runAsrPreflight } from "../src/asr/installer.js";
+import { saveSelection } from "../src/asr/selection.js";
 import { credentialManager } from "../src/utils/credentials.js";
 
 const { createInterface } = vi.hoisted(() => ({ createInterface: vi.fn() }));
@@ -9,6 +10,11 @@ const { createInterface } = vi.hoisted(() => ({ createInterface: vi.fn() }));
 vi.mock("../src/asr/state.js", async (original) => ({
   ...await original<typeof import("../src/asr/state.js")>(),
   readAsrState: vi.fn(),
+}));
+vi.mock("../src/asr/selection.js", async (original) => ({
+  ...await original<typeof import("../src/asr/selection.js")>(),
+  readSelection: vi.fn(),
+  saveSelection: vi.fn(),
 }));
 vi.mock("../src/asr/installer.js", async (original) => ({
   ...await original<typeof import("../src/asr/installer.js")>(),
@@ -143,6 +149,7 @@ it("runs non-interactive setup --asr without TTY or credentials", async () => {
   await createCli().parseAsync(["setup", "--asr", "--non-interactive", "--asr-model", "base", "--asr-device", "cuda"], { from: "user" });
 
   expect(runAsrInstallation).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ modelKey: "base", devicePreference: "cuda" }));
+  expect(saveSelection).toHaveBeenCalledExactlyOnceWith(undefined);
   expect(createInterface).not.toHaveBeenCalled();
   expect(credentialManager.getCredentialSource).not.toHaveBeenCalled();
   expect(credentialManager.getCredentials).not.toHaveBeenCalled();
@@ -184,4 +191,15 @@ it.each<AsrState>([
   expect(configure).not.toHaveBeenCalled();
   expect(ask).toHaveBeenCalledExactlyOnceWith("> ");
   expect(install).toHaveBeenCalledExactlyOnceWith("small", "auto");
+});
+
+it.skipIf(process.platform !== "win32" || process.arch !== "x64")("offers verified Mandarin explicitly and preserves the requested device", async () => {
+  vi.mocked(readAsrState).mockReturnValue({ kind: "not_installed" });
+  for (const asrDevice of [undefined, "cuda"] as const) {
+    const install = vi.fn(async () => ({ success: true }));
+    const ask = vi.fn().mockResolvedValueOnce("zh").mockResolvedValue("q");
+    await setupCredentials(undefined, install, ask, { asr: true, asrDevice });
+    expect(install).toHaveBeenCalledExactlyOnceWith("small", asrDevice ?? "cpu", false, "mandarin");
+  }
+  expect(console.log).toHaveBeenCalledWith(expect.stringContaining("独立 Python"));
 });

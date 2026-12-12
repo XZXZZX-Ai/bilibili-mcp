@@ -74,10 +74,11 @@ Use [the ticket index](docs/specs/wave-3-local-asr/spec.md#delivery-order) and [
 | 08 | Ranked eligible tracks, three distinct addresses at most, uncertainty and rejection evidence. Healthy fixture misses still used three requests and hits used zero in all five pairs. | 1,536 passed, 2 skipped. Fake-IP 128. Both entries 15,934 bytes. `t08b-105343-proof.json`. |
 | 04–06 review | Reproduced and blocked stale provider uploads, model changes, split credentials, unsafe POSIX selection permissions, uncancelled management probes and optional external program launches. | 314 focused tests, 1,542 passed, 2 skipped. Fake-IP 128. Both entries 15,934 bytes. `provider-boundaries-110849-proof.json`. |
 | 01 | [Qualification](docs/specs/wave-3-local-asr/01-qualification.md) supports small with bounded Mandarin on Windows x64 CPU. SenseVoice deferred on weight terms. Separate Nano GPU attempt failed. | 25 cold trials, 5 warm pairs, silence and 4 longer CPU trials. Synthetic audio only. `profiles-110424.json`. 15/16 starts under 7 s for bounded Mandarin. Reviewed measured DLL terms and portable Python SHA. |
+| 03 | Verified Windows x64 portable installation and CPU recognition with local small artifacts. Short 18.941 s, long 82.382 s and 16/16 starts after the pause fix. Repaired deep Windows staging and provider recovery. | `t03b-113126-proof.json` 1,551 passed, 2 skipped. Fake-IP 128. Both entries 15,934 bytes. One 10 s build hook timeout during concurrent CPU work passed separately (12/12) and in this full run without a timeout increase. |
 
 ## Next Action
 
-Implement 03 with explicit profile identity, bounded Mandarin segments and verified Windows Python. Confirm actual packaged behavior. Check separate Nano CPU compatibility without changing the existing environment. Manual pre-push checklist remains open.
+07 setup and device recommendations next. Nano direct CPU diagnostic exited without a transcript. Automatic selection remains off by default. Manual pre-push checklist remains open.
 
 ## Release Gate (Always Manual)
 

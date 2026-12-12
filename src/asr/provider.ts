@@ -33,6 +33,7 @@ export type AsrProvenance = {
   provider: "faster-whisper";
   ownership?: "imported";
   model: AsrModelKey;
+  profile?: "mandarin";
   device: AsrExecutionProfile["device"];
   timing: "speech_segment";
 };
@@ -109,6 +110,6 @@ export function providerIdentity(
     return createHash("sha256").update(JSON.stringify([provider, hasNanoLayout(provider)])).digest("hex");
   }
   const { kind, paths, state, ownership } = provider;
-  const identity = [kind, ownership, paths, state.kind, state.runtime, state.modelKey, state.revision, profile ?? state.executionProfile];
+  const identity = [kind, ownership, paths, state.kind, state.runtime, state.modelKey, state.revision, state.profile, profile ?? state.executionProfile];
   return createHash("sha256").update(JSON.stringify(identity)).digest("hex");
 }

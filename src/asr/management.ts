@@ -115,7 +115,7 @@ export async function testProvider(managed = false, signal?: AbortSignal) {
       !await verifyWeights(provider.paths.model, state.modelKey, signal)) {
     throw new Error("模型或环境不完整。");
   }
-  await verifyInstalledDeviceReadiness(provider.paths, state.executionProfile.device, signal);
+  await verifyInstalledDeviceReadiness(provider.paths, state.executionProfile.device, signal, undefined, state.profile);
   throwIfAborted(signal);
   if (managed) unlinkProvider();
 }

@@ -164,3 +164,37 @@ Node mode bits cannot attest Windows ACLs. Selecting an interpreter
 still requires trust in that interpreter and its packages. The adapter
 denies Python subprocess creation, including the optional FFmpeg probe,
 and keeps the existing OS process and memory limits.
+
+## Ticket 03 · Managed Mandarin
+
+Keep `small` as the model identity. A validated optional
+`profile: "mandarin"` in managed v2 state selects the measured
+24-second speech-window algorithm. Absence keeps automatic language
+detection. Include the profile in readiness, evidence and cache identity.
+A new explicit interactive selection requests the profile. Keep existing
+scripted commands and legacy markers. Decode one frame at a time with
+PyAV, allow only the local MP4 container and restore Part seconds before
+emitting the existing bounded segment protocol. Use four CPU threads.
+
+For new Windows x64 Mandarin installs, fetch a fixed CPython archive
+directly from Astral. Use the model download machinery for resume,
+integrity and time limits. Extract only the verified archive with system
+tar into a new private runtime under the existing staging slot. The
+relocatable distribution becomes the interpreter root under Scripts,
+so the existing entry point, backup and rollback work. No registry edits.
+Honor an explicit local interpreter. Detect missing platform support,
+tools and disk space at preflight. Reuse a verified existing small model
+only after checking its manifest. Publish after device and VAD probes.
+The time budget for a long request remains the existing subprocess limit.
+The separate experimental Nano CPU load exited with code 3221226505 and
+no cause in its traceback. Keep experimental loading changes out of the
+adapter. No real Nano transcript is claimed.
+
+Windows reconfiguration also needs the independent archive when a
+portable deployment is already installed. A virtual environment created
+from that interpreter stopped working (exit 103) when its parent moved
+to backup. Never derive its replacement from a path that will move.
+Keep validated profile intent if managed files go missing. Recheck
+the VAD on local retest. Reuse verified read-only shared weights while
+rejecting shared writable cache files. Split at one-second word gaps
+only with complete text agreement, per the packaged comparison.

@@ -41,7 +41,7 @@ import {
 import { manageAsr } from "./cli-asr.js";
 import { unlinkProvider } from "./asr/management.js";
 import { activeAsrSummary } from "./asr/provider.js";
-import { runAsrInstallation, runAsrPreflight, type InstallResult } from "./asr/installer.js";
+import { runAsrInstallation, runAsrPreflight, supportsMandarin, type InstallResult } from "./asr/installer.js";
 
 const ASR_MODEL_TIER_DESCRIPTIONS: Record<AsrModelKey, string> = {
   tiny: "速度优先：适合快速提取和长视频初筛，准确率相对较低",
@@ -564,7 +564,7 @@ export async function setupAuthentication(
 
 export async function setupCredentials(
   configure?: () => Promise<boolean | void>,
-  runAsr: (modelKey: AsrModelKey, devicePreference: AsrDevicePreference, repair?: boolean) => Promise<AsrSetupResult> = async () => ({ success: false, error: "installer not injected" }),
+  runAsr: (modelKey: AsrModelKey, devicePreference: AsrDevicePreference, repair?: boolean, profile?: "mandarin") => Promise<AsrSetupResult> = async () => ({ success: false, error: "installer not injected" }),
   askMenu: (question: string) => Promise<string> = askVisible,
   options: SetupCredentialsOptions = {},
 ) {
@@ -676,12 +676,19 @@ export async function setupCredentials(
     );
   }
 
+  if (supportsMandarin) console.log("  zh. small 中文分段，Windows x64，默认 CPU，独立 Python 约 22 MB，另需运行库和模型。");
   console.log("  m. 管理模型、导入或测试 · q. 退出");
+  let profile: "mandarin" | undefined;
   let repair = false;
   let modelKey: AsrModelKey | null = null;
   while (modelKey === null) {
     const choice = await askMenu("> ");
     if (choice.trim().toLowerCase() === "q") return;
+    if (supportsMandarin && choice.trim().toLowerCase() === "zh") {
+      modelKey = "small";
+      profile = "mandarin";
+      break;
+    }
     if (choice.trim().toLowerCase() === "m") {
       const controller = new AbortController();
       const cancel = () => controller.abort();
@@ -690,6 +697,7 @@ export async function setupCredentials(
         const requested = await manageAsr(askMenu, devicePreference, controller.signal);
         if (!requested) return;
         modelKey = requested;
+        profile = readAsrState(deriveAsrPaths().stateFile).profile;
         repair = true;
         break;
       } catch {
@@ -708,9 +716,11 @@ export async function setupCredentials(
 
   const spec = resolveModelSpec(modelKey);
   console.log(`已选择：${spec.key}（约 ${spec.approximateMB} MB）`);
-  const result = repair ? await runAsr(modelKey, devicePreference, true) : await runAsr(modelKey, devicePreference);
+  const device = profile && options.asrDevice === undefined ? "cpu" : devicePreference;
+  const result = profile ? await runAsr(modelKey, device, repair, profile)
+    : repair ? await runAsr(modelKey, device, true) : await runAsr(modelKey, device);
 
-  if (!reportAsrSetupResult(result, devicePreference)) {
+  if (!reportAsrSetupResult(result, device)) {
     process.exitCode = 1;
   }
 }
@@ -720,17 +730,19 @@ async function runAsrSetup(
   devicePreference: AsrDevicePreference,
   interactive: boolean,
   repair = false,
+  profile?: "mandarin",
 ): Promise<AsrSetupResult> {
   const controller = new AbortController();
   const cancel = () => controller.abort();
   process.once("SIGINT", cancel);
   try {
     if (interactive) {
-      const preflight = await runAsrPreflight({ modelKey, signal: controller.signal });
+      const preflight = await runAsrPreflight({ modelKey, profile, repair, signal: controller.signal });
       if (!preflight.ok) return { success: false, error: `${preflight.reason} ${preflight.suggestion}` };
+      if (profile) console.log(`安装预检需要约 ${Math.ceil(preflight.requiredBytes / 1048576)} MiB 磁盘空间，当前可用 ${Math.floor(preflight.availableBytes / 1048576)} MiB。`);
     }
     const result = await runAsrInstallation({
-      modelKey, devicePreference, repair, signal: controller.signal,
+      modelKey, devicePreference, repair, profile, signal: controller.signal,
       onStage: (stage) => console.log(`  ${stage}`),
     });
     if (result.success) unlinkProvider();
@@ -804,7 +816,7 @@ export function createCli() {
       }
       await setupCredentials(
         undefined,
-        (modelKey, devicePreference, repair) => runAsrSetup(modelKey, devicePreference, !options.nonInteractive, repair),
+        (modelKey, devicePreference, repair, profile) => runAsrSetup(modelKey, devicePreference, !options.nonInteractive, repair, profile),
         askVisible,
         options,
       );

@@ -788,3 +788,58 @@ it("checks imported assets for same-size replacements during download", async ()
     unlinkProvider();
   }
 });
+
+it("isolates Mandarin small, exposes its speech links and rejects unsupported local profiles", async () => {
+  const { writeAsrState, readAsrState, deriveAsrPaths } = await import("../src/asr/state.js");
+  const { buildDoctorStatus } = await import("../src/cli.js");
+  const { stateFile } = deriveAsrPaths();
+  writeAsrState(stateFile, "small");
+  expect((await transcript({ force_asr: true })).asr.profile).toBeUndefined();
+  writeAsrState(stateFile, "small", { profile: "mandarin" });
+  const saved = fs.readFileSync(stateFile, "utf8");
+  expect(buildDoctorStatus().asr).toMatchObject({ model: "small", status: "ready", profile: "mandarin" });
+  expect(fs.readFileSync(stateFile, "utf8")).toBe(saved);
+  expect(child).toHaveBeenCalledOnce();
+  const found = await transcript({ force_asr: true, query: "API" });
+  expect(found.asr).toMatchObject({ profile: "mandarin", timing: "speech_segment", model: "small" });
+  expect(found.matches[0].timestamp_url).toContain("t=2");
+  expect(child.mock.calls[1][1][2]).toContain('language="zh"');
+  expect(child.mock.calls[1][1][2]).toContain('protocol_whitelist');
+  expect(media).toHaveBeenCalledTimes(2);
+  expect(() => writeAsrState(stateFile, "tiny", { profile: "mandarin" })).toThrow();
+  for (const profile of [null, "remote", {}, true]) {
+    fs.writeFileSync(stateFile, JSON.stringify({ ...JSON.parse(saved), profile }));
+    expect(readAsrState(stateFile).kind).toBe("incomplete");
+  }
+  writeAsrState(stateFile, "small");
+});
+
+it("keeps Mandarin repair intent and includes speech detection in a managed reprobe", async () => {
+  const { readAsrState, writeAsrState, deriveAsrPaths } = await import("../src/asr/state.js");
+  const { testProvider } = await import("../src/asr/management.js");
+  const { verifyInstalledDeviceReadiness } = await import("../src/asr/installer.js");
+  const paths = deriveAsrPaths();
+  fixtureModel(paths.model, "small");
+  writeAsrState(paths.stateFile, "small", { profile: "mandarin" });
+  const file = path.join(paths.model, "model.bin");
+  fs.unlinkSync(file);
+  const missing = readAsrState(paths.stateFile);
+  fixtureModel(paths.model, "small");
+  expect.soft(missing).toMatchObject({ kind: "incomplete", modelKey: "small", profile: "mandarin" });
+  await testProvider(true);
+  expect(verifyInstalledDeviceReadiness).toHaveBeenCalledWith(paths, "cpu", undefined, undefined, "mandarin");
+});
+
+it("reads verified shared weights without treating them as writable cache files", async () => {
+  const { importModel, unlinkProvider } = await import("../src/asr/management.js");
+  const dir = fixtureModel(path.join(home, "shared-read"), "base");
+  const shared = path.join(home, "shared-original");
+  fs.linkSync(path.join(dir, "model.bin"), shared);
+  try {
+    await importModel(dir, "cpu");
+    expect((await transcript({ force_asr: true })).asr.ownership).toBe("imported");
+  } finally {
+    unlinkProvider();
+  }
+  expect(fs.readFileSync(shared, "utf8")).toBe(modelFixtureBody("base", "model.bin"));
+});

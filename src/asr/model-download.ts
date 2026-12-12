@@ -5,6 +5,7 @@ import path from "node:path";
 import { Agent, EnvHttpProxyAgent, fetch as undiciFetch } from "undici";
 import { linkAbortSignal, throwIfAborted } from "../security/operation-context.js";
 import { modelFileManifest, type AsrModelFile } from "./model-manifest.js";
+import { PYTHON_ARCHIVE } from "./python-manifest.js";
 import type { AsrModelSpec } from "./state.js";
 
 const MAX_REDIRECTS = 5;
@@ -73,8 +74,8 @@ export function nearestSafeDirectory(target: string, lstatSync: typeof fs.lstatS
   return existing;
 }
 
-function inspectCache(root: string, model: AsrModelSpec, create: boolean): string {
-  const directory = cachePath(root, model);
+function inspectCache(root: string, model: AsrModelSpec | "python-20261211", create: boolean): string {
+  const directory = typeof model === "string" ? path.resolve(root, ".download-cache", model) : cachePath(root, model);
   if (nearestSafeDirectory(directory) === null) throw new Error("ASR download cache directory is unsafe");
   if (create) {
     fs.mkdirSync(directory, { mode: 0o700, recursive: true });
@@ -87,10 +88,10 @@ function inspectCache(root: string, model: AsrModelSpec, create: boolean): strin
   return directory;
 }
 
-function cachedFileSize(filename: string): number {
+function checkedFileSize(filename: string, shared = false): number {
   const stat = fs.lstatSync(filename, { throwIfNoEntry: false });
   if (stat === undefined) return 0;
-  if (!stat.isFile() || stat.isSymbolicLink()) throw new Error("ASR download cache file is unsafe");
+  if (!stat.isFile() || stat.isSymbolicLink() || (!shared && stat.nlink !== 1)) throw new Error("ASR download cache file is unsafe");
   return stat.size;
 }
 
@@ -100,8 +101,8 @@ export function modelDownloadBudget(root: string, model: AsrModelSpec): { modelB
   let cachedBytes = 0;
   for (const { name, size } of modelFileManifest(model.key)) {
     const file = path.join(directory, name);
-    const complete = cachedFileSize(file);
-    const partial = cachedFileSize(`${file}.part`);
+    const complete = checkedFileSize(file);
+    const partial = checkedFileSize(`${file}.part`);
     modelBytes += size;
     if (complete === size) cachedBytes += size;
     else if (partial <= size) cachedBytes += partial;
@@ -109,8 +110,8 @@ export function modelDownloadBudget(root: string, model: AsrModelSpec): { modelB
   return { modelBytes, cachedBytes };
 }
 
-export async function matchesManifest(filename: string, file: AsrModelFile, signal?: AbortSignal): Promise<boolean> {
-  if (cachedFileSize(filename) !== file.size) return false;
+export async function matchesManifest(filename: string, file: AsrModelFile, signal?: AbortSignal, shared = false): Promise<boolean> {
+  if (checkedFileSize(filename, shared) !== file.size) return false;
   const hash = createHash("sha256");
   for await (const chunk of fs.createReadStream(filename, { signal })) hash.update(chunk);
   return hash.digest("hex") === file.sha256;
@@ -167,7 +168,7 @@ async function writeModelPart(
     try {
       const opened = await target.stat({ bigint: true });
       const entry = fs.lstatSync(part, { bigint: true });
-      if (!entry.isFile() || entry.ino !== opened.ino || entry.dev !== opened.dev ||
+      if (!entry.isFile() || opened.nlink !== 1n || entry.ino !== opened.ino || entry.dev !== opened.dev ||
           (offset > 0 && opened.size !== BigInt(offset))) {
         throw new Error("ASR download cache file changed during transfer");
       }
@@ -201,7 +202,7 @@ async function downloadModelFile(
   onBytes: (bytes: number) => void,
 ): Promise<void> {
   const part = `${destination}.part`;
-  let offset = cachedFileSize(part);
+  let offset = checkedFileSize(part);
   onBytes(offset);
   let response = await fetchModelFile(fetchFn, url, signal, offset);
   let contentRange = response.headers.get("content-range");
@@ -269,7 +270,6 @@ export async function downloadModel({
   throwIfAborted(signal);
   const directory = inspectCache(asrRoot, modelSpec, true);
   const files = modelFileManifest(modelSpec.key);
-  const totalBytes = files.reduce((sum, file) => sum + file.size, 0);
   const { repository, revision } = modelSpec;
   const sources = [
     { name: "ModelScope", base: new URL(`https://modelscope.cn/models/${repository}/resolve/master/`) },
@@ -280,6 +280,25 @@ export async function downloadModel({
     base.pathname = `${base.pathname.replace(/\/+$/, "")}/${repository}/resolve/${revision}/`;
     sources.unshift({ name: "Custom HF_ENDPOINT", base });
   }
+  return downloadFiles({ installEnv, fetchFn, signal, onProgress }, directory, files, sources);
+}
+
+type FileOptions = Omit<DownloadModelOptions, "modelSpec" | "asrRoot">;
+
+export async function downloadPortablePython(asrRoot: string, options: FileOptions): Promise<string> {
+  throwIfAborted(options.signal);
+  const directory = inspectCache(asrRoot, "python-20261211", true);
+  await downloadFiles(options, directory, [PYTHON_ARCHIVE], [{
+    name: "Astral", base: new URL("https://github.com/astral-sh/python-build-standalone/releases/download/20261211/"),
+  }]);
+  return path.join(directory, PYTHON_ARCHIVE.name);
+}
+
+async function downloadFiles(
+  { installEnv, fetchFn, signal, onProgress }: FileOptions,
+  directory: string, files: readonly AsrModelFile[], sources: { name: string; base: URL }[],
+) {
+  const totalBytes = files.reduce((sum, file) => sum + file.size, 0);
   const agentOptions = { connections: 1, pipelining: 0 };
   const proxy = installEnv.HTTPS_PROXY ?? installEnv.ALL_PROXY ?? installEnv.HTTP_PROXY;
   const noProxy = installEnv.NO_PROXY ?? "";
@@ -301,7 +320,7 @@ export async function downloadModel({
       throwIfAborted(signal);
       const destination = path.join(directory, file.name);
       const part = `${destination}.part`;
-      const partialSize = cachedFileSize(part);
+      const partialSize = checkedFileSize(part);
       if (await matchesManifest(destination, file, signal)) {
         fs.rmSync(part, { force: true });
       } else {
@@ -313,11 +332,11 @@ export async function downloadModel({
           const failures: string[] = [];
           for (const { name, base } of sources) {
             const url = new URL(base);
-            url.pathname += file.name;
+            url.pathname += encodeURIComponent(file.name);
             try {
               await tryModelSource(request, url, file, destination, signal, (bytes) => {
                 onProgress?.({ source: name, downloadedBytes: verifiedBytes + bytes, totalBytes });
-              }, name === "Hugging Face");
+              }, name === "Hugging Face" || name === "Astral");
               break;
             } catch (error) {
               throwIfAborted(signal);

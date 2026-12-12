@@ -91,6 +91,7 @@ const REQUIRED_MODEL_FILES = [
 export type AsrStateKind = "not_installed" | "incomplete" | "ready";
 
 export interface AsrState {
+  profile?: "mandarin";
   kind: AsrStateKind;
   version?: number;
   runtime?: string;
@@ -104,6 +105,7 @@ export interface AsrState {
 }
 
 export interface LocalAsrSummary {
+  profile?: "mandarin";
   ownership?: "imported" | "user";
   provider?: "funasr" | "local_service";
   timing?: "fixed_window";
@@ -117,6 +119,7 @@ export interface LocalAsrSummary {
 }
 
 export interface AsrStateWriteOptions {
+  profile?: "mandarin";
   executionProfile?: AsrExecutionProfile;
   failureCategory?: AsrFailureCategory;
 }
@@ -287,6 +290,7 @@ export function readAsrState(
       "compute_type",
       "device_readiness",
       "migration_status",
+      ...(parsed.profile === "mandarin" && modelKeyForRepo(parsed.model, parsed.revision) === "small" ? ["profile"] : []),
       ...(Object.prototype.hasOwnProperty.call(parsed, "failure_category")
         ? ["failure_category"]
         : []),
@@ -335,7 +339,7 @@ export function readAsrState(
   const derivedKey = modelKeyForRepo(parsed.model, parsed.revision) ?? undefined;
   for (const [candidate, kind] of managedPaths) {
     if (!existsSync(candidate) || !isRealPath(lstatSync, candidate, kind)) {
-      return { kind: "incomplete", modelKey: derivedKey };
+      return { kind: "incomplete", modelKey: derivedKey, ...(parsed.profile === "mandarin" && { profile: parsed.profile }) };
     }
   }
 
@@ -346,6 +350,7 @@ export function readAsrState(
     model: parsed.model as string,
     revision: parsed.revision as string,
     modelKey: derivedKey,
+    ...(parsed.profile === "mandarin" && { profile: parsed.profile }),
     executionProfile,
     deviceReadiness,
     migrationStatus,
@@ -371,6 +376,7 @@ export function buildLocalAsrSummary(
 
   return {
     status: state.kind,
+    ...(state.profile && { profile: state.profile }),
     model: state.modelKey ?? null,
     device: readyProfile?.device ?? null,
     compute_type: readyProfile?.computeType ?? null,
@@ -395,6 +401,9 @@ export function writeAsrState(
   chmodSync: typeof fs.chmodSync = fs.chmodSync,
 ): void {
   const spec = resolveModelSpec(modelKey);
+  if (options.profile !== undefined && (options.profile !== "mandarin" || modelKey !== "small")) {
+    throw new Error("Invalid ASR recognition profile");
+  }
   const executionProfile = options.executionProfile ?? ASR_CPU_EXECUTION_PROFILE;
   const resolvedProfile = resolveExecutionProfile(
     executionProfile.device,
@@ -415,6 +424,7 @@ export function writeAsrState(
     runtime: ASR_PINNED_RUNTIME,
     model: spec.repository,
     revision: spec.revision,
+    ...(options.profile && { profile: options.profile }),
     device: resolvedProfile.device,
     compute_type: resolvedProfile.computeType,
     device_readiness: "ready",

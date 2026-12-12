@@ -229,3 +229,42 @@ strict memory-mapped load also failed during the move to CUDA
 transcript quality or device recommendation can be inferred for Nano
 on this machine. The experiment did not establish which memory pool
 was decisive. No resource limit was raised.
+
+### Packaged comparison · 2026-12-12
+
+Ticket 03 used the verified local copy of the Astral archive and four
+verified local model files as the installer transport. No live Bilibili
+traffic. The runtime installation used PyPI. A Windows package file
+ending in `DeprecatedNodeIndexAndKernelDefHash.py` failed with errno 2
+at a path length of 260 with long paths disabled. Moving the same wheel
+to a 219-character installation path succeeded. With a shorter random
+staging name and bytecode compilation disabled, the original deep
+destination then passed. The installation elapsed 101.20 s, including
+2.55 s for the cached Python deployment, 66.23 s for wheels and 8.37 s
+for local weight staging. The remainder included the CPU probe and
+publication. Downloading uncached weights would add transfer time.
+An earlier failed attempt took 173.81 s including fallbacks and cleanup.
+
+CPython 3.13.18 matched all five measured package versions. Installed
+runtime 318,455,025 bytes, weights 486,212,372 and retained archive
+22,421,509 bytes. Preflight allowed 1,988,821,780 bytes including
+staging. These are file lengths, not filesystem allocation. The 18.304 s
+M4A took 18.941 s through the production recognition path including
+local fixture copy, model load, decode and cleanup. It returned three
+segments including 今天 at 0.66 s and 数据 at 10.14 s. A separate
+128.192 s run took 92.355 s. It contained all anchor terms but found
+only 14/16 within 7 s. Two 数据 starts were about 8.13 s early within
+merged cues. Both runs emitted download, model load, transcription and
+completion progress and removed temporary audio. The single trials
+cannot isolate a performance effect from packaging or concurrent load.
+
+For the first merged cue the word trace ended 32。 at 16.62 s and
+began 數據 at 18.14 s. Split a segment where successive word times
+have at least 1 s of silence, only when the words reproduce the entire
+segment text. Otherwise keep the original cue. Rerunning the same M4A
+through the installed runtime yielded 24 speech segments and **16/16**
+starts, mean absolute error 0.15 s, maximum 0.36 s. Wall time was
+82.382 s. Temporary media was removed and all four stages were observed.
+This single post-fix run verifies the navigation regression on these
+16 boundaries. It does not establish a latency improvement. The original
+short and long tables describe the pre-split study.

@@ -42,6 +42,7 @@ import {
 import { verifyNano, verifyWeights, type NanoEnvironment } from "./selection.js";
 import { serviceKey } from "./service-config.js";
 import { transcribeService } from "./service.js";
+import { MANDARIN_SCRIPT } from "./whisper.js";
 import { NANO_SCRIPT } from "./nano.js";
 import { providerIdentity, readAsrProvider, type AsrProvenance, type AsrProvider } from "./provider.js";
 import { ASR_PROGRESS_INTERVAL_MS, type AsrProgressObserver } from "./progress.js";
@@ -647,7 +648,7 @@ export async function runManagedAsrRuntime(
   pythonExecutable: string,
   modelPath: string,
   audioPath: string,
-  options: RuntimeOptions & { executionProfile: AsrExecutionProfile },
+  options: RuntimeOptions & { executionProfile: AsrExecutionProfile; profile?: "mandarin" },
 ): Promise<AsrTranscriptionResult> {
   const executionProfile = resolveExecutionProfile(
     options.executionProfile.device,
@@ -657,7 +658,8 @@ export async function runManagedAsrRuntime(
     throw new AsrError("ASR_NOT_READY", "The ASR execution profile is not allowlisted.");
   }
   return runPython(pythonExecutable, [
-    "-I", "-c", PYTHON_SCRIPT, modelPath, audioPath, executionProfile.device, executionProfile.computeType,
+    "-I", "-c", options.profile === "mandarin" ? PYTHON_LIMITS + MANDARIN_SCRIPT : PYTHON_SCRIPT,
+    modelPath, audioPath, executionProfile.device, executionProfile.computeType,
   ], options);
 }
 
@@ -779,8 +781,8 @@ function runPython(
         finishReject(new AsrError("ASR_NOT_READY", "FunASR dependencies or requested device unavailable."));
         return;
       }
-      if (scratch && (code === 43 || code === 44)) {
-        finishReject(new AsrError(code === 43 ? "ASR_LIMIT_EXCEEDED" : "ASR_OUTPUT_INVALID", "Invalid Nano data."));
+      if (code === 43 || code === 44) {
+        finishReject(new AsrError(code === 43 ? "ASR_LIMIT_EXCEEDED" : "ASR_OUTPUT_INVALID", "Invalid ASR data."));
         return;
       }
       if (code !== 0) {
@@ -982,21 +984,6 @@ export async function transcribeVideoPart(
         onProgress,
       )
     );
-  const runRuntime = dependencies.runRuntime ??
-    (
-      async (
-        pythonExecutable: string,
-        modelPath: string,
-        audioPath: string,
-        executionProfile: AsrExecutionProfile,
-        operationSignal?: AbortSignal,
-      ) => await runManagedAsrRuntime(
-        pythonExecutable,
-        modelPath,
-        audioPath,
-        { executionProfile, signal: operationSignal, durationSeconds: request.durationSeconds, onProgress },
-      )
-    );
   const migrateLegacyState = dependencies.migrateLegacyState ?? migrateLegacyAsrState;
   let tempDir: string | undefined;
   type Recognition = AsrTranscriptionResult & { asr: AsrProvenance };
@@ -1065,11 +1052,17 @@ export async function transcribeVideoPart(
       if (provider.ownership) verifyExternal = () => verifyWeights(paths.model, model, signal);
       const asr: AsrProvenance = {
         provider: provider.kind, model: state.modelKey, device: executionProfile.device, timing: "speech_segment",
+        ...(state.profile && { profile: state.profile }),
         ...(provider.ownership && { ownership: provider.ownership }),
       };
       const profile = executionProfile;
       recognize = async (file) => ({
-        ...await runRuntime(venvPythonExe(paths.venv), paths.model, file, profile, signal), asr,
+        ...await (dependencies.runRuntime
+          ? dependencies.runRuntime(venvPythonExe(paths.venv), paths.model, file, profile, signal)
+          : runManagedAsrRuntime(venvPythonExe(paths.venv), paths.model, file, {
+              executionProfile: profile, profile: state.profile, signal, durationSeconds: request.durationSeconds, onProgress,
+            })),
+        asr,
       });
     }
     const checkAssets = async () => {

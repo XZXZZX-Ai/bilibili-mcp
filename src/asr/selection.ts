@@ -48,7 +48,7 @@ export function hasLayout(directory: string, model: AsrModelKey): boolean {
 export async function verifyWeights(directory: string, model: AsrModelKey, signal?: AbortSignal) {
   if (!hasLayout(directory, model)) return false;
   for (const file of modelFileManifest(model)) {
-    if (!await matchesManifest(path.join(directory, file.name), file, signal)) return false;
+    if (!await matchesManifest(path.join(directory, file.name), file, signal, true)) return false;
   }
   return true;
 }
@@ -95,7 +95,7 @@ export function hasNanoLayout(config: NanoEnvironment): boolean {
 export async function verifyNano(config: NanoEnvironment, signal?: AbortSignal) {
   if (!hasNanoLayout(config)) return false;
   for (const file of nanoFiles) {
-    if (!await matchesManifest(path.join(config.directory, file.name), file, signal)) return false;
+    if (!await matchesManifest(path.join(config.directory, file.name), file, signal, true)) return false;
   }
   return true;
 }

@@ -6,6 +6,7 @@ import path from "path";
 import { createAbortError, linkAbortSignal, throwIfAborted } from "../security/operation-context.js";
 import {
   downloadModel as downloadVerifiedModel,
+  downloadPortablePython,
   modelDownloadBudget,
   nearestSafeDirectory,
   parseNoProxySubnets,
@@ -30,6 +31,7 @@ import {
   type AsrDevicePreference,
   type AsrFailureCategory,
   type AsrModelKey,
+  type AsrState,
   type AsrModelSpec,
   type AsrPaths,
   writeAsrState,
@@ -51,6 +53,9 @@ const MAX_MODEL_FILES = 10_000;
 const MODEL_BUDGET_MULTIPLIER = 1.5;
 const MODEL_BUDGET_OVERHEAD_BYTES = 64 * 1024 * 1024;
 const VENV_RUNTIME_BUDGET_BYTES = 512 * 1024 * 1024;
+const MANDARIN_WHEELS = ["--only-binary=:all:", "--no-cache-dir", "--no-compile", "av==18.1.0", "numpy==2.5.2", "onnxruntime==1.29.0"];
+export const supportsMandarin = process.platform === "win32" && process.arch === "x64";
+const systemTar = path.join(process.env.SystemRoot ?? "", "System32", "tar.exe");
 const PYTHON_PREFLIGHT_TIMEOUT_MS = 5_000;
 const INSTALL_OWNER = /^\.setup-owner-([1-9]\d{0,9})$/;
 
@@ -410,6 +415,7 @@ export async function installRuntime(
 }
 
 interface InstallRuntimeOptions {
+  pinnedWheels?: boolean;
   env?: NodeJS.ProcessEnv;
   signal?: AbortSignal;
   onStage?: (stage: string) => void;
@@ -418,7 +424,7 @@ interface InstallRuntimeOptions {
 async function installRuntimeFromSources(
   venvPython: PythonCommand,
   spawnFn: typeof execFile,
-  { env, signal, onStage: logStage }: InstallRuntimeOptions & { env: NodeJS.ProcessEnv },
+  { env, signal, onStage: logStage, pinnedWheels }: InstallRuntimeOptions & { env: NodeJS.ProcessEnv },
 ): Promise<void> {
   const indices = [
     { name: "Custom PIP_INDEX_URL", url: env.PIP_INDEX_URL },
@@ -432,7 +438,7 @@ async function installRuntimeFromSources(
     try {
       const result = await spawnFn(venvPython.executable, toPythonArgs(
         venvPython, "-m", "pip", "install", "--quiet", "--index-url", url,
-        ASR_PINNED_RUNTIME, ASR_PINNED_CTRANSLATE2, ASR_PINNED_PYAV,
+        ASR_PINNED_RUNTIME, ASR_PINNED_CTRANSLATE2, ...(pinnedWheels ? MANDARIN_WHEELS : [ASR_PINNED_PYAV]),
       ), signal, env);
       throwIfAborted(signal);
       if (result.code === 0) return;
@@ -527,6 +533,7 @@ export async function verifyModel(
   modelPath: string,
   executionProfile: AsrExecutionProfile = ASR_CPU_EXECUTION_PROFILE,
   spawnFn: typeof execFile = execFile,
+  recognition?: AsrState["profile"],
 ): Promise<void> {
   const profile = resolveExecutionProfile(
     executionProfile.device,
@@ -578,6 +585,11 @@ export async function verifyModel(
     "            fail('model_probe_failed', 23)",
     "    from faster_whisper import WhisperModel",
     "    model = WhisperModel(model_path, device=device, compute_type=compute_type)",
+    ...(recognition === "mandarin" ? [
+      "    import numpy as np",
+      "    from faster_whisper.vad import get_speech_timestamps",
+      "    get_speech_timestamps(np.zeros(16000, dtype=np.float32), min_silence_duration_ms=500)",
+    ] : []),
     "    segments, _ = model.transcribe(probe_path, beam_size=1)",
     "    for _ in segments:",
     "        pass",
@@ -671,19 +683,20 @@ async function verifyDeviceReadiness(
   preference: AsrDevicePreference,
   spawnFn: typeof execFile,
   logStage: (stage: string) => void,
+  recognition?: AsrState["profile"],
 ): Promise<{
   executionProfile: AsrExecutionProfile;
   failureCategory?: AsrFailureCategory;
 }> {
   if (preference === "cpu") {
     logStage("正在验证模型最小推理（CPU INT8）...");
-    await verifyModel(venvPython, modelPath, ASR_CPU_EXECUTION_PROFILE, spawnFn);
+    await verifyModel(venvPython, modelPath, ASR_CPU_EXECUTION_PROFILE, spawnFn, recognition);
     return { executionProfile: ASR_CPU_EXECUTION_PROFILE };
   }
 
   try {
     logStage("正在验证 NVIDIA GPU 最小推理（CUDA Float16）...");
-    await verifyModel(venvPython, modelPath, ASR_CUDA_EXECUTION_PROFILE, spawnFn);
+    await verifyModel(venvPython, modelPath, ASR_CUDA_EXECUTION_PROFILE, spawnFn, recognition);
     return { executionProfile: ASR_CUDA_EXECUTION_PROFILE };
   } catch (error) {
     if (error instanceof Error && error.name === "AbortError") {
@@ -698,7 +711,7 @@ async function verifyDeviceReadiness(
 
     logStage(`GPU 验证未通过（${readinessError.category}），正在验证 CPU INT8 回退...`);
     try {
-      await verifyModel(venvPython, modelPath, ASR_CPU_EXECUTION_PROFILE, spawnFn);
+      await verifyModel(venvPython, modelPath, ASR_CPU_EXECUTION_PROFILE, spawnFn, recognition);
     } catch (cpuError) {
       if (cpuError instanceof Error && cpuError.name === "AbortError") {
         throw cpuError;
@@ -724,6 +737,7 @@ export async function verifyInstalledDeviceReadiness(
   preference: AsrDevicePreference = "auto",
   signal?: AbortSignal,
   spawnFn: typeof execFile = execFile,
+  recognition?: AsrState["profile"],
 ): Promise<{
   executionProfile: AsrExecutionProfile;
   failureCategory?: AsrFailureCategory;
@@ -734,6 +748,7 @@ export async function verifyInstalledDeviceReadiness(
     preference,
     (file, args) => spawnFn(file, args, signal),
     () => undefined,
+    recognition,
   );
 }
 
@@ -755,9 +770,7 @@ function prepareRuntimeStaging(asrPaths: AsrPaths): string {
   if (path.dirname(venv) !== root || path.basename(venv) !== "venv") {
     throw new Error("ASR runtime path is outside the managed root");
   }
-  const staging = path.join(root, `.venv-staging-${randomUUID()}`);
-  fs.mkdirSync(staging, { recursive: false, mode: 0o700 });
-  return staging;
+  return fs.mkdtempSync(path.join(root, ".venv-staging-"));
 }
 
 function cleanupRuntimeStaging(asrPaths: AsrPaths, staging: string): void {
@@ -774,6 +787,7 @@ function cleanupRuntimeStaging(asrPaths: AsrPaths, staging: string): void {
 
 interface AsrPreflightOptions {
   asrBase?: string;
+  profile?: AsrState["profile"];
   modelKey?: AsrModelKey;
   pythonOverride?: string;
   runtimeOnly?: boolean;
@@ -786,7 +800,9 @@ interface AsrPreflightOptions {
 type AsrPreflightResult =
   | {
       ok: true;
-      python: PythonCommand;
+      python?: PythonCommand;
+      portable: boolean;
+      profile?: AsrState["profile"];
       modelSpec: AsrModelSpec;
       hasReadyInstallation: boolean;
       modelBudgetBytes: number;
@@ -820,9 +836,12 @@ export async function runAsrPreflight(options: AsrPreflightOptions = {}): Promis
   } catch {
     return { ok: false, reason: "ASR 模型选择无效。", suggestion: "请选择 tiny、base 或 small。" };
   }
+  if (options.profile !== undefined && (options.profile !== "mandarin" || modelSpec.key !== "small" || !supportsMandarin)) {
+    return { ok: false, reason: "中文分段方案需要 Windows x64 和 small 模型。", suggestion: "可选择自动语言识别的 small。" };
+  }
   const existingState = readAsrState(paths.stateFile);
   const hasReadyInstallation = existingState.kind === "ready";
-  const reusable = existingState.modelKey === modelSpec.key && (options.repair
+  const reusable = existingState.modelKey === modelSpec.key && (options.repair || options.profile
     ? await verifyWeights(paths.model, modelSpec.key, options.signal).catch(() => false)
     : hasReadyInstallation);
   const modelBudgetBytes = reusable || options.runtimeOnly ? 0 : modelInstallBudgetBytes(modelSpec);
@@ -836,6 +855,19 @@ export async function runAsrPreflight(options: AsrPreflightOptions = {}): Promis
     }
   }
   const pythonOverride = options.pythonOverride ?? process.env.BILIBILI_ASR_PYTHON;
+  const managedPython = pythonCommandForVenv(paths.venv).executable;
+  if (pythonOverride?.trim() && path.relative(managedPython, pythonOverride.trim()) === "") {
+    return { ok: false, reason: "不能从即将替换的解释器建立新环境。", suggestion: "请取消 BILIBILI_ASR_PYTHON 覆盖或指定其他 Python。" };
+  }
+  const existingPortable = hasReadyInstallation && supportsMandarin &&
+    fs.existsSync(path.join(path.dirname(managedPython), "python313.dll"));
+  const portable = !pythonOverride?.trim() && (options.profile === "mandarin" || existingPortable);
+  if (portable) {
+    requiredBytes += 128 * 1024 * 1024;
+    if (!path.isAbsolute(systemTar) || !fs.existsSync(systemTar) || !regularFile(systemTar)) {
+      return { ok: false, reason: "Windows 系统解压工具不可用。", suggestion: "请检查系统 tar.exe，或指定本地 Python 3.13。" };
+    }
+  }
   const candidates = hasReadyInstallation && !pythonOverride?.trim()
     ? [pythonCommandForVenv(paths.venv), ...defaultCandidates()]
     : undefined;
@@ -843,9 +875,9 @@ export async function runAsrPreflight(options: AsrPreflightOptions = {}): Promis
   const unlinkAbort = linkAbortSignal(options.signal, probe);
   const probeTimeout = setTimeout(() => probe.abort(), PYTHON_PREFLIGHT_TIMEOUT_MS);
   const spawnFn = options.spawnFn ?? execFile;
-  let python: PythonCommand;
+  let python: PythonCommand | undefined;
   try {
-    python = await discoverPython(async (file, args) => {
+    if (!portable) python = await discoverPython(async (file, args) => {
       throwIfAborted(probe.signal);
       const result = await spawnFn(file, args, probe.signal);
       throwIfAborted(probe.signal);
@@ -883,13 +915,14 @@ export async function runAsrPreflight(options: AsrPreflightOptions = {}): Promis
       suggestion: "请在目标磁盘释放空间，或选择更小的模型后重试。",
     };
   }
-  return { ok: true, python, modelSpec, hasReadyInstallation, modelBudgetBytes, requiredBytes, availableBytes };
+  return { ok: true, python, portable, profile: options.profile, modelSpec, hasReadyInstallation, modelBudgetBytes, requiredBytes, availableBytes };
 }
 
 export async function installImportRuntime(paths: AsrPaths, spawn: typeof execFile = execFile, signal?: AbortSignal) {
   const spawnFn: typeof execFile = (file, args, operation, env) => spawn(file, args, operation ?? signal, env);
   const check = await runAsrPreflight({ asrBase: paths.root, runtimeOnly: true, spawnFn, signal });
   if (!check.ok) throw new Error(check.reason);
+  if (!check.python) throw new Error("缺少本地 Python。");
   const release = acquireAsrInstallLock(paths.root);
   let staging: string | undefined;
   try {
@@ -956,7 +989,7 @@ async function withHeartbeat<T>(
 
 export async function runAsrInstallation(options: AsrInstallationOptions = {}): Promise<InstallResult> {
   const asrPaths = deriveAsrPaths(options.asrBase);
-  const devicePreference = resolveDevicePreference(options.devicePreference ?? "auto");
+  const devicePreference = resolveDevicePreference(options.devicePreference ?? (options.profile ? "cpu" : "auto"));
   if (devicePreference === undefined) {
     return {
       success: false,
@@ -978,6 +1011,7 @@ export async function runAsrInstallation(options: AsrInstallationOptions = {}): 
   const logStage = options.onStage ?? (() => {});
   let venvStaging: string | undefined;
   let venvBackup: string | undefined;
+  let runtimePublished = false;
   let modelStaging: string | undefined;
   let modelBackup: string | undefined;
   let modelCache: string | undefined;
@@ -991,7 +1025,7 @@ export async function runAsrInstallation(options: AsrInstallationOptions = {}): 
     releaseInstallLock = acquireAsrInstallLock(asrPaths.root);
     const current = readAsrState(asrPaths.stateFile);
     const ready = current.kind === "ready";
-    const reusable = current.modelKey === modelSpec.key && (options.repair
+    const reusable = current.modelKey === modelSpec.key && (options.repair || options.profile
       ? await verifyWeights(asrPaths.model, modelSpec.key, options.signal)
       : ready);
     if (ready !== hasReadyInstallation || reusable !== (modelBudgetBytes === 0)) {
@@ -1001,13 +1035,29 @@ export async function runAsrInstallation(options: AsrInstallationOptions = {}): 
     if (existingVenv) {
       if (!existingVenv.isDirectory() || existingVenv.isSymbolicLink()) throw new Error("Unsafe ASR runtime");
       logStage("重建后将保留旧环境和其中的用户文件（安装目录的 .venv-backup-*），需要额外磁盘空间。");
-      venvStaging = prepareRuntimeStaging(asrPaths);
     }
-    const venvPython = await withHeartbeat("正在创建虚拟环境...", () =>
-      createVenv(python, venvStaging ?? asrPaths.venv, spawnFn, mkdirSyncFn), options);
+    if (existingVenv || options.profile) venvStaging = prepareRuntimeStaging(asrPaths);
+    const target = venvStaging ?? asrPaths.venv;
+    const venvPython = python
+      ? await withHeartbeat("正在创建虚拟环境...", () => createVenv(python, target, spawnFn, mkdirSyncFn), options)
+      : await withHeartbeat("正在校验并部署独立 Python 3.13.18...", async () => {
+          const archive = await downloadPortablePython(asrPaths.root, { installEnv, fetchFn: options.fetchFn, signal: options.signal });
+          const command = pythonCommandForVenv(target);
+          const bin = path.dirname(command.executable);
+          fs.mkdirSync(bin, { mode: 0o700 });
+          const unpacked = await spawnFn(systemTar, ["-xf", archive, "--strip-components", "1", "-C", bin]);
+          if (unpacked.code !== 0 || nearestSafeDirectory(bin) !== bin || !regularFile(command.executable)) {
+            throw new Error("独立 Python 解压失败。");
+          }
+          const version = await spawnFn(command.executable, ["-I", "--version"]);
+          if (version.code !== 0 || version.stdout.trim() !== "Python 3.13.18") throw new Error("独立 Python 未通过验证。");
+          return command;
+        }, options);
 
     await withHeartbeat("正在安装受控 ASR 运行时...", () => installRuntimeFromSources(
-      venvPython, spawnFn, { env: installEnv, signal: options.signal, onStage: logStage },
+      venvPython, spawnFn, {
+        env: installEnv, signal: options.signal, onStage: logStage, pinnedWheels: preflight.portable || !!options.profile,
+      },
     ), options);
 
     let candidateModel = asrPaths.model;
@@ -1036,7 +1086,7 @@ export async function runAsrInstallation(options: AsrInstallationOptions = {}): 
     }
 
     const readiness = await withHeartbeat("正在验证 ASR 设备...", () =>
-      verifyDeviceReadiness(venvPython, candidateModel, devicePreference, spawnFn, logStage), options);
+      verifyDeviceReadiness(venvPython, candidateModel, devicePreference, spawnFn, logStage, options.profile), options);
     if (modelStaging !== undefined) {
       validateModelInstallTree(modelStaging, modelBudgetBytes);
     }
@@ -1050,7 +1100,7 @@ export async function runAsrInstallation(options: AsrInstallationOptions = {}): 
       stateBackup = candidateStateBackup;
     }
 
-    if (venvStaging) {
+    if (venvStaging && existingVenv) {
       const venvStat = fs.lstatSync(asrPaths.venv);
       if (!venvStat.isDirectory() || venvStat.isSymbolicLink()) {
         throw new Error("Existing ASR runtime path is unsafe");
@@ -1058,7 +1108,11 @@ export async function runAsrInstallation(options: AsrInstallationOptions = {}): 
       const candidateVenvBackup = path.join(asrPaths.root, `.venv-backup-${randomUUID()}`);
       fs.renameSync(asrPaths.venv, candidateVenvBackup);
       venvBackup = candidateVenvBackup;
+    }
+    if (venvStaging) {
+      if (fs.lstatSync(asrPaths.venv, { throwIfNoEntry: false })) throw new Error("ASR runtime changed during setup.");
       fs.renameSync(venvStaging, asrPaths.venv);
+      runtimePublished = true;
       venvStaging = undefined;
     }
 
@@ -1083,7 +1137,7 @@ export async function runAsrInstallation(options: AsrInstallationOptions = {}): 
     writeAsrState(
       asrPaths.stateFile,
       modelSpec.key,
-      readiness,
+      { ...readiness, profile: options.profile },
       fs.writeFileSync,
       fs.renameSync,
       unlinkSyncFn,
@@ -1111,7 +1165,7 @@ export async function runAsrInstallation(options: AsrInstallationOptions = {}): 
     if (modelCache !== undefined) await fs.promises.rm(modelCache, { recursive: true, force: true }).catch(() => undefined);
     return {
       success: true,
-      pythonPath: hasReadyInstallation
+      pythonPath: hasReadyInstallation || !python
         ? pythonCommandForVenv(asrPaths.venv).executable
         : python.executable,
       executionProfile: readiness.executionProfile,
@@ -1133,12 +1187,12 @@ export async function runAsrInstallation(options: AsrInstallationOptions = {}): 
         rollbackFailed = true;
       }
     }
-    if (venvBackup !== undefined) {
+    if (runtimePublished || venvBackup !== undefined) {
       try {
-        if (fs.existsSync(asrPaths.venv)) {
+        if (runtimePublished && fs.existsSync(asrPaths.venv)) {
           fs.rmSync(asrPaths.venv, { recursive: true, force: true });
         }
-        if (fs.existsSync(venvBackup)) {
+        if (venvBackup && fs.existsSync(venvBackup)) {
           fs.renameSync(venvBackup, asrPaths.venv);
         }
         venvBackup = undefined;
