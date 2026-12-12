@@ -73,10 +73,11 @@ Use [the ticket index](docs/specs/wave-3-local-asr/spec.md#delivery-order) and [
 | 06 | Explicit local-only service setup, loopback HTTP doubles for IPv4/IPv6 and pinned localhost, streamed multipart, redirect rejection, redaction, cache partition and untimed text. | 1,518 passed, 2 skipped. Fake-IP 128. Both entries 15,934 bytes. `t06b-104637-proof.json`. |
 | 08 | Ranked eligible tracks, three distinct addresses at most, uncertainty and rejection evidence. Healthy fixture misses still used three requests and hits used zero in all five pairs. | 1,536 passed, 2 skipped. Fake-IP 128. Both entries 15,934 bytes. `t08b-105343-proof.json`. |
 | 04–06 review | Reproduced and blocked stale provider uploads, model changes, split credentials, unsafe POSIX selection permissions, uncancelled management probes and optional external program launches. | 314 focused tests, 1,542 passed, 2 skipped. Fake-IP 128. Both entries 15,934 bytes. `provider-boundaries-110849-proof.json`. |
+| 01 | [Qualification](docs/specs/wave-3-local-asr/01-qualification.md) supports small with bounded Mandarin on Windows x64 CPU. SenseVoice deferred on weight terms. Separate Nano GPU attempt failed. | 25 cold trials, 5 warm pairs, silence and 4 longer CPU trials. Synthetic audio only. `profiles-110424.json`. 15/16 starts under 7 s for bounded Mandarin. Reviewed measured DLL terms and portable Python SHA. |
 
 ## Next Action
 
-01 has all paired timing data. Check whether the pinned Nano checkpoint can run within the unchanged job limits. 03 requires a qualified local runtime. Manual pre-push checklist remains open.
+Implement 03 with explicit profile identity, bounded Mandarin segments and verified Windows Python. Confirm actual packaged behavior. Check separate Nano CPU compatibility without changing the existing environment. Manual pre-push checklist remains open.
 
 ## Release Gate (Always Manual)
 
