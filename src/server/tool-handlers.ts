@@ -149,9 +149,9 @@ export async function handleToolCall(
       const bvidOrUrl = args?.bvid_or_url as string;
       const preferredLang = args?.preferred_lang as string | undefined;
       const fallbackToDescription = (args?.fallback_to_description as boolean) || false;
-      const fallbackToAsr = (args?.fallback_to_asr as boolean) || false;
+      const fallbackToAsr = args?.fallback_to_asr as boolean | undefined;
       const excludeAiSubtitles = (args?.exclude_ai_subtitles as boolean) || false;
-      const forceAsr = (args?.force_asr as boolean) || false;
+      const forceAsr = args?.force_asr as boolean | undefined;
       const page = args?.page as number | undefined;
       const includeTimestamps = args?.include_timestamps as boolean | undefined;
       const startSeconds = args?.start_seconds as number | undefined;

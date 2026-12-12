@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { nearestSafeDirectory, matchesManifest } from "./model-download.js";
 import { parseService, type LocalService } from "./service-config.js";
 import { nanoFiles } from "./nano-manifest.js";
+import type { AsrPreset } from "./policy.js";
 import { modelFileManifest } from "./model-manifest.js";
 import {
   ASR_MODEL_SPECS, deriveAsrPaths, resolveDevicePreference, venvPythonExe,
@@ -100,8 +101,8 @@ export async function verifyNano(config: NanoEnvironment, signal?: AbortSignal) 
   return true;
 }
 
-function selectionFile(paths: AsrPaths, writing = false) {
-  const file = paths.root + ".local.json";
+function configFile(paths: AsrPaths, name: "local" | "policy", writing = false) {
+  const file = paths.root + "." + name + ".json";
   if (nearestSafeDirectory(path.dirname(file)) === null) throw new Error("本机转录配置目录不安全。");
   const stat = fs.lstatSync(file, { throwIfNoEntry: false });
   if (stat && (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.size > 16_384)) {
@@ -118,7 +119,7 @@ function selectionFile(paths: AsrPaths, writing = false) {
 
 export function readSelection(paths: AsrPaths): ImportedModel | NanoEnvironment | LocalService | { kind: "invalid" } | undefined {
   try {
-    const file = selectionFile(paths);
+    const file = configFile(paths, "local");
     if (!fs.existsSync(file)) return undefined;
     const item: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
     const service = parseService(item);
@@ -144,7 +145,7 @@ export function readSelection(paths: AsrPaths): ImportedModel | NanoEnvironment 
 }
 
 export function activateManaged(paths: AsrPaths, publish: () => void): void {
-  const file = selectionFile(paths);
+  const file = configFile(paths, "local");
   if (!fs.existsSync(file)) return publish();
   const backup = file + ".backup-" + randomUUID();
   fs.renameSync(file, backup);
@@ -159,15 +160,34 @@ export function activateManaged(paths: AsrPaths, publish: () => void): void {
 }
 
 export function saveSelection(selection: ImportedModel | NanoEnvironment | LocalService | undefined, paths = deriveAsrPaths()): void {
-  const file = selectionFile(paths, selection !== undefined);
+  const file = configFile(paths, "local", selection !== undefined);
   if (!selection) {
     fs.rmSync(file, { force: true });
     return;
   }
+  writeSetting(file, selection);
+}
+
+export function readPreset(paths = deriveAsrPaths()): AsrPreset {
+  try {
+    const file = configFile(paths, "policy");
+    if (!fs.existsSync(file)) return "on-demand";
+    const value: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
+    return value === "smart" || value === "local-first" ? value : "on-demand";
+  } catch {
+    return "on-demand";
+  }
+}
+
+export function savePreset(preset: AsrPreset, paths = deriveAsrPaths()): void {
+  writeSetting(configFile(paths, "policy", true), preset);
+}
+
+function writeSetting(file: string, value: unknown): void {
   const temp = file + "." + randomUUID();
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   try {
-    fs.writeFileSync(temp, JSON.stringify(selection), { mode: 0o600, flag: "wx" });
+    fs.writeFileSync(temp, JSON.stringify(value), { mode: 0o600, flag: "wx" });
     fs.renameSync(temp, file);
   } finally {
     fs.rmSync(temp, { force: true });

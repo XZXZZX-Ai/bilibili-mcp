@@ -229,3 +229,54 @@ runtime blocks a runtime-only import until repair. With no local Python,
 Windows x64 may use the same checked portable archive for an import.
 The local NVIDIA detector needed ProgramFiles to initialize NVML here
 (exit 255 without it, exit 0 with it). Only this process receives it.
+
+## Ticket 09 · Permission before audio work
+
+Local setup alone writes one of three strings to the sibling
+`asr.policy.json` using the same private file checks as provider selection.
+It persists across provider switches. A missing, unreadable, unsafe or
+unrecognized setting selects on demand. Installing or testing does not
+opt in. The setup menu and doctor expose the preference. A user can opt
+out without uninstalling. No MCP request writes it.
+
+Resolve flags in this order for get_video_transcript only.
+
+1. Explicit force true bypasses subtitles. It authorizes recognition even
+   if fallback is disabled, because no fallback is involved.
+2. Explicit fallback false requires subtitles or the existing narrow
+   description fallback. Explicit fallback true authorizes recognition
+   after subtitle absence. Keep the on-demand explicit cache shortcut.
+3. On demand otherwise stops at subtitles. Smart checks eligible tracks
+   before any ASR cache hit. A failed fetch, uncertainty or an empty
+   query result cannot establish absence.
+4. Local first starts with ASR. An explicit force false requires the
+   subtitle-first Smart path. Disabling fallback always rules out any
+   automatic work. Recheck automatic consent before downloading and
+   before recognizing. A changed preference cancels outstanding work
+   at those boundaries.
+
+Budget a maximum of 120 seconds of recognition wall time for automatic
+work, with the same subprocess or HTTP deadline. Without three successful
+samples of at least 10 seconds of audio each for that provider, profile
+and device, admit at most 120 seconds of audio. This is a conservative
+initial policy for short clips, not a speed claim. Otherwise use the
+slowest elapsed-ms/audio-second ratio among the most recent five jobs.
+Keep only ratios for eight hashed identities in memory. Time successful
+nonempty recognition once per actual job from invocation through
+completion, including startup, local decoding and inference. Exclude
+media download, cache hits, probes, failures and cancelled work.
+Budget the full Part until ticket 10 can supply a bounded padded interval.
+The estimate cannot guarantee wall time. The existing full Part, media,
+output, cancellation and one-job limits apply even after explicit
+confirmation. No prompt, retry or install runs inside the server.
+
+Only waiters with matching authorization may share active work. A
+budgeted waiter cannot extend an explicit job after the explicit caller
+cancels. A different authorization receives ASR_BUSY while the slot is
+occupied. Completed entries remain reusable after source selection.
+If playback supplies another duration, use the larger duration for
+admission and the smaller for measuring throughput.
+
+Test the boundary and eviction with deterministic measurements. Exercise
+opt-in, revocation, confirmed absence, explicit flags, cache isolation,
+missing installations and bounded errors through the CLI and tool handler.

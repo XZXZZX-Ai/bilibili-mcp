@@ -337,7 +337,7 @@ export const toolSchemas: Tool[] = [
         },
         fallback_to_asr: {
           type: "boolean",
-          description: "Installed ASR if no usable subtitles (default false).",
+          description: "Allow ASR if no usable subtitles. False vetoes automatic ASR. Omit for local preset.",
         },
         exclude_ai_subtitles: {
           type: "boolean",
@@ -345,7 +345,7 @@ export const toolSchemas: Tool[] = [
         },
         force_asr: {
           type: "boolean",
-          description: "Skip subtitles and run local ASR (default false).",
+          description: "Force local ASR. False checks subtitles first.",
         },
         page: {
           type: "integer",

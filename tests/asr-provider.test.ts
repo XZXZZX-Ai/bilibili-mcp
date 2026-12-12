@@ -37,19 +37,24 @@ vi.mock("../src/security/pinned-https.js", async (original) => ({
   ...await original<typeof import("../src/security/pinned-https.js")>(),
   pinnedHttpsFetch: media,
 }));
+const upstream = vi.hoisted(() => ({
+  duration: 60, tracks: [] as { lan: string; subtitle_url: string }[], content: vi.fn(), loggedIn: true,
+}));
 vi.mock("../src/bilibili/client.js", () => ({
   resolvePartCid: async () => ({
-    cid: 7, videoData: { cid: 7, title: "Fixture", duration: 60 },
-    pages: [{ page: 1, cid: 7, duration: 60, title: "Fixture" }],
+    cid: 7, videoData: { cid: 7, title: "Fixture", duration: upstream.duration },
+    pages: [{ page: 1, cid: 7, duration: upstream.duration, title: "Fixture" }],
   }),
   matchPartIdentity: () => ({ page: 1, title: "Fixture" }),
-  getVideoSubtitle: vi.fn(async () => ({ subtitle: { subtitles: [] } })),
-  checkLoginStatus: async () => ({ isLogin: true }),
+  getVideoSubtitle: vi.fn(async () => ({ subtitle: { subtitles: upstream.tracks } })),
+  getSubtitleContent: upstream.content,
+  checkLoginStatus: async () => ({ isLogin: upstream.loggedIn }),
 }));
 
 vi.mock("../src/asr/installer.js", async (original) => ({
   ...await original<typeof import("../src/asr/installer.js")>(),
   detectedNvidia: vi.fn(() => false),
+  runAsrPreflight: vi.fn(async () => ({ ok: false, reason: "fixture", suggestion: "fixture" })),
   verifyInstalledDeviceReadiness: vi.fn(async () => ({ executionProfile: { device: "cpu", computeType: "int8" } })),
 }));
 
@@ -95,6 +100,12 @@ beforeAll(async () => {
 afterEach(async () => {
   const { sessionTranscriptCache } = await import("../src/bilibili/session-transcript-cache.js");
   sessionTranscriptCache.clear();
+  const { deriveAsrPaths } = await import("../src/asr/state.js");
+  fs.rmSync(deriveAsrPaths().root + ".policy.json", { force: true });
+  upstream.duration = 60;
+  upstream.loggedIn = true;
+  upstream.tracks = [];
+  upstream.content.mockReset();
   command = "";
   expect(launched.filter((file) => fs.existsSync(path.dirname(file)))).toEqual([]);
   launched.length = 0;
@@ -106,17 +117,17 @@ afterAll(() => {
   fs.rmSync(home, { recursive: true, force: true });
 });
 
-async function transcript(args: Record<string, unknown>, signal?: AbortSignal) {
+async function transcript(args: Record<string, unknown>, signal?: AbortSignal, name = "get_video_transcript") {
   const { getMcpHandler } = await import("./helpers/mcp.js");
   const handle = getMcpHandler<unknown, {
     content: { text: string }[]; structuredContent?: unknown; isError?: boolean;
   }>("tools/call");
   const result = await handle({
     method: "tools/call",
-    params: { name: "get_video_transcript", arguments: { bvid_or_url: "BV1T6PQzQErF", ...args } },
+    params: { name, arguments: { bvid_or_url: "BV1T6PQzQErF", ...args } },
   }, { signal });
   const json = JSON.parse(result.content[0].text);
-  if (!result.isError) expect(result.structuredContent).toEqual(json);
+  if (!result.isError && name === "get_video_transcript") expect(result.structuredContent).toEqual(json);
   return json;
 }
 
@@ -902,4 +913,166 @@ it("retains the previous selection on disk even if both publication and restorat
   const names = fs.readdirSync(dir).filter(name => name !== path.basename(marker));
   expect(names).toHaveLength(1);
   expect(fs.readFileSync(path.join(dir, names[0]))).toEqual(previous);
+});
+
+async function setPreset(preset: string, confirm = "y") {
+  const { setupCredentials, buildDoctorStatus } = await import("../src/cli.js");
+  const tty = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+  Object.defineProperty(process.stdin, "isTTY", { configurable: true, value: true });
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  const install = vi.fn();
+  const ask = vi.fn().mockResolvedValueOnce("p").mockResolvedValueOnce(preset)
+    .mockResolvedValueOnce(confirm).mockResolvedValue("q");
+  try {
+    await setupCredentials(undefined, install, ask, { asr: true });
+    expect(install).not.toHaveBeenCalled();
+    expect(log.mock.calls.flat().join(" ")).toContain("按需转录");
+    return buildDoctorStatus().asr.preset ?? "on-demand";
+  } finally {
+    if (tty) Object.defineProperty(process.stdin, "isTTY", tty);
+    else Reflect.deleteProperty(process.stdin, "isTTY");
+    log.mockRestore();
+  }
+}
+
+const human = { lan: "zh-Hans", subtitle_url: "track-A" };
+const alternate = { lan: "zh", subtitle_url: "track-B" };
+const eligible = { body: [{ from: 1, to: 2, content: "字幕内容" }] };
+
+it("requires explicit opt-in through setup and respects refusal even with a cached ASR track", async () => {
+  const { deriveAsrPaths, writeAsrState } = await import("../src/asr/state.js");
+  const { getVideoSubtitle } = await import("../src/bilibili/client.js");
+  writeAsrState(deriveAsrPaths().stateFile, "tiny");
+  expect(await setPreset("smart", "n")).toBe("on-demand");
+  expect(await transcript({})).toMatchObject({ code: "SUBTITLE_UNAVAILABLE" });
+  expect(await setPreset("smart")).toBe("smart");
+  expect(playback).not.toHaveBeenCalled();
+  expect(await transcript({})).toMatchObject({ data_source: "asr" });
+  expect(await transcript({ fallback_to_asr: false })).toMatchObject({ code: "SUBTITLE_UNAVAILABLE" });
+  expect(await transcript({ fallback_to_asr: false, fallback_to_description: true })).toMatchObject({ data_source: "description" });
+  expect(await transcript({ fallback_to_asr: false, fallback_to_description: true, query: "API" })).toMatchObject({ code: "SUBTITLE_UNAVAILABLE" });
+  expect(await setPreset("local-first")).toBe("local-first");
+  vi.mocked(getVideoSubtitle).mockClear();
+  expect(await transcript({})).toMatchObject({ data_source: "asr" });
+  expect(await transcript({ force_asr: true, fallback_to_asr: false })).toMatchObject({ data_source: "asr" });
+  expect(getVideoSubtitle).not.toHaveBeenCalled();
+  expect(await transcript({ fallback_to_asr: false })).toMatchObject({ code: "SUBTITLE_UNAVAILABLE" });
+  expect(await transcript({}, undefined, "get_video_info")).toMatchObject({ data_source: "description" });
+  expect(await setPreset("on-demand")).toBe("on-demand");
+  expect(await transcript({})).toMatchObject({ code: "SUBTITLE_UNAVAILABLE" });
+  expect(child).toHaveBeenCalledOnce();
+});
+
+it("rechecks Smart subtitles before an ASR cache hit and never expands uncertainty or empty matches", async () => {
+  const { deriveAsrPaths, writeAsrState } = await import("../src/asr/state.js");
+  writeAsrState(deriveAsrPaths().stateFile, "base");
+  expect(await setPreset("smart")).toBe("smart");
+  expect(await transcript({ force_asr: true })).toMatchObject({ data_source: "asr" });
+  upstream.tracks = [human, alternate];
+  upstream.content.mockResolvedValueOnce({ body: [] }).mockResolvedValue(eligible);
+  expect(await transcript({ query: "absent" })).toMatchObject({
+    data_source: "subtitle", total_matches: 0, verification: { status: "uncertain", tracks_checked: 2 },
+  });
+  expect(await transcript({})).toMatchObject({ data_source: "subtitle", transcript: "字幕内容" });
+  expect(upstream.content).toHaveBeenCalledTimes(2);
+  expect(await setPreset("local-first")).toBe("local-first");
+  expect(await transcript({ force_asr: false })).toMatchObject({ data_source: "subtitle" });
+  expect(await transcript({ fallback_to_asr: true })).toMatchObject({ data_source: "subtitle" });
+  expect(await transcript({})).toMatchObject({ data_source: "asr" });
+  expect(playback).toHaveBeenCalledOnce();
+});
+
+it("uses Smart only after the last eligible track and never for HTTP or login errors", async () => {
+  const { deriveAsrPaths, writeAsrState } = await import("../src/asr/state.js");
+  writeAsrState(deriveAsrPaths().stateFile);
+  expect(await setPreset("smart")).toBe("smart");
+  upstream.loggedIn = false;
+  expect(await transcript({})).toMatchObject({ code: "COOKIE_EXPIRED" });
+  upstream.loggedIn = true;
+  upstream.tracks = [human, alternate, { lan: "ai-zh", subtitle_url: "ai" }];
+  upstream.content.mockRejectedValueOnce(new Error("fixture unavailable"));
+  expect((await transcript({})).error).toBe(true);
+  expect(playback).not.toHaveBeenCalled();
+  upstream.content.mockResolvedValue({ body: [] });
+  expect(await transcript({ exclude_ai_subtitles: true })).toMatchObject({ data_source: "asr" });
+  expect(upstream.content.mock.calls.map(([url]) => url)).toEqual(["track-A", "track-A", "track-B"]);
+  expect(playback).toHaveBeenCalledOnce();
+});
+
+it("blocks excess automatic work before migration, audio or temp files and retains hard caps for force", async () => {
+  const { deriveAsrPaths, writeAsrState, ASR_CUDA_EXECUTION_PROFILE } = await import("../src/asr/state.js");
+  const { verifyInstalledDeviceReadiness } = await import("../src/asr/installer.js");
+  const { stateFile } = deriveAsrPaths();
+  fs.rmSync(stateFile, { force: true });
+  upstream.duration = 121;
+  expect(await setPreset("local-first")).toBe("local-first");
+  expect(await transcript({})).toMatchObject({ code: "ASR_NOT_READY" });
+  writeAsrState(stateFile, "small", { executionProfile: ASR_CUDA_EXECUTION_PROFILE, profile: "mandarin" });
+  const over = await transcript({});
+  expect(over).toMatchObject({ code: "ASR_BUDGET_EXCEEDED", user_action_required: true });
+  for (const hint of ["force_asr", "start_seconds", "get_video_info"]) expect(over.next_steps_zh.join(" ")).toContain(hint);
+  expect(playback).not.toHaveBeenCalled();
+  expect(verifyInstalledDeviceReadiness).not.toHaveBeenCalled();
+  expect(child).not.toHaveBeenCalled();
+  upstream.duration = 7201;
+  expect(await transcript({ force_asr: true })).toMatchObject({ code: "ASR_LIMIT_EXCEEDED" });
+  upstream.duration = 121;
+  expect(await transcript({ fallback_to_asr: true })).toMatchObject({ data_source: "asr" });
+  expect(playback).toHaveBeenCalledOnce();
+});
+
+it("cancels Smart recognition if authorization is withdrawn during download", async () => {
+  const { deriveAsrPaths, writeAsrState } = await import("../src/asr/state.js");
+  const { savePreset } = await import("../src/asr/selection.js");
+  writeAsrState(deriveAsrPaths().stateFile, "small");
+  savePreset("smart");
+  media.mockImplementationOnce(async () => {
+    savePreset("on-demand");
+    return new Response(new Uint8Array([1, 2]), { headers: { "Content-Type": "audio/mp4" } });
+  });
+  expect((await transcript({})).error).toBe(true);
+  expect(media).toHaveBeenCalledOnce();
+  expect(child).not.toHaveBeenCalled();
+});
+
+it("uses the larger playback duration before downloading and records only successful, shared work", async () => {
+  const { deriveAsrPaths, writeAsrState, ASR_CUDA_EXECUTION_PROFILE } = await import("../src/asr/state.js");
+  const { RecognitionBudget } = await import("../src/asr/policy.js");
+  const record = vi.spyOn(RecognitionBudget.prototype, "record");
+  try {
+    writeAsrState(deriveAsrPaths().stateFile, "small", { profile: "mandarin", executionProfile: ASR_CUDA_EXECUTION_PROFILE });
+    expect(await setPreset("smart")).toBe("smart");
+    upstream.duration = 120;
+    playback.mockResolvedValueOnce({ durationSeconds: 121, candidates: [{ url: "https://example.bilivideo.com/audio.m4s" }] });
+    expect(await transcript({})).toMatchObject({ code: "ASR_BUDGET_EXCEEDED" });
+    expect(media).not.toHaveBeenCalled();
+    expect(record).not.toHaveBeenCalled();
+    const pair = await Promise.all([transcript({}), transcript({})]);
+    expect(pair.map(item => item.data_source)).toEqual(["asr", "asr"]);
+    expect((await transcript({})).data_source).toBe("asr");
+    expect(child).toHaveBeenCalledOnce();
+    expect(record).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/^[0-9a-f]{64}$/), 120, expect.any(Number));
+  } finally {
+    record.mockRestore();
+  }
+});
+
+it("never lets an automatic waiter keep an uncapped explicit job alive", async () => {
+  const { deriveAsrPaths, writeAsrState } = await import("../src/asr/state.js");
+  const { getVideoSubtitle } = await import("../src/bilibili/client.js");
+  writeAsrState(deriveAsrPaths().stateFile, "base");
+  upstream.duration = 300;
+  expect(await setPreset("smart")).toBe("smart");
+  command = "setTimeout(() => process.stdout.write(" + JSON.stringify(success) + "), 700)";
+  const controller = new AbortController();
+  const explicit = transcript({ force_asr: true }, controller.signal);
+  await vi.waitFor(() => expect(child).toHaveBeenCalledOnce());
+  const automatic = transcript({});
+  await vi.waitFor(() => expect(getVideoSubtitle).toHaveBeenCalledOnce());
+  controller.abort();
+  await explicit;
+  expect(await automatic).toMatchObject({ code: "ASR_BUSY" });
+  await vi.waitFor(() => expect(fs.existsSync(launched[0])).toBe(false));
+  expect(child.mock.results[0].value.killed).toBe(true);
+  expect(child).toHaveBeenCalledOnce();
 });

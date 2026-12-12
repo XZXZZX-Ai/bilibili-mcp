@@ -138,6 +138,22 @@ Local transcription initiated under a standing user preference when a transcript
 request meets the user's conditions. Installing a model grants no such permission.
 _Avoid_: Automatic installation, implicit consent
 
+**On Demand**:
+The default preference. Only an explicit transcription request authorizes
+recognition. Installing a provider leaves this choice unchanged.
+
+**Smart**:
+An opt-in preference to use eligible subtitles first. Only confirmed
+absence of usable subtitles permits Automatic ASR within budget.
+
+**Local Transcription First**:
+An opt-in preference to begin with budgeted Automatic ASR even when
+eligible subtitles exist. An explicit refusal still takes precedence.
+
+**Automatic ASR Budget**:
+The most recognition work a transcript request may initiate under a
+standing preference. An explicit request still respects resource limits.
+
 **Standard Verification**:
 Checks of subtitle content and video metadata that do not require audio.
 Passing these checks does not establish agreement with the spoken words.

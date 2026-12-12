@@ -249,6 +249,18 @@ export function buildStructuredErrorPayload(
         stepsEn: ["Inspect `doctor --json`, then retry without changing the model inside MCP."],
         stepsZh: ["请检查 `doctor --json`，不要在 MCP 调用中切换模型，然后重试。"],
       },
+      ASR_BUDGET_EXCEEDED: {
+        en: "The automatic local ASR budget is 120 seconds of recognition.",
+        zh: "本次自动转录超出预算。自动识别最多运行 120 秒，缺少测速记录时最多处理 120 秒音频。",
+        stepsEn: [
+          "Ask the user before retrying with force_asr: true. Hard limits still apply.",
+          "Request a shorter start_seconds / end_seconds interval with a compatible model, or use get_video_info for subtitles or description.",
+        ],
+        stepsZh: [
+          "请先征得用户明确同意，再用 force_asr: true 重试。资源硬上限仍生效。",
+          "可用 start_seconds 和 end_seconds 缩短识别区间，或用 get_video_info 只读字幕或简介。",
+        ],
+      },
       ASR_TIMING_UNSUPPORTED: {
         en: "This provider cannot locate speech precisely.",
         zh: "当前转录方式无法定位到具体语句。",
@@ -272,7 +284,8 @@ export function buildStructuredErrorPayload(
       code: error.code,
       category: fakeIpDns ? "network" : "runtime",
       retryable: fakeIpDns ? false : error.retryable,
-      user_action_required: fakeIpDns || error.code === "ASR_TIMING_UNSUPPORTED" || error.code === "ASR_NOT_READY" || error.code === "ASR_LIMIT_EXCEEDED",
+      user_action_required: fakeIpDns || error.code === "ASR_TIMING_UNSUPPORTED" || error.code === "ASR_NOT_READY" ||
+        error.code === "ASR_LIMIT_EXCEEDED" || error.code === "ASR_BUDGET_EXCEEDED",
       next_steps_en: selected.stepsEn,
       next_steps_zh: selected.stepsZh,
     });

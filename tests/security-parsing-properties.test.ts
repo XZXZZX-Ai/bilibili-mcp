@@ -1,3 +1,4 @@
+import "./fixtures/on-demand.js";
 import fc from "fast-check";
 import { afterEach, expect, it, vi } from "vitest";
 import { MAX_ASR_STDOUT_BYTES, parseAsrNdjson } from "../src/asr/transcription.js";

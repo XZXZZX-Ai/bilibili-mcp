@@ -1,9 +1,6 @@
+import "./on-demand.js";
 import { vi } from "vitest";
 
-vi.mock("../../src/asr/selection.js", async (original) => ({
-  ...await original<typeof import("../../src/asr/selection.js")>(),
-  readSelection: vi.fn(),
-}));
 vi.mock("../../src/asr/management.js", async (original) => ({
   ...await original<typeof import("../../src/asr/management.js")>(),
   discoverModels: vi.fn(async () => []),

@@ -3,6 +3,8 @@ import { CREDENTIAL_EXPIRED_RECOVERY_EN } from "../utils/credential-guidance.js"
 import { getVideoSubtitle, getSubtitleContent, checkLoginStatus, matchPartIdentity, resolvePartCid } from "./client.js";
 import type { AsrProgressObserver } from "../asr/progress.js";
 import { providerIdentity, readAsrProvider } from "../asr/provider.js";
+import { readPreset } from "../asr/selection.js";
+import { recognitionPlan } from "../asr/policy.js";
 import { transcribeVideoPart } from "../asr/transcription.js";
 import { extractBVId } from "../utils/bvid.js";
 import { cacheManager } from "../utils/cache.js";
@@ -399,6 +401,9 @@ export async function getVideoTranscriptData(
   const bvid = extractBVId(bvidOrUrl);
   const wantsTimedOutput = includeTimestamps || startSeconds !== undefined || endSeconds !== undefined;
   const wantsSearch = searchOptions !== undefined;
+  const preset = readPreset();
+  const plan = recognitionPlan(preset, fallbackToAsr, forceAsr);
+  const automatic = preset !== "on-demand" && (plan === "smart" || plan === "local-first") ? preset : undefined;
   const scope = credentialManager.getCredentialScope();
   const part = await readPart(scope, bvid, bvidOrUrl, page, signal);
   ensureCredentialScope(scope);
@@ -501,9 +506,9 @@ export async function getVideoTranscriptData(
 
   const key = subtitleKey(scope, bvid, cid, preferredLang, excludeAiSubtitles);
   const recognitionKey = (identity: string) => JSON.stringify([key, "asr", identity]);
-  let reason = "ASR was explicitly requested with force_asr: true";
-  if (!forceAsr) {
-    if (fallbackToAsr) {
+  let reason = plan === "force" ? "ASR was explicitly requested with force_asr: true" : "Local transcription first";
+  if (plan !== "force" && plan !== "local-first") {
+    if (plan === "fallback" && preset === "on-demand") {
       const cached = sessionTranscriptCache.get(key)
         ?? sessionTranscriptCache.get(recognitionKey(providerIdentity(readAsrProvider())));
       if (cached && (!(wantsTimedOutput || wantsSearch) ||
@@ -520,9 +525,10 @@ export async function getVideoTranscriptData(
     }
     reason = resolved.reason;
     verification = resolved.verification;
-    if (!fallbackToAsr) return buildDescriptionFallback(reason);
+    if (plan === "on-demand") return buildDescriptionFallback(reason);
   }
 
+  if (automatic && readPreset() !== automatic) throw createAbortError();
   const provider = readAsrProvider();
   const asrKey = recognitionKey(providerIdentity(provider));
   const full = sessionTranscriptCache.get(asrKey);
@@ -543,7 +549,7 @@ export async function getVideoTranscriptData(
       }
       const asr = await transcribeVideoPart(
         { bvid, cid, durationSeconds },
-        { provider, onMigrated: (identity) => rekey(recognitionKey(identity)) },
+        { provider, automatic, onMigrated: (identity) => rekey(recognitionKey(identity)) },
         sharedSignal, report,
       );
       if (!asr) {
@@ -553,6 +559,7 @@ export async function getVideoTranscriptData(
     },
     signal,
     onProgress,
+    automatic,
   );
   ensureCredentialScope(scope);
   if (resolved.kind === "absent") {

@@ -38,7 +38,9 @@ import {
   type AsrModelKey,
   type AsrModelSpec,
 } from "./asr/state.js";
-import { manageAsr, recommendAsr, reuseModel } from "./cli-asr.js";
+import { choosePreset, manageAsr, recommendAsr, reuseModel } from "./cli-asr.js";
+import { readPreset } from "./asr/selection.js";
+import type { AsrPreset } from "./asr/policy.js";
 import { activeAsrSummary } from "./asr/provider.js";
 import { runAsrInstallation, runAsrPreflight, supportsMandarin, type InstallResult } from "./asr/installer.js";
 
@@ -355,7 +357,7 @@ export interface DoctorStatus {
     loadable: boolean;
     shadowed_sources: ("env" | "global_config")[];
   };
-  asr: LocalAsrSummary;
+  asr: LocalAsrSummary & { preset?: AsrPreset };
   status: "locally_ready" | "needs_credentials";
   next_steps: string[];
 }
@@ -370,6 +372,7 @@ export function buildDoctorStatus(
   const loadable = creds !== null;
   const isReady = configured && loadable;
   const shadowedSources = credentialManager.getShadowedSources();
+  const preset = readPreset(asrPaths);
 
   return {
     package_name: "@xzxzzx/bilibili-mcp",
@@ -385,7 +388,7 @@ export function buildDoctorStatus(
       loadable,
       shadowed_sources: shadowedSources,
     },
-    asr: activeAsrSummary(readAsrStateFn, asrPaths),
+    asr: { ...activeAsrSummary(readAsrStateFn, asrPaths), ...(preset !== "on-demand" && { preset }) },
     status: isReady ? "locally_ready" : "needs_credentials",
     next_steps: isReady
       ? []
@@ -677,7 +680,7 @@ export async function setupCredentials(
   }
 
   if (supportsMandarin) console.log("  zh. small 中文分段，Windows x64，默认 CPU，独立 Python 约 22 MB，另需运行库和模型。");
-  console.log("  a. 高级设置 · m. 管理模型、导入或测试 · q. 退出");
+  console.log(`  p. 转录模式（当前 ${readPreset()}，默认按需转录）· a. 高级设置 · m. 管理模型、导入或测试 · q. 退出`);
   let profile: "mandarin" | undefined;
   let repair = false;
   let modelKey: AsrModelKey | null = null;
@@ -695,11 +698,15 @@ export async function setupCredentials(
       profile = "mandarin";
       break;
     }
-    if (choice === "m" || (choice === "reuse" && recommendation.reuse)) {
+    if (choice === "p" || choice === "m" || (choice === "reuse" && recommendation.reuse)) {
       const controller = new AbortController();
       const cancel = () => controller.abort();
       process.once("SIGINT", cancel);
       try {
+        if (choice === "p") {
+          await choosePreset(askMenu);
+          return;
+        }
         if (choice === "reuse" && recommendation.reuse) {
           await reuseModel(recommendation.reuse, askMenu, controller.signal);
           return;

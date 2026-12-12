@@ -122,12 +122,14 @@ export class SessionTranscriptCache {
     load: LoadTrack,
     signal?: AbortSignal,
     onProgress?: AsrProgressObserver,
+    automatic?: "smart" | "local-first",
   ): Promise<TranscriptResolution> {
     throwIfAborted(signal);
     const cached = this.get(key);
     if (cached) return Promise.resolve({ kind: "track", track: cached });
 
-    const flight = this.flights.get(key) ?? this.startFlight(key, scope, bvid, part, load);
+    const workKey = (id: string) => automatic ? automatic + ":" + id : id;
+    const flight = this.flights.get(workKey(key)) ?? this.startFlight(key, scope, bvid, part, load, workKey);
     return new Promise((resolve, reject) => {
       const settle = (outcome: Outcome) => {
         signal?.removeEventListener("abort", onAbort);
@@ -155,16 +157,18 @@ export class SessionTranscriptCache {
     bvid: string,
     part: ResolvedPart,
     load: LoadTrack,
+    workKey: (key: string) => string,
   ): Flight {
-    const flight: Flight = { key, controller: new AbortController(), waiters: new Set() };
-    this.flights.set(key, flight);
+    const flight: Flight = { key: workKey(key), controller: new AbortController(), waiters: new Set() };
+    this.flights.set(flight.key, flight);
     const { signal } = flight.controller;
     const rekey = (next: string) => {
       throwIfAborted(signal);
-      if (this.flights.has(next)) throw createAbortError();
+      if (this.flights.has(workKey(next))) throw createAbortError();
       this.flights.delete(flight.key);
-      flight.key = next;
-      this.flights.set(next, flight);
+      key = next;
+      flight.key = workKey(next);
+      this.flights.set(flight.key, flight);
     };
     const finish = (outcome: Outcome) => {
       if (this.flights.get(flight.key) !== flight) return;
@@ -181,7 +185,7 @@ export class SessionTranscriptCache {
       }, rekey);
       throwIfAborted(signal);
       if (credentialManager.getCredentialScope() !== scope) throw createAbortError();
-      if (result.kind === "track") this.store(flight.key, { scope, bvid, part, track: result.track });
+      if (result.kind === "track") this.store(key, { scope, bvid, part, track: result.track });
       return result;
     }).then((result) => finish({ result }), (error: unknown) => finish({ error }));
     return flight;

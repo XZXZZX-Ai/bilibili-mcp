@@ -39,7 +39,8 @@ import {
   type AsrFailureCategory,
   type AsrState,
 } from "./state.js";
-import { verifyNano, verifyWeights, type NanoEnvironment } from "./selection.js";
+import { readPreset, verifyNano, verifyWeights, type NanoEnvironment } from "./selection.js";
+import { AUTOMATIC_RECOGNITION_MS, RecognitionBudget } from "./policy.js";
 import { serviceKey } from "./service-config.js";
 import { transcribeService } from "./service.js";
 import { MANDARIN_SCRIPT } from "./whisper.js";
@@ -150,6 +151,7 @@ type FetchFn = (
 
 export interface AsrTranscriptionDependencies {
   provider?: AsrProvider;
+  automatic?: "smart" | "local-first";
   onMigrated?: (identity: string) => void;
   getPlayback?: (
     bvid: string,
@@ -180,6 +182,7 @@ export interface AsrTranscriptionDependencies {
 }
 
 let activeTranscriptions = 0;
+const budget = new RecognitionBudget();
 
 export function buildAsrRuntimeEnv(
   source: Record<string, string | undefined>,
@@ -988,6 +991,7 @@ export async function transcribeVideoPart(
   let tempDir: string | undefined;
   type Recognition = AsrTranscriptionResult & { asr: AsrProvenance };
   let result: Recognition;
+  let measured: { identity: string; audioSeconds: number; elapsedMs: number } | undefined;
 
   try {
     assertDuration(request.durationSeconds);
@@ -995,6 +999,15 @@ export async function transcribeVideoPart(
     const readProvider = () => readAsrProvider(dependencies.getPaths?.(), dependencies.getState);
     const provider = dependencies.provider ?? readProvider();
     const identity = providerIdentity(provider);
+    const { automatic } = dependencies;
+    const timeoutMs = automatic ? AUTOMATIC_RECOGNITION_MS : undefined;
+    const checkPermission = (seconds = request.durationSeconds) => {
+      if (!automatic) return;
+      if (readPreset() !== automatic) throw createAbortError();
+      if (!budget.permits(identity, seconds)) {
+        throw new AsrError("ASR_BUDGET_EXCEEDED", "Automatic recognition exceeds the local budget.");
+      }
+    };
     let migrated: string | undefined;
     let verifyExternal: (() => Promise<boolean>) | undefined;
     let recognize: (file: string) => Promise<Recognition>;
@@ -1003,7 +1016,7 @@ export async function transcribeVideoPart(
       recognize = async (file) => {
         if (serviceKey(provider) !== key) throw new AsrError("ASR_NOT_READY", "Service credential changed.");
         onProgress?.({ stage: "transcribing", segmentCount: 0, endSeconds: 0, durationSeconds: request.durationSeconds });
-        return transcribeService(provider, file, request.durationSeconds, { signal });
+        return transcribeService(provider, file, request.durationSeconds, { signal, timeoutMs });
       };
     } else if (provider.kind === "funasr") {
       verifyExternal = () => verifyNano(provider, signal);
@@ -1012,7 +1025,7 @@ export async function transcribeVideoPart(
         device: provider.device, timing: "fixed_window", window_seconds: 30,
       };
       recognize = async (file) => ({
-        ...await runNano(provider, file, { signal, onProgress, durationSeconds: request.durationSeconds }), asr,
+        ...await runNano(provider, file, { signal, timeoutMs, onProgress, durationSeconds: request.durationSeconds }), asr,
       });
     } else {
       const { paths, state } = provider;
@@ -1036,6 +1049,7 @@ export async function transcribeVideoPart(
         state.deviceReadiness === "migration_pending" &&
         state.migrationStatus === "pending"
       ) {
+        checkPermission();
         executionProfile = await migrateLegacyState(paths, state, signal);
         throwIfAborted(signal);
         migrated = providerIdentity(provider, executionProfile);
@@ -1060,7 +1074,7 @@ export async function transcribeVideoPart(
         ...await (dependencies.runRuntime
           ? dependencies.runRuntime(venvPythonExe(paths.venv), paths.model, file, profile, signal)
           : runManagedAsrRuntime(venvPythonExe(paths.venv), paths.model, file, {
-              executionProfile: profile, profile: state.profile, signal, durationSeconds: request.durationSeconds, onProgress,
+              executionProfile: profile, profile: state.profile, signal, timeoutMs, durationSeconds: request.durationSeconds, onProgress,
             })),
         asr,
       });
@@ -1072,10 +1086,12 @@ export async function transcribeVideoPart(
       }
     };
     await checkAssets();
+    checkPermission();
     const playback = await getPlayback(request.bvid, request.cid, signal);
     throwIfAborted(signal);
     if (playback.durationSeconds !== undefined) {
       assertDuration(playback.durationSeconds);
+      checkPermission(Math.max(request.durationSeconds, playback.durationSeconds));
     }
     if (playback.candidates.length === 0) {
       return null;
@@ -1084,6 +1100,7 @@ export async function transcribeVideoPart(
     tempDir = await createTempDir(ASR_TEMP_PREFIX);
     throwIfAborted(signal);
     const audioPath = path.join(tempDir, "audio.m4a");
+    checkPermission();
     onProgress?.({ stage: "download", receivedBytes: 0 });
     await downloadAudio(playback.candidates, audioPath, signal);
     throwIfAborted(signal);
@@ -1093,7 +1110,22 @@ export async function transcribeVideoPart(
     if (current !== identity && current !== migrated) {
       throw new AsrError("ASR_NOT_READY", "Local ASR selection changed during download. Retry with the current provider.");
     }
-    result = await recognize(audioPath);
+    checkPermission();
+    const started = performance.now();
+    try {
+      result = await recognize(audioPath);
+    } catch (error) {
+      if (automatic && error instanceof AsrError && error.code === "ASR_TRANSCRIPTION_TIMEOUT") {
+        throw new AsrError("ASR_BUDGET_EXCEEDED", "Automatic recognition reached its time limit.");
+      }
+      throw error;
+    }
+    if (result.segments.length || result.text) {
+      measured = {
+        identity: migrated ?? identity, elapsedMs: performance.now() - started,
+        audioSeconds: Math.min(request.durationSeconds, playback.durationSeconds ?? request.durationSeconds),
+      };
+    }
   } finally {
     try {
       if (tempDir !== undefined) {
@@ -1103,6 +1135,8 @@ export async function transcribeVideoPart(
       activeTranscriptions -= 1;
     }
   }
+  throwIfAborted(signal);
+  if (measured) budget.record(measured.identity, measured.audioSeconds, measured.elapsedMs);
   onProgress?.({ stage: "complete" });
   return result;
 }

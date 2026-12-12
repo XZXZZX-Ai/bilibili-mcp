@@ -1,3 +1,4 @@
+import "./fixtures/on-demand.js";
 import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 

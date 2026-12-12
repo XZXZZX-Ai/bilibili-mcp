@@ -15,6 +15,7 @@ vi.mock("../src/asr/state.js", async (original) => ({
 vi.mock("../src/asr/selection.js", async (original) => ({
   ...await original<typeof import("../src/asr/selection.js")>(),
   readSelection: vi.fn(),
+  readPreset: () => "on-demand",
   hasRuntime: vi.fn(() => true),
   saveSelection: vi.fn(),
 }));

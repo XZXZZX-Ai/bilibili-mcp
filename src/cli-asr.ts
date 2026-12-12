@@ -2,8 +2,25 @@ import os from "node:os";
 import { AsrReadinessError, detectedNvidia, runAsrPreflight, supportsMandarin } from "./asr/installer.js";
 import { connectService, connectNano, discoverModels, importModel, removeManagedModel, testProvider, unlinkProvider } from "./asr/management.js";
 import { activeAsrSummary } from "./asr/provider.js";
-import { hasRuntime } from "./asr/selection.js";
+import { hasRuntime, readPreset, savePreset } from "./asr/selection.js";
 import { deriveAsrPaths, readAsrState, type AsrDevicePreference, type AsrModelKey, type LocalAsrSummary } from "./asr/state.js";
+
+export async function choosePreset(ask: (question: string) => Promise<string>) {
+  console.log(`当前模式 ${readPreset()}，只影响 get_video_transcript。设置会保留到下一次更改。`);
+  console.log("on-demand 按需转录（默认），仅在请求明确授权时识别。");
+  console.log("smart 智能获取（推荐），先读字幕，仅在确认没有可用字幕时自动转录。");
+  console.log("local-first 本地转录优先，有字幕也会先尝试本地识别。");
+  const choice = (await ask("输入模式名称，回车保持不变 > ")).trim().toLowerCase();
+  if (!choice) return;
+  if (choice !== "on-demand" && choice !== "smart" && choice !== "local-first") throw new Error("未知模式。");
+  if (choice !== "on-demand") {
+    console.log("自动转录可能下载整段音频，交给当前或以后切换的本机模型或可信本机服务。");
+    console.log("识别预算 120 秒，没有足够测速记录时，最多处理 120 秒音频。不会自动安装。");
+    if ((await ask("确认开启自动转录请输入 y > ")).trim().toLowerCase() !== "y") return;
+  }
+  savePreset(choice);
+  console.log(`已保存本机转录模式 ${choice}。`);
+}
 
 interface Reuse {
   device: AsrDevicePreference;
