@@ -559,6 +559,8 @@ describe("structured MCP error categories", () => {
     ["ASR_NOT_READY", false, true],
     ["ASR_AUDIO_UNAVAILABLE", true, false],
     ["ASR_LIMIT_EXCEEDED", false, true],
+    ["ASR_RANGE_UNSUPPORTED", false, true],
+    ["ASR_BUDGET_EXCEEDED", false, true],
     ["ASR_BUSY", true, false],
     ["ASR_TRANSCRIPTION_TIMEOUT", true, false],
     ["ASR_TRANSCRIPTION_FAILED", true, false],

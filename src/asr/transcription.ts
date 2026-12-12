@@ -43,7 +43,7 @@ import { readPreset, verifyNano, verifyWeights, type NanoEnvironment } from "./s
 import { AUTOMATIC_RECOGNITION_MS, RecognitionBudget } from "./policy.js";
 import { serviceKey } from "./service-config.js";
 import { transcribeService } from "./service.js";
-import { MANDARIN_SCRIPT } from "./whisper.js";
+import { recognitionWindow, WHISPER_SAMPLE_RATE, WINDOWED_WHISPER_SCRIPT, type RecognitionRange } from "./whisper.js";
 import { NANO_SCRIPT } from "./nano.js";
 import { providerIdentity, readAsrProvider, type AsrProvenance, type AsrProvider } from "./provider.js";
 import { ASR_PROGRESS_INTERVAL_MS, type AsrProgressObserver } from "./progress.js";
@@ -133,6 +133,7 @@ const PYTHON_SCRIPT = [
 ].join("\n");
 
 export interface AsrTranscriptionResult {
+  processedSeconds?: number;
   text?: string;
   language?: string;
   segments: SubtitleBodyItem[];
@@ -142,6 +143,7 @@ export interface AsrTranscriptionRequest {
   bvid: string;
   cid: number;
   durationSeconds: number;
+  range?: RecognitionRange;
 }
 
 type FetchFn = (
@@ -173,6 +175,7 @@ export interface AsrTranscriptionDependencies {
     audioPath: string,
     executionProfile: AsrExecutionProfile,
     signal?: AbortSignal,
+    range?: RecognitionRange,
   ) => Promise<AsrTranscriptionResult>;
   migrateLegacyState?: (
     paths: AsrPaths,
@@ -489,7 +492,9 @@ function hasExactKeys(
     actual.every((key, index) => key === [...expected].sort()[index]);
 }
 
-export function parseAsrNdjson(output: string): AsrTranscriptionResult {
+type RecognitionWindow = ReturnType<typeof recognitionWindow>;
+
+export function parseAsrNdjson(output: string, window?: RecognitionWindow): AsrTranscriptionResult {
   if (Buffer.byteLength(output, "utf8") > MAX_ASR_STDOUT_BYTES) {
     throw new AsrError("ASR_OUTPUT_INVALID", "Managed ASR output exceeded its limit.");
   }
@@ -534,13 +539,27 @@ export function parseAsrNdjson(output: string): AsrTranscriptionResult {
 
   const done = records.at(-1)!;
   if (
-    !hasExactKeys(done, ["type", "count"]) ||
+    !hasExactKeys(done, window ? ["type", "count", "samples"] : ["type", "count"]) ||
     done.type !== "done" ||
     typeof done.count !== "number" ||
     !Number.isInteger(done.count) ||
     done.count < 0
   ) {
     throw new AsrError("ASR_OUTPUT_INVALID", "Managed ASR completion record was invalid.");
+  }
+
+  let processedSeconds: number | undefined;
+  let decodedEnd = Infinity;
+  if (window) {
+    const { samples } = done;
+    if (typeof samples !== "number" || !Number.isInteger(samples) || samples < 0 || samples > window.limit - window.first) {
+      throw new AsrError("ASR_OUTPUT_INVALID", "Managed ASR sample count was invalid.");
+    }
+    if (!samples || window.first + samples < window.required) {
+      throw new AsrError("ASR_AUDIO_UNAVAILABLE", "Decoded audio ended before the requested interval.");
+    }
+    processedSeconds = samples / WHISPER_SAMPLE_RATE;
+    decodedEnd = (window.first + samples) / WHISPER_SAMPLE_RATE;
   }
 
   const segmentRecords = records.slice(1, -1);
@@ -557,10 +576,11 @@ export function parseAsrNdjson(output: string): AsrTranscriptionResult {
       record.type !== "segment" ||
       typeof record.start !== "number" ||
       !Number.isFinite(record.start) ||
-      record.start < 0 ||
+      record.start < (window?.offsetSeconds ?? 0) ||
       typeof record.end !== "number" ||
       !Number.isFinite(record.end) ||
       record.end < record.start ||
+      record.end > decodedEnd ||
       record.start < previousStart ||
       typeof record.text !== "string" ||
       record.text.length === 0 ||
@@ -582,6 +602,7 @@ export function parseAsrNdjson(output: string): AsrTranscriptionResult {
 
   return {
     language: typeof meta.language === "string" ? meta.language : undefined,
+    ...(processedSeconds !== undefined && { processedSeconds }),
     segments,
   };
 }
@@ -601,6 +622,7 @@ function killManagedRuntimeTree(child: ReturnType<typeof spawn>): void {
 function observeRuntimeProgress(
   onProgress: AsrProgressObserver,
   durationSeconds: number | undefined,
+  offsetSeconds = 0,
 ) {
   const startedAt = Date.now();
   const heartbeat = () => onProgress({ stage: "model_load", elapsedMs: Date.now() - startedAt });
@@ -631,7 +653,7 @@ function observeRuntimeProgress(
         typeof record.end === "number" && Number.isFinite(record.end) && record.end >= 0
       ) {
         segmentCount += 1;
-        onProgress({ stage: "transcribing", segmentCount, endSeconds: record.end, durationSeconds });
+        onProgress({ stage: "transcribing", segmentCount, endSeconds: Math.max(0, record.end - offsetSeconds), durationSeconds });
       }
     }
   };
@@ -644,6 +666,7 @@ interface RuntimeOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
   durationSeconds?: number;
+  window?: RecognitionWindow;
   onProgress?: AsrProgressObserver;
 }
 
@@ -651,7 +674,7 @@ export async function runManagedAsrRuntime(
   pythonExecutable: string,
   modelPath: string,
   audioPath: string,
-  options: RuntimeOptions & { executionProfile: AsrExecutionProfile; profile?: "mandarin" },
+  options: RuntimeOptions & { executionProfile: AsrExecutionProfile; profile?: "mandarin"; range?: RecognitionRange },
 ): Promise<AsrTranscriptionResult> {
   const executionProfile = resolveExecutionProfile(
     options.executionProfile.device,
@@ -660,10 +683,12 @@ export async function runManagedAsrRuntime(
   if (executionProfile === undefined) {
     throw new AsrError("ASR_NOT_READY", "The ASR execution profile is not allowlisted.");
   }
+  const window = options.range && recognitionWindow(options.range, options.durationSeconds ?? 0);
   return runPython(pythonExecutable, [
-    "-I", "-c", options.profile === "mandarin" ? PYTHON_LIMITS + MANDARIN_SCRIPT : PYTHON_SCRIPT,
+    "-I", "-c", options.profile || window ? PYTHON_LIMITS + WINDOWED_WHISPER_SCRIPT : PYTHON_SCRIPT,
     modelPath, audioPath, executionProfile.device, executionProfile.computeType,
-  ], options);
+    ...(window ? [String(window.first), String(window.limit), options.profile ?? "auto"] : []),
+  ], window ? { ...options, durationSeconds: window.seconds, window } : options);
 }
 
 export function runNano(
@@ -707,7 +732,7 @@ function runPython(
     const stdout: Buffer[] = [];
     let stdoutBytes = 0;
     const progress = options.onProgress
-      ? observeRuntimeProgress(options.onProgress, options.durationSeconds)
+      ? observeRuntimeProgress(options.onProgress, options.durationSeconds, options.window?.offsetSeconds)
       : undefined;
     let timedOut = false;
     let overflowed = false;
@@ -784,6 +809,10 @@ function runPython(
         finishReject(new AsrError("ASR_NOT_READY", "FunASR dependencies or requested device unavailable."));
         return;
       }
+      if (code === 45 && options.window) {
+        finishReject(new AsrError("ASR_AUDIO_UNAVAILABLE", "Cannot map audio timestamps to the requested interval."));
+        return;
+      }
       if (code === 43 || code === 44) {
         finishReject(new AsrError(code === 43 ? "ASR_LIMIT_EXCEEDED" : "ASR_OUTPUT_INVALID", "Invalid ASR data."));
         return;
@@ -797,7 +826,7 @@ function runPython(
         return;
       }
       try {
-        finishResolve(parseAsrNdjson(Buffer.concat(stdout).toString("utf8")));
+        finishResolve(parseAsrNdjson(Buffer.concat(stdout).toString("utf8"), options.window));
       } catch (error) {
         finishReject(error);
       }
@@ -998,10 +1027,16 @@ export async function transcribeVideoPart(
     throwIfAborted(signal);
     const readProvider = () => readAsrProvider(dependencies.getPaths?.(), dependencies.getState);
     const provider = dependencies.provider ?? readProvider();
+    const { range } = request;
+    if (range && provider.kind !== "faster-whisper") {
+      throw new AsrError("ASR_RANGE_UNSUPPORTED", "This provider cannot limit recognition to a range.");
+    }
+    const window = range && recognitionWindow(range, request.durationSeconds);
+    const workSeconds = window?.seconds ?? request.durationSeconds;
     const identity = providerIdentity(provider);
     const { automatic } = dependencies;
     const timeoutMs = automatic ? AUTOMATIC_RECOGNITION_MS : undefined;
-    const checkPermission = (seconds = request.durationSeconds) => {
+    const checkPermission = (seconds = workSeconds) => {
       if (!automatic) return;
       if (readPreset() !== automatic) throw createAbortError();
       if (!budget.permits(identity, seconds)) {
@@ -1070,14 +1105,18 @@ export async function transcribeVideoPart(
         ...(provider.ownership && { ownership: provider.ownership }),
       };
       const profile = executionProfile;
-      recognize = async (file) => ({
-        ...await (dependencies.runRuntime
-          ? dependencies.runRuntime(venvPythonExe(paths.venv), paths.model, file, profile, signal)
+      recognize = async (file) => {
+        const { processedSeconds, ...track } = await (dependencies.runRuntime
+          ? dependencies.runRuntime(venvPythonExe(paths.venv), paths.model, file, profile, signal, range)
           : runManagedAsrRuntime(venvPythonExe(paths.venv), paths.model, file, {
-              executionProfile: profile, profile: state.profile, signal, timeoutMs, durationSeconds: request.durationSeconds, onProgress,
-            })),
-        asr,
-      });
+              executionProfile: profile, profile: state.profile, signal, timeoutMs, durationSeconds: request.durationSeconds, range, onProgress,
+            }));
+        if (range) {
+          asr.coverage = range;
+          asr.processed_seconds = processedSeconds ?? workSeconds;
+        }
+        return { ...track, asr };
+      };
     }
     const checkAssets = async () => {
       if (verifyExternal && !await verifyExternal().catch(() => false)) {
@@ -1091,7 +1130,7 @@ export async function transcribeVideoPart(
     throwIfAborted(signal);
     if (playback.durationSeconds !== undefined) {
       assertDuration(playback.durationSeconds);
-      checkPermission(Math.max(request.durationSeconds, playback.durationSeconds));
+      if (!range) checkPermission(Math.max(request.durationSeconds, playback.durationSeconds));
     }
     if (playback.candidates.length === 0) {
       return null;
@@ -1123,7 +1162,8 @@ export async function transcribeVideoPart(
     if (result.segments.length || result.text) {
       measured = {
         identity: migrated ?? identity, elapsedMs: performance.now() - started,
-        audioSeconds: Math.min(request.durationSeconds, playback.durationSeconds ?? request.durationSeconds),
+        audioSeconds: result.asr.provider === "faster-whisper" && result.asr.processed_seconds !== undefined
+          ? result.asr.processed_seconds : Math.min(workSeconds, playback.durationSeconds ?? workSeconds),
       };
     }
   } finally {

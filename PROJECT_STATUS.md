@@ -63,7 +63,7 @@ A separate CPU profile spent 2,833 of 2,976 samples idle. The fixture logged abo
 
 ## Wave 3 evidence · 2026-12-12
 
-Use [the ticket index](docs/specs/wave-3-local-asr/spec.md#delivery-order) and [design](docs/specs/wave-3-local-asr/design.md). Automated checks use a disposable home and four Vitest workers. Proof files stay under `.scratch/wave-3-20261212/`. The baseline's one 5 s paste-test timeout did not reproduce alone or with four workers. No timeout was extended.
+Use [the ticket index](docs/specs/wave-3-local-asr/spec.md#delivery-order) and [design](docs/specs/wave-3-local-asr/design.md). Automated checks use a disposable home and two or four Vitest workers. Proof files stay under `.scratch/wave-3-20261212/`. The baseline's one 5 s paste-test timeout did not reproduce alone or with four workers. No timeout was extended.
 
 | Ticket | Verified result | Local checks |
 | --- | --- | --- |
@@ -77,10 +77,11 @@ Use [the ticket index](docs/specs/wave-3-local-asr/spec.md#delivery-order) and [
 | 03 | Verified Windows x64 portable installation and CPU recognition with local small artifacts. Short 18.941 s, long 82.382 s and 16/16 starts after the pause fix. Repaired deep Windows staging and provider recovery. | `t03b-113126-proof.json` 1,551 passed, 2 skipped. Fake-IP 128. Both entries 15,934 bytes. One 10 s build hook timeout during concurrent CPU work passed separately (12/12) and in this full run without a timeout increase. |
 | 07 | Setup keeps working selections, offers v1 or imported reuse, estimates space and distinguishes a GPU detected on Windows from verified acceleration. Reprobe before switching. Preserve a local backup on failed restoration. | `t07c-115143-proof.json` 1,569 passed, 2 skipped, Fake-IP 128, 12 tools, 15,934 bytes. Four prior timeouts passed in a 15-test isolated replay and in the full two-worker suite at unchanged thresholds. Real detector matched NVIDIA after scoping ProgramFiles to that probe. |
 | 09 | Opt-in Smart and local first via setup `p`. Distinct omitted vs refused flags, per-device budget with 120 s deadline, separate live jobs by permission, no cached ASR bypass in Smart. | `t09c-120614-proof.json` 1,582 passed, 2 skipped. Fake-IP 128. 15,962 bytes, 12 tools. Smart synthetic 2,000 cues, four rounds each. Range miss/hit 1,502.47/3.08 ms, search 1,492.12/3.66 ms. Requests 3/0 in both. Prior timeouts on build and three installer tests. All 236 installer and Mandarin cases passed with file timing in fresh temp, full rerun passed at original limits. Cause of the variation unconfirmed. |
+| 10 | [Whisper ranges](docs/specs/wave-3-local-asr/design.md#ticket-10--recognition-on-the-part-timeline) after full download, per-side context up to 5 s. A 300 s interval in a 7,200 s fixture reached recognition as 310 s. Two Windows CPU trials found all three synthetic starts in the requested 23 s. | `t10-122030-proof.json` 1,598 passed, 2 skipped. Fake-IP 130. Both entries 15,962 bytes, 12 tools. 286 focused tests. Reject discontinuous timestamps or missing requested audio. |
 
 ## Next Action
 
-10 bounded recognition and cache coverage next. Verify the budget against actual padded intervals. Manual checks and the Nano real-environment limitation remain open.
+11 and 12 are feasibility decisions only. Finish integrated acceptance in 13. Live checks and real Nano qualification remain open.
 
 ## Release Gate (Always Manual)
 

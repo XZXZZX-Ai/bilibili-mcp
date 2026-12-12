@@ -61,11 +61,18 @@ vi.mock("../src/asr/installer.js", async (original) => ({
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-provider-"));
 const launched: string[] = [];
 let command = "";
-const success = [
-  { type: "meta", language: "zh" },
-  { type: "segment", start: 2, end: 4, text: "中文 API" },
-  { type: "done", count: 1 },
-].map((row) => JSON.stringify(row)).join("\n") + "\n";
+type Cue = [number, number, string];
+const standard: Cue[] = [[2, 4, "中文 API"]];
+let cues = standard;
+let delay = 0;
+function output(samples?: number) {
+  return [
+    { type: "meta", language: "zh" },
+    ...cues.map(([start, end, text]) => ({ type: "segment", start, end, text })),
+    { type: "done", count: cues.length, samples },
+  ].map(item => JSON.stringify(item)).join("\n") + "\n";
+}
+const success = output();
 
 beforeAll(async () => {
   vi.stubEnv("HOME", home);
@@ -93,7 +100,9 @@ beforeAll(async () => {
   child.mockImplementation((_exe, args, options) => {
     launched.push(args[4]);
     if (args[7] !== "probe") expect(fs.statSync(args[4]).size).toBe(2);
-    return spawn(process.execPath, ["-e", command || "process.stdout.write(" + JSON.stringify(success) + ")"], options);
+    const samples = args.length === 10 ? Number(args[8]) - Number(args[7]) : undefined;
+    const write = "setTimeout(() => process.stdout.write(" + JSON.stringify(output(samples)) + "), " + delay + ")";
+    return spawn(process.execPath, ["-e", command || write], options);
   });
 });
 
@@ -107,6 +116,8 @@ afterEach(async () => {
   upstream.tracks = [];
   upstream.content.mockReset();
   command = "";
+  cues = standard;
+  delay = 0;
   expect(launched.filter((file) => fs.existsSync(path.dirname(file)))).toEqual([]);
   launched.length = 0;
   vi.clearAllMocks();
@@ -637,6 +648,11 @@ it("connects only by trusted setup, partitions services, preserves plain text an
     expect(fs.readFileSync(file, "utf8")).not.toContain(key);
     await run("doctor");
     expect(counts).toEqual([1, 0]);
+    const unsupported = await transcript({ force_asr: true, start_seconds: 2, end_seconds: 5 });
+    expect(unsupported).toMatchObject({ code: "ASR_RANGE_UNSUPPORTED", user_action_required: true });
+    expect(unsupported.next_steps_zh.join(" ")).toContain("完整");
+    expect(counts).toEqual([1, 0]);
+    expect(media).not.toHaveBeenCalled();
     const first = await transcript({ force_asr: true, query: "API", endpoint: addresses[1], api_key: key, model: "injected" });
     expect(first.asr).toMatchObject({ provider: "local_service", timing: "speech_segment", model: "local-asr" });
     expect(first.matches[0].timestamp_url).toContain("t=2");
@@ -1075,4 +1091,128 @@ it("never lets an automatic waiter keep an uncapped explicit job alive", async (
   await vi.waitFor(() => expect(fs.existsSync(launched[0])).toBe(false));
   expect(child.mock.results[0].value.killed).toBe(true);
   expect(child).toHaveBeenCalledOnce();
+});
+
+function timedFixture(segments: Cue[], wait = 0) {
+  cues = segments;
+  delay = wait;
+}
+
+it("keeps padded speech out of search context and shares only sufficient recognition coverage", async () => {
+  const { deriveAsrPaths, writeAsrState } = await import("../src/asr/state.js");
+  const { RecognitionBudget } = await import("../src/asr/policy.js");
+  const sample = vi.spyOn(RecognitionBudget.prototype, "record");
+  upstream.duration = 7200;
+  writeAsrState(deriveAsrPaths().stateFile, "small", { profile: "mandarin" });
+  const interval = { force_asr: true, start_seconds: 3600, end_seconds: 3900 };
+  try {
+    timedFixture([[3595, 3599, "pad-a"], [3598, 3600, "left"], [3603.25, 3605, "Actual API"],
+      [3900, 3902, "right"], [3902, 3904, "pad-b"]], 100);
+    const [found, fullText] = await Promise.all([
+      transcript({ ...interval, query: "api", context_segments: 2 }), transcript(interval),
+    ]);
+    expect(found.asr).toMatchObject({
+      coverage: { start_seconds: 3600, end_seconds: 3900 }, processed_seconds: 310,
+    });
+    expect(found.matches).toEqual([expect.objectContaining({
+      content: "Actual API", start_seconds: 3603.25, timestamp_url: expect.stringContaining("t=3603"),
+    })]);
+    expect(found.matches[0].context).toContain("left");
+    expect(found.matches[0].context).toContain("right");
+    expect(JSON.stringify([found, fullText])).not.toContain("pad-");
+    expect(fullText.transcript).toBe("left\nActual API\nright");
+    expect(child.mock.calls[0][1].slice(-3)).toEqual(["57520000", "62480000", "mandarin"]);
+    expect(sample).toHaveBeenCalledExactlyOnceWith(expect.any(String), 310, expect.any(Number));
+    expect(await transcript({ ...interval, start_seconds: 3602, end_seconds: 3610, query: ".*" })).toMatchObject({ total_matches: 0 });
+    expect((await transcript({ ...interval, start_seconds: 3604, end_seconds: 3604 })).transcript).toBe("Actual API");
+    expect(child).toHaveBeenCalledOnce();
+    expect(media).toHaveBeenCalledOnce();
+    expect(new Headers(media.mock.calls[0][1]?.headers).has("range")).toBe(false);
+    timedFixture([[3599, 3601, "wider"]]);
+    expect((await transcript({ ...interval, start_seconds: 3599 })).transcript).toBe("wider");
+    timedFixture([[3890, 3900, "overlap"]]);
+    expect((await transcript({ ...interval, start_seconds: 3890, end_seconds: 3920 })).transcript).toBe("overlap");
+    timedFixture([[5000, 5002, "disjoint"]]);
+    expect((await transcript({ ...interval, start_seconds: 5000, end_seconds: 5010 })).transcript).toBe("disjoint");
+    expect(child).toHaveBeenCalledTimes(4);
+    timedFixture([[3603, 3605, "whole"]]);
+    const whole = await transcript({ force_asr: true });
+    expect(whole.asr.coverage).toBeUndefined();
+    expect(whole.transcript).toBe("whole");
+    expect((await transcript(interval)).transcript).toBe("whole");
+    expect(child).toHaveBeenCalledTimes(5);
+  } finally {
+    sample.mockRestore();
+  }
+});
+
+it("charges actual padded work on an import, including one-sided ranges, with whole-Part ceilings", async () => {
+  const { importModel, unlinkProvider } = await import("../src/asr/management.js");
+  const directory = fixtureModel(path.join(home, "range-import"), "base");
+  await importModel(directory, "cpu");
+  try {
+    expect(await setPreset("local-first")).toBe("local-first");
+    upstream.duration = 7201;
+    expect(await transcript({ force_asr: true, end_seconds: 1 })).toMatchObject({ code: "ASR_LIMIT_EXCEEDED" });
+    upstream.duration = 7200;
+    expect(await transcript({ start_seconds: 100, end_seconds: 210.1 })).toMatchObject({ code: "ASR_BUDGET_EXCEEDED" });
+    expect(media).not.toHaveBeenCalled();
+    timedFixture([[101, 105, "inside"]]);
+    expect(await transcript({ start_seconds: 100, end_seconds: 210 })).toMatchObject({
+      transcript: "inside", asr: { ownership: "imported", processed_seconds: 120 },
+    });
+    expect(child.mock.calls[0][1].slice(-3)).toEqual(["1520000", "3440000", "auto"]);
+    timedFixture([[0, 1, "head"]]);
+    expect(await transcript({ end_seconds: 0 })).toMatchObject({ transcript: "head", asr: { processed_seconds: 5 } });
+    timedFixture([[7198, 7200, "tail"]]);
+    expect(await transcript({ start_seconds: 7195 })).toMatchObject({ transcript: "tail", asr: {
+      coverage: { start_seconds: 7195, end_seconds: 7200 }, processed_seconds: 10,
+    } });
+    expect((await transcript({ start_seconds: 7201 })).error).toBe(true);
+    expect(child).toHaveBeenCalledTimes(3);
+  } finally {
+    unlinkProvider();
+  }
+});
+
+it("detaches cancelled readers of identical partial work and removes audio on final abort", async () => {
+  const { deriveAsrPaths, writeAsrState } = await import("../src/asr/state.js");
+  writeAsrState(deriveAsrPaths().stateFile, "tiny");
+  const request = { force_asr: true, start_seconds: 1, end_seconds: 4 };
+  command = "setTimeout(() => process.exit(1), 3000)";
+  const one = new AbortController();
+  const two = new AbortController();
+  const first = transcript(request, one.signal);
+  const second = transcript(request, two.signal);
+  await vi.waitFor(() => expect(child).toHaveBeenCalledOnce());
+  one.abort();
+  await first;
+  expect(child.mock.results[0].value.killed).toBe(false);
+  two.abort();
+  await second;
+  await vi.waitFor(() => expect(fs.existsSync(launched[0])).toBe(false));
+  expect(child.mock.results[0].value.killed).toBe(true);
+  command = "";
+  expect(await transcript(request)).toMatchObject({ transcript: "中文 API", asr: { processed_seconds: 9 } });
+  expect(child).toHaveBeenCalledTimes(2);
+});
+
+it("does not cache incomplete audio and calibrates a retry from the samples actually recognized", async () => {
+  const { deriveAsrPaths, writeAsrState } = await import("../src/asr/state.js");
+  const { RecognitionBudget } = await import("../src/asr/policy.js");
+  writeAsrState(deriveAsrPaths().stateFile, "small");
+  const record = vi.spyOn(RecognitionBudget.prototype, "record");
+  try {
+    const request = { force_asr: true, start_seconds: 36, end_seconds: 44 };
+    cues = [[36, 38, "API"]];
+    command = "process.stdout.write(" + JSON.stringify(output(11 * 16000)) + ")";
+    expect(await transcript(request)).toMatchObject({ code: "ASR_AUDIO_UNAVAILABLE" });
+    expect(record).not.toHaveBeenCalled();
+    command = "process.stdout.write(" + JSON.stringify(output(16 * 16000)) + ")";
+    expect(await transcript(request)).toMatchObject({ transcript: "API", asr: { processed_seconds: 16 } });
+    expect(record).toHaveBeenCalledExactlyOnceWith(expect.any(String), 16, expect.any(Number));
+    expect(child).toHaveBeenCalledTimes(2);
+  } finally {
+    record.mockRestore();
+  }
 });

@@ -1,4 +1,5 @@
 import type { AsrProgressEvent, AsrProgressObserver } from "../asr/progress.js";
+import type { RecognitionRange } from "../asr/whisper.js";
 import {
   createAbortError,
   runWithOperationSignal,
@@ -23,6 +24,7 @@ export type TranscriptResolution =
   | { kind: "absent"; reason: string; verification?: SubtitleVerification };
 
 interface Entry {
+  coverage?: RecognitionRange & { key: string };
   part: ResolvedPart;
   track: TranscriptTrack;
   scope: CredentialScope;
@@ -52,6 +54,10 @@ interface Flight {
 const MAX_ENTRIES = 32;
 const MAX_BYTES = 8 * 1024 * 1024;
 const TTL_MS = 30 * 60 * 1000;
+
+function trackKey(key: string, range?: RecognitionRange) {
+  return range ? JSON.stringify([key, range.start_seconds, range.end_seconds]) : key;
+}
 
 export class SessionTranscriptCache {
   private entries = new Map<string, Entry>();
@@ -85,7 +91,17 @@ export class SessionTranscriptCache {
     return undefined;
   }
 
-  get(key: string): TranscriptTrack | undefined {
+  get(key: string, range?: RecognitionRange): TranscriptTrack | undefined {
+    if (range) {
+      const full = this.get(key);
+      if (full) return full;
+      this.pruneExpired();
+      for (const [id, { coverage }] of this.entries) {
+        if (coverage?.key === key && coverage.start_seconds <= range.start_seconds &&
+            coverage.end_seconds >= range.end_seconds) return this.get(id);
+      }
+      return undefined;
+    }
     const entry = this.entries.get(key);
     if (!entry) return undefined;
     if (entry.expiresAt <= this.now()) {
@@ -122,14 +138,14 @@ export class SessionTranscriptCache {
     load: LoadTrack,
     signal?: AbortSignal,
     onProgress?: AsrProgressObserver,
-    automatic?: "smart" | "local-first",
+    { automatic, range }: { automatic?: "smart" | "local-first"; range?: RecognitionRange } = {},
   ): Promise<TranscriptResolution> {
     throwIfAborted(signal);
-    const cached = this.get(key);
+    const cached = this.get(key, range);
     if (cached) return Promise.resolve({ kind: "track", track: cached });
 
-    const workKey = (id: string) => automatic ? automatic + ":" + id : id;
-    const flight = this.flights.get(workKey(key)) ?? this.startFlight(key, scope, bvid, part, load, workKey);
+    const workKey = (id: string) => (automatic ? automatic + ":" : "") + trackKey(id, range);
+    const flight = this.flights.get(workKey(key)) ?? this.startFlight(key, scope, bvid, part, load, workKey, range);
     return new Promise((resolve, reject) => {
       const settle = (outcome: Outcome) => {
         signal?.removeEventListener("abort", onAbort);
@@ -158,6 +174,7 @@ export class SessionTranscriptCache {
     part: ResolvedPart,
     load: LoadTrack,
     workKey: (key: string) => string,
+    range?: RecognitionRange,
   ): Flight {
     const flight: Flight = { key: workKey(key), controller: new AbortController(), waiters: new Set() };
     this.flights.set(flight.key, flight);
@@ -185,7 +202,9 @@ export class SessionTranscriptCache {
       }, rekey);
       throwIfAborted(signal);
       if (credentialManager.getCredentialScope() !== scope) throw createAbortError();
-      if (result.kind === "track") this.store(key, { scope, bvid, part, track: result.track });
+      if (result.kind === "track") this.store(trackKey(key, range), {
+        scope, bvid, part, track: result.track, ...(range && { coverage: { key, ...range } }),
+      });
       return result;
     }).then((result) => finish({ result }), (error: unknown) => finish({ error }));
     return flight;

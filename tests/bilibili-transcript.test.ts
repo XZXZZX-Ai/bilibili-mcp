@@ -202,6 +202,29 @@ describe("session transcript reuse", () => {
     }), { numRuns: 20, seed: 30302 });
   });
 
+  it("reuses only complete interval coverage across any ordered pair of ranges", async () => {
+    const range = fc.tuple(fc.integer({ min: 0, max: 120 }), fc.integer({ min: 0, max: 120 }))
+      .map(([a, b]) => ({ startSeconds: Math.min(a, b), endSeconds: Math.max(a, b), forceAsr: true }));
+    mockTranscribeVideoPart.mockResolvedValue({ segments: [{ from: 0, to: 120, content: "speech" }] });
+    await fc.assert(fc.asyncProperty(range, range, async (first, next) => {
+      sessionTranscriptCache.clear();
+      mockTranscribeVideoPart.mockClear();
+      await getTranscriptWithAsr(first);
+      await getTranscriptWithAsr(next);
+      const contained = first.startSeconds <= next.startSeconds && first.endSeconds >= next.endSeconds;
+      expect(mockTranscribeVideoPart).toHaveBeenCalledTimes(contained ? 1 : 2);
+      await getTranscriptWithAsr({ forceAsr: true });
+      expect(mockTranscribeVideoPart).toHaveBeenCalledTimes(contained ? 2 : 3);
+    }), { numRuns: 100 });
+  });
+
+  it("does not cache an empty interval from nonempty padding", async () => {
+    const request = { startSeconds: 3, endSeconds: 4, forceAsr: true };
+    expect((await getTranscriptWithAsr(request)).transcript).toBe("");
+    expect((await getTranscriptWithAsr(request)).transcript).toBe("");
+    expect(mockTranscribeVideoPart).toHaveBeenCalledTimes(2);
+  });
+
   it("refreshes recency and evicts the least recently used entry at 32 Parts", async () => {
     const read = (index: number) => getVideoTranscriptData("BV1T6PQzQ" + String(index).padStart(3, "0"));
     for (let i = 0; i < 32; i++) await read(i);

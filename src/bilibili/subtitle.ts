@@ -20,6 +20,7 @@ import {
   BilibiliAPIError,
   NoSubtitleError,
   ResourceLimitError,
+  ValidationError,
 } from "../utils/errors.js";
 import { logger } from "../utils/logger.js";
 import { SECURITY_LIMITS, utf8ByteLength } from "../security/limits.js";
@@ -506,11 +507,16 @@ export async function getVideoTranscriptData(
 
   const key = subtitleKey(scope, bvid, cid, preferredLang, excludeAiSubtitles);
   const recognitionKey = (identity: string) => JSON.stringify([key, "asr", identity]);
+  const durationSeconds = trustedPartDurationSeconds(cid, pages, videoData);
+  const range = durationSeconds !== undefined && (startSeconds !== undefined || endSeconds !== undefined)
+    ? { start_seconds: startSeconds ?? 0, end_seconds: Math.min(endSeconds ?? durationSeconds, durationSeconds) }
+    : undefined;
+  const pastEnd = range && range.start_seconds > range.end_seconds;
   let reason = plan === "force" ? "ASR was explicitly requested with force_asr: true" : "Local transcription first";
   if (plan !== "force" && plan !== "local-first") {
-    if (plan === "fallback" && preset === "on-demand") {
+    if (plan === "fallback" && preset === "on-demand" && !pastEnd) {
       const cached = sessionTranscriptCache.get(key)
-        ?? sessionTranscriptCache.get(recognitionKey(providerIdentity(readAsrProvider())));
+        ?? sessionTranscriptCache.get(recognitionKey(providerIdentity(readAsrProvider())), range);
       if (cached && (!(wantsTimedOutput || wantsSearch) ||
           cached.dataSource !== "asr" || cached.asr?.timing === "speech_segment")) return buildSegmentResult(cached);
     }
@@ -529,37 +535,37 @@ export async function getVideoTranscriptData(
   }
 
   if (automatic && readPreset() !== automatic) throw createAbortError();
+  if (pastEnd) throw new ValidationError("start_seconds exceeds the selected Part duration.");
   const provider = readAsrProvider();
   const asrKey = recognitionKey(providerIdentity(provider));
-  const full = sessionTranscriptCache.get(asrKey);
-  if (full) return buildSegmentResult(full);
-  if (provider.kind === "funasr" ||
-      (provider.kind === "service" && (provider.format === "json" || startSeconds !== undefined || endSeconds !== undefined))) {
+  const cached = sessionTranscriptCache.get(asrKey, range);
+  if (cached) return buildSegmentResult(cached);
+  if (provider.kind === "funasr" || (provider.kind === "service" && provider.format === "json")) {
     requireSpeechTiming();
   }
   const resolved = await sessionTranscriptCache.resolve(
     asrKey, scope, bvid, part,
     async (sharedSignal, report, rekey) => {
-      const durationSeconds = trustedPartDurationSeconds(cid, pages, videoData);
-      if (durationSeconds === undefined || !Number.isFinite(durationSeconds) || durationSeconds <= 0) {
+      if (durationSeconds === undefined) {
         throw new AsrError(
           "ASR_AUDIO_UNAVAILABLE",
           "The selected Part has no trustworthy duration metadata.",
         );
       }
       const asr = await transcribeVideoPart(
-        { bvid, cid, durationSeconds },
+        { bvid, cid, durationSeconds, range },
         { provider, automatic, onMigrated: (identity) => rekey(recognitionKey(identity)) },
         sharedSignal, report,
       );
       if (!asr) {
         return { kind: "absent", reason: "Bilibili returned no valid audio-only representation" };
       }
-      return { kind: "track", track: { ...asr, dataSource: "asr" } };
+      const segments = range ? filterSegmentsByRange(asr.segments, range.start_seconds, range.end_seconds) : asr.segments;
+      return { kind: "track", track: { ...asr, segments, dataSource: "asr" } };
     },
     signal,
     onProgress,
-    automatic,
+    { automatic, range },
   );
   ensureCredentialScope(scope);
   if (resolved.kind === "absent") {

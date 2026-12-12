@@ -149,6 +149,7 @@ export type AsrErrorCode =
   | "ASR_TRANSCRIPTION_TIMEOUT"
   | "ASR_TRANSCRIPTION_FAILED"
   | "ASR_TIMING_UNSUPPORTED"
+  | "ASR_RANGE_UNSUPPORTED"
   | "ASR_OUTPUT_INVALID";
 
 export class AsrError extends Error {

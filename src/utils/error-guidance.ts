@@ -261,6 +261,12 @@ export function buildStructuredErrorPayload(
           "可用 start_seconds 和 end_seconds 缩短识别区间，或用 get_video_info 只读字幕或简介。",
         ],
       },
+      ASR_RANGE_UNSUPPORTED: {
+        en: "The selected provider requires the entire audio for recognition.",
+        zh: "当前转录方式无法只识别指定区间。未下载音频。",
+        stepsEn: ["Select faster-whisper in setup --asr, or explicitly request the whole Part before querying its cached speech segments."],
+        stepsZh: ["请用 setup --asr 切换到 faster-whisper，或经用户同意先转录完整分集，再从缓存的语音分段中查询。"],
+      },
       ASR_TIMING_UNSUPPORTED: {
         en: "This provider cannot locate speech precisely.",
         zh: "当前转录方式无法定位到具体语句。",
@@ -284,7 +290,7 @@ export function buildStructuredErrorPayload(
       code: error.code,
       category: fakeIpDns ? "network" : "runtime",
       retryable: fakeIpDns ? false : error.retryable,
-      user_action_required: fakeIpDns || error.code === "ASR_TIMING_UNSUPPORTED" || error.code === "ASR_NOT_READY" ||
+      user_action_required: fakeIpDns || error.code === "ASR_TIMING_UNSUPPORTED" || error.code === "ASR_RANGE_UNSUPPORTED" || error.code === "ASR_NOT_READY" ||
         error.code === "ASR_LIMIT_EXCEEDED" || error.code === "ASR_BUDGET_EXCEEDED",
       next_steps_en: selected.stepsEn,
       next_steps_zh: selected.stepsZh,

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { RecognitionRange } from "./whisper.js";
 import {
   buildLocalAsrSummary, deriveAsrPaths, readAsrState, resolveModelSpec, ASR_PINNED_RUNTIME,
   ASR_CPU_EXECUTION_PROFILE, ASR_CUDA_EXECUTION_PROFILE, type LocalAsrSummary,
@@ -31,6 +32,8 @@ export type AsrProvenance = {
   window_seconds: 30;
 } | {
   provider: "faster-whisper";
+  coverage?: RecognitionRange;
+  processed_seconds?: number;
   ownership?: "imported";
   model: AsrModelKey;
   profile?: "mandarin";

@@ -280,3 +280,71 @@ admission and the smaller for measuring throughput.
 Test the boundary and eviction with deterministic measurements. Exercise
 opt-in, revocation, confirmed absence, explicit flags, cache isolation,
 missing installations and bounded errors through the CLI and tool handler.
+
+## Ticket 10 · Recognition on the Part timeline
+
+The cost-saving boundary here is the input to inference. Fetch the full
+selected audio with the current pinned client and enforce the existing
+whole-Part metadata, bytes and child limits. The standard and Mandarin
+Whisper adapters can decode through the end of the selected window and
+discard the prefix. Do not seek by average bitrate. A long prefix may
+still cost decoding time. Other adapters may answer from an already
+cached speech-timed result. Without one, reject unsupported intervals
+before acquiring audio. No implicit whole-Part retry.
+
+Validate the public seconds once. Resolve one-sided or zero-width bounds
+against the selected Part. A start beyond that Part is an input error.
+Pad the interval by up to five seconds per side to reduce clipped speech.
+Clamp to the Part and round to the nearest 16 kHz sample for admission
+and progress. Add cue offsets as integer samples to avoid losing inclusive
+endpoints to floating point. Decode and resample before cropping.
+Require a continuous presentation timeline (within one sample) covering
+the window start through the requested end. Reject missing timestamps,
+gaps and early termination within the request, including overstated Part
+ends. Allow a shorter trailing pad. Verify the child's consumed sample
+count and every cue against decoded bounds. Use the actual duration for
+calibration. A failed request adds neither cache entries nor measurements.
+Run bounded Whisper windows on the retained samples. Restore the original
+Part offset on every cue. Keep the existing whole-Part scripts when
+there is no range. Reuse the same inclusive cue overlap filter before
+literal search and context selection. Only complete overlapping cues
+may cross a boundary. Never expose cues belonging only to padding.
+
+Declare requested coverage and processed duration on newly recognized
+partial tracks. Cache on the existing identity plus unpadded bounds.
+Completed full results can answer any range. A partial result can answer
+only a contained interval. No stitching, rounding of evidence or use of
+context as requested coverage. Coalesce identical work with matching
+authorization, preserve selection identity through legacy migration and
+keep independent cancellation. Size accounting includes all stored data.
+
+Test the real Python adapter with synthetic frames in an isolated
+interpreter and check the public tool with fixture audio and an observed
+child. Include a five-minute request inside a two-hour Part, a no-match
+search, overlapping cues, one-sided edges, changed models and refusal.
+Recheck offsets with the isolated Windows installation on permitted
+synthetic speech and record timings separately from network transfer.
+
+### Offline range check on 2026-12-12
+
+The two-hour generated frame stream sent 310 seconds to both Whisper
+profiles for [3600,3900]. A separate public tool fixture observed one
+complete audio GET without a Range header for two concurrent readers.
+The stream used test doubles for the model. It does not measure throughput.
+
+Two fresh Mandarin child processes on the [qualification machine](01-qualification.md)
+used the same 128.192-second synthetic file, CPU INT8, four threads and
+[41,64] request. Both processed [36,69], returned seven raw cues before
+output filtering, reached all four progress stages and removed the
+temporary media. All three known speech starts in the request were
+found with absolute errors of 0.2931, 0.0419 and 0.3704 seconds.
+
+| Check | Full local copy of 600,028 bytes | Transcribing stage reached | Total through cleanup |
+| --- | ---: | ---: | ---: |
+| Initial implementation | 3.31 ms | 11.797 s | 40.292 s |
+| With timeline and sample checks | 1.89 ms | 2.608 s | 23.635 s |
+
+These observations include model startup and prefix decoding. Neither
+measures Internet download time. No speedup claim follows from two
+different runs. Decimal edge tests independently cover exact sample
+addition and the 120-second admission boundary.
