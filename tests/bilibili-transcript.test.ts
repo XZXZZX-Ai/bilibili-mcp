@@ -38,7 +38,9 @@ import { sessionTranscriptCache } from "../src/bilibili/session-transcript-cache
 import { cacheManager } from "../src/utils/cache.js";
 import { credentialManager } from "../src/utils/credentials.js";
 import { getOperationSignal } from "../src/security/operation-context.js";
-import { AsrError, BilibiliAPIError, NoSubtitleError } from "../src/utils/errors.js";
+import {
+  AsrError, BilibiliAPIError, NetworkError, NoSubtitleError, TimeoutError, UpstreamResponseError, UpstreamRiskControlError,
+} from "../src/utils/errors.js";
 
 afterEach(() => {
   selected.kind = "faster-whisper";
@@ -78,6 +80,8 @@ function defaultVideoData() {
 }
 
 beforeEach(() => {
+  vi.spyOn(credentialManager, "loadFromEnv").mockReturnValue(null);
+  vi.spyOn(credentialManager, "loadFromFile").mockReturnValue(null);
   cacheManager.clear();
   sessionTranscriptCache.clear();
   mockGetVideoInfo.mockReset();
@@ -1889,4 +1893,117 @@ describe("getVideoTranscriptData - page selection", () => {
 
     expect(mockGetVideoSubtitle).toHaveBeenCalledWith("BV1T6PQzQErF", 77777);
   });
+});
+
+describe("bounded standard subtitle checks", () => {
+  const id = "BV1T6PQzQErF";
+  const track = (lan: string, id: number) => ({ id, lan, lan_doc: lan, subtitle_url: "//fixture/" + id });
+  const cues = (content: string, to = 30) => ({ body: [{ from: 0, to, content }] });
+
+  it.each([
+    ["zh-Hans", "zh-CN", 1], ["ai-zh", "ai-zh", 2], ["en", "en", 1], ["ja", "ai-ja", 2],
+  ] as const)("respects %s and prefers humans within a language family", async (preference, selected, reads) => {
+    const rows = ["ai-zh", "ai-en", "zh-CN", "en", "ai-ja"].map(track);
+    mockGetVideoSubtitle.mockResolvedValue(makeFakeSubtitles(rows));
+    mockGetSubtitleContent.mockResolvedValue(cues("可用"));
+    const result = await getVideoTranscriptData(id, preference);
+    expect(result.language).toBe(selected);
+    expect(mockGetSubtitleContent).toHaveBeenCalledTimes(reads);
+    expect(result.verification?.checks).toContain("nonempty");
+    expect(result.verification?.checks.includes("stable")).toBe(reads === 2);
+    await getVideoInfoWithSubtitle(id, preference);
+    expect(mockGetSubtitleContent).toHaveBeenCalledTimes(reads);
+  });
+
+  it.each([
+    ["empty", "zh-Hans", [cues("   ")]],
+    ["overlong", "zh-Hans", [cues("rejected", 126)]],
+    ["unstable", "ai-zh", [cues("rejected"), cues("different")]],
+    ["wrong_language", "ai-zh", [cues("x".repeat(80)), cues("x".repeat(80))]],
+  ] as const)("tries the next track for %s and stops at first success", async (reason, lan, values) => {
+    mockGetVideoSubtitle.mockResolvedValue(makeFakeSubtitles([track(lan, 1), track("en", 2), track("ja", 3)]));
+    for (const value of values) mockGetSubtitleContent.mockResolvedValueOnce(value);
+    mockGetSubtitleContent.mockResolvedValueOnce(cues("accepted"));
+    const transcript = await getTranscriptWithAsr();
+    expect(transcript).toMatchObject({
+      data_source: "subtitle", language: "en", transcript: "accepted",
+      verification: { status: "usable", tracks_checked: 2, rejected: [reason] },
+    });
+    const info = await getVideoInfoWithSubtitle(id);
+    expect(info.verification).toEqual(transcript.verification);
+    expect(info.video_info.subtitle_text).toBe("accepted");
+    expect(mockGetSubtitleContent).toHaveBeenCalledTimes(values.length + 1);
+    expect(mockTranscribeVideoPart).not.toHaveBeenCalled();
+    expect(JSON.stringify(info)).not.toContain("//fixture/");
+  });
+
+  it("keeps sparse evidence without another read, background checks, ASR or inferred certainty", async () => {
+    mockGetSubtitleContent.mockResolvedValue(cues("一声", 1));
+    const info = await getVideoInfoWithSubtitle(id);
+    expect(info.verification).toMatchObject({ status: "uncertain", limitations: expect.arrayContaining(["sparse_cues", "audio_not_checked"]) });
+    const result = await getTranscriptWithAsr({ search: { query: "none", context_segments: 0, max_matches: 3 } });
+    expect(result.verification).toEqual(info.verification);
+    expect(result.total_matches).toBe(0);
+    expect(mockGetSubtitleContent).toHaveBeenCalledTimes(1);
+    expect(mockTranscribeVideoPart).not.toHaveBeenCalled();
+  });
+
+  it("keeps missing and rejected outcomes distinct and never treats an unread fourth track as absent", async () => {
+    mockGetVideoSubtitle.mockResolvedValueOnce(makeFakeSubtitles([]));
+    expect((await getVideoInfoWithSubtitle(id)).verification?.status).toBe("missing");
+    expect(mockCheckLoginStatus).toHaveBeenCalledOnce();
+    mockGetVideoSubtitle.mockResolvedValueOnce(makeFakeSubtitles([track("zh-Hans", 1)]));
+    mockGetSubtitleContent.mockResolvedValue(cues("invalid", 126));
+    await expect(getVideoTranscriptData(id)).rejects.toMatchObject({ verification: { status: "unusable" } });
+    mockGetVideoSubtitle.mockResolvedValue(makeFakeSubtitles(["zh-Hans", "zh-CN", "zh-Hant", "en"].map(track)));
+    mockGetSubtitleContent.mockResolvedValue({ body: [] });
+    await expect(getTranscriptWithAsr({ fallbackToDescription: true })).rejects.toMatchObject({ resource: "subtitle_tracks" });
+    expect(mockGetSubtitleContent).toHaveBeenCalledTimes(4);
+    expect(mockTranscribeVideoPart).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    new BilibiliAPIError("expired", "COOKIE_EXPIRED"), new TimeoutError("timeout", 5000),
+    new NetworkError("transport"), new UpstreamResponseError("parse"),
+    new UpstreamRiskControlError("video", { kind: "risk_352" }),
+  ])("propagates $name failures in both tools", async error => {
+    for (const read of [() => getTranscriptWithAsr({ fallbackToDescription: true }), () => getVideoInfoWithSubtitle(id)]) {
+      mockGetSubtitleContent.mockResolvedValueOnce({ body: [] }).mockRejectedValueOnce(error);
+      await expect(read()).rejects.toBe(error);
+    }
+    expect(mockTranscribeVideoPart).not.toHaveBeenCalled();
+  });
+});
+
+it("does not spend the alternative budget on duplicate subtitle URLs", async () => {
+  const repeated = { lan: "zh-Hans", id: 1, lan_doc: "重复", subtitle_url: "//fixture/1" };
+  mockGetVideoSubtitle.mockResolvedValue(makeFakeSubtitles([
+    repeated, repeated, repeated, { ...repeated, id: 2, lan: "en", subtitle_url: "//fixture/2" },
+  ]));
+  mockGetSubtitleContent.mockImplementation(async url => url === "//fixture/1" ? { body: [] }
+    : { body: [{ from: 0, to: 15, content: "valid" }] });
+  expect((await getTranscriptWithAsr()).transcript).toBe("valid");
+  expect(mockGetSubtitleContent).toHaveBeenCalledTimes(2);
+});
+
+it("looks for timed subtitles when an earlier forced transcript was text only", async () => {
+  mockTranscribeVideoPart.mockResolvedValueOnce({
+    segments: [], text: "plain",
+    asr: { provider: "local_service", timing: "untimed", model: "test", ownership: "user" },
+  });
+  expect((await getTranscriptWithAsr({ forceAsr: true })).transcript).toBe("plain");
+  const timed = await getTranscriptWithAsr({ search: { query: "Hello", context_segments: 0, max_matches: 1 } });
+  expect(timed).toMatchObject({ data_source: "subtitle", total_matches: 1 });
+  expect(mockTranscribeVideoPart).toHaveBeenCalledTimes(1);
+});
+
+it("cannot bypass AI checks with a padded or upper-case language code", async () => {
+  const id = "BV1T6PQzQErF";
+  mockGetVideoSubtitle.mockResolvedValue(makeFakeSubtitles([
+    { id: 4, lan: " AI-zh ", lan_doc: "AI", subtitle_url: "//fixture/4" },
+  ]));
+  expect((await getVideoInfoWithSubtitle(id, undefined, undefined, true)).data_source).toBe("description");
+  expect(mockGetSubtitleContent).not.toHaveBeenCalled();
+  expect((await getVideoTranscriptData(id)).data_source).toBe("ai_subtitle");
+  expect(mockGetSubtitleContent).toHaveBeenCalledTimes(2);
 });

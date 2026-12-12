@@ -51,6 +51,7 @@ export type StructuredErrorCategory =
 
 export interface StructuredErrorPayload {
   error: true;
+  verification?: NoSubtitleError["verification"];
   message: string;
   message_en: string;
   message_zh: string;
@@ -168,6 +169,7 @@ export function buildStructuredErrorPayload(
       message_en: "No subtitles are available for this video.",
       message_zh: "该视频没有可用字幕。",
       code: "SUBTITLE_UNAVAILABLE",
+      ...(error.verification && { verification: error.verification }),
       category: "content",
       retryable: false,
       user_action_required: true,
@@ -295,6 +297,17 @@ export function buildStructuredErrorPayload(
         "如果超时问题反复出现，请检查本机网络、代理、防火墙或 VPN 设置。",
       ],
       details: { timeout_ms: error.timeoutMs },
+    });
+  }
+
+  if (error instanceof ResourceLimitError && error.resource === "subtitle_tracks") {
+    const message = "The subtitle check limit was reached with tracks still unexamined.";
+    return withCompatibilityNextSteps({
+      error: true, code: "RESOURCE_LIMIT_EXCEEDED", category: "resource",
+      message, message_en: message, message_zh: "已达到字幕检查上限，仍有未检查的候选轨。",
+      retryable: false, user_action_required: true,
+      next_steps_en: ["Choose another preferred_lang or explicitly request force_asr in get_video_transcript."],
+      next_steps_zh: ["请指定其他 preferred_lang，或在 get_video_transcript 中明确请求 force_asr。"],
     });
   }
 

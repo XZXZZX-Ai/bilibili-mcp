@@ -28,9 +28,10 @@ import {
   throwIfAborted,
 } from "../security/operation-context.js";
 import { boundedRemoteText } from "../utils/bounded-text.js";
-import { assessAiSubtitleIntegrity, trustedPartDurationSeconds } from "./subtitle-integrity.js";
+import { assessAiSubtitleIntegrity, extendsBeyondVideoDuration, trustedPartDurationSeconds } from "./subtitle-integrity.js";
 import type {
   BilibiliSubtitleItem,
+  SubtitleVerification,
   PartInfo,
   SubtitleBodyItem,
   TranscriptMatch,
@@ -40,6 +41,7 @@ import type {
 
 
 export interface SubtitleData {
+  verification?: SubtitleVerification;
   data_source: "subtitle" | "ai_subtitle" | "description";
   video_info: {
     title: string;
@@ -54,7 +56,8 @@ export interface SubtitleData {
 /**
  * 字幕语言优先级
  */
-const LANGUAGE_PRIORITY = ["zh-Hans", "ai-zh", "zh-CN", "zh-Hant", "en"];
+const LANGUAGE_PRIORITY = ["zh-Hans", "zh-CN", "zh-Hant", "en"];
+const MAX_SUBTITLE_TRACKS = 3;
 const MAX_SUBTITLE_BODY_ITEMS = 5_000;
 const MAX_SUBTITLE_TEXT_LENGTH = 500_000;
 
@@ -93,34 +96,17 @@ async function verifyLoginForEmptySubtitles(bvid: string): Promise<void> {
  * transcript 与 video-info 两个流程共用此分类：data_source、排除与双读均以它为准。
  */
 function isAiSubtitle(subtitle: BilibiliSubtitleItem): boolean {
-  return subtitle.lan.startsWith("ai-");
+  return /^ai-/i.test(subtitle.lan.trim());
 }
 
-/**
- * 选择最佳字幕语言
- */
-function selectBestSubtitle(
-  subtitles: BilibiliSubtitleItem[],
-  preferredLang?: string,
-): BilibiliSubtitleItem {
-  // 如果用户指定了偏好语言，优先使用
-  if (preferredLang) {
-    const preferred = subtitles.find((s) => s.lan === preferredLang || s.lan_doc.includes(preferredLang));
-    if (preferred) {
-      return preferred;
-    }
-  }
-
-  // 按优先级选择
-  for (const lang of LANGUAGE_PRIORITY) {
-    const subtitle = subtitles.find((s) => s.lan === lang || s.lan.includes(lang));
-    if (subtitle) {
-      return subtitle;
-    }
-  }
-
-  // 如果没有匹配的语言，返回第一个
-  return subtitles[0];
+function rankSubtitle(track: BilibiliSubtitleItem, preference = "zh-Hans"): number {
+  const code = track.lan.trim();
+  if (code.toLowerCase() === preference.toLowerCase()) return 0;
+  const family = (language: string) => language.replace(/^ai-/i, "").split("-")[0].toLowerCase();
+  const lang = family(code);
+  const group = lang === family(preference) ? 1 : lang === "zh" ? 2 : lang === "en" ? 3 : 4;
+  const priority = LANGUAGE_PRIORITY.indexOf(code);
+  return group * 20 + (isAiSubtitle(track) ? 10 : 0) + (priority < 0 ? LANGUAGE_PRIORITY.length : priority);
 }
 
 /**
@@ -151,6 +137,12 @@ function filterSegmentsByRange(
   });
 }
 
+function assertCueCount(body: SubtitleBodyItem[]): void {
+  if (body.length > MAX_SUBTITLE_BODY_ITEMS) {
+    throw new Error("Subtitle body item count exceeds maximum limit");
+  }
+}
+
 /**
  * 合并字幕内容为文本
  */
@@ -158,9 +150,7 @@ function mergeSubtitleText(
   body: SubtitleBodyItem[],
   includeTimestamps?: boolean,
 ): string {
-  if (body.length > MAX_SUBTITLE_BODY_ITEMS) {
-    throw new Error("Subtitle body item count exceeds maximum limit");
-  }
+  assertCueCount(body);
 
   const parts: string[] = [];
   let totalLength = 0;
@@ -202,9 +192,7 @@ function searchTranscript(
   totalMatches: number;
   compactTranscript: string;
 } {
-  if (body.length > MAX_SUBTITLE_BODY_ITEMS) {
-    throw new Error("Subtitle body item count exceeds maximum limit");
-  }
+  assertCueCount(body);
 
   const lowerQuery = query.toLowerCase();
   const matchIndices: number[] = [];
@@ -324,47 +312,71 @@ async function readSubtitles(
   preferredLang?: string,
   excludeAiSubtitles?: boolean,
 ): Promise<TranscriptResolution> {
-  const data = await getVideoSubtitle(bvid, cid);
-  const subtitles = data?.subtitle?.subtitles ?? [];
+  const { subtitle: { subtitles } } = await getVideoSubtitle(bvid, cid);
+  const verification: SubtitleVerification = {
+    status: "missing", tracks_checked: 0, rejected: [], checks: [], limitations: ["audio_not_checked"],
+  };
   if (subtitles.length === 0) {
     await verifyLoginForEmptySubtitles(bvid);
-    return { kind: "absent", reason: `Video ${bvid} has no subtitles available` };
+    verification.checks.push("signed_in");
+    return { kind: "absent", reason: "No subtitles available", verification };
   }
 
-  const candidates = excludeAiSubtitles
-    ? subtitles.filter((subtitle) => !isAiSubtitle(subtitle))
-    : subtitles;
+  const candidates = subtitles.filter(track => !excludeAiSubtitles || !isAiSubtitle(track))
+    .sort((a, b) => rankSubtitle(a, preferredLang) - rankSubtitle(b, preferredLang));
   if (candidates.length === 0) {
+    verification.limitations.push("ai_excluded");
+    return { kind: "absent", reason: "Only excluded AI subtitles available", verification };
+  }
+
+  const duration = trustedPartDurationSeconds(cid, pages, videoData);
+  const seen = new Set<string>();
+  for (const track of candidates) {
+    if (seen.has(track.subtitle_url)) continue;
+    seen.add(track.subtitle_url);
+    if (verification.tracks_checked >= MAX_SUBTITLE_TRACKS) {
+      throw new ResourceLimitError("Unexamined subtitle tracks remain. Specify preferred_lang.", "subtitle_tracks", MAX_SUBTITLE_TRACKS);
+    }
+    verification.tracks_checked++;
+    const { body } = await getSubtitleContent(track.subtitle_url);
+    assertCueCount(body);
+    if (!body.some(row => row.content.trim())) {
+      verification.rejected.push("empty");
+      continue;
+    }
+    const ai = isAiSubtitle(track);
+    const language = track.lan.trim();
+    if (ai) {
+      const second = await getSubtitleContent(track.subtitle_url);
+      assertCueCount(second.body);
+      const verdict = assessAiSubtitleIntegrity(body, second.body, language.toLowerCase(), duration);
+      if (!verdict.usable) {
+        verification.rejected.push(verdict.reason);
+        continue;
+      }
+      verification.checks.push("stable");
+      if (verdict.scriptChecked) verification.checks.push("zh_script");
+      else if (language.toLowerCase() === "ai-zh") verification.limitations.push("too_few_letters");
+    } else if (extendsBeyondVideoDuration(body, duration)) {
+      verification.rejected.push("overlong");
+      continue;
+    }
+    verification.checks.push("nonempty");
+    if (duration === undefined) verification.limitations.push("duration_unknown");
+    else {
+      verification.checks.push("duration");
+      if (duration >= 60 && body.reduce((sum, row) => sum + row.to - row.from, 0) < duration / 10) {
+        verification.limitations.push("sparse_cues");
+      }
+    }
+    verification.status = verification.limitations.length > 1 ? "uncertain" : "usable";
     return {
-      kind: "absent",
-      reason: `Video ${bvid} has only AI subtitles and exclude_ai_subtitles is enabled`,
+      kind: "track",
+      track: { segments: body, dataSource: ai ? "ai_subtitle" : "subtitle", language, verification },
     };
   }
-
-  const best = selectBestSubtitle(candidates, preferredLang);
-  const { body = [] } = (await getSubtitleContent(best.subtitle_url)) ?? {};
-  if (body.length === 0) {
-    return { kind: "absent", reason: `Subtitle body is empty for video ${bvid}` };
-  }
-
-  const ai = isAiSubtitle(best);
-  if (ai) {
-    const second = await getSubtitleContent(best.subtitle_url);
-    const assessment = assessAiSubtitleIntegrity(
-      body,
-      second?.body ?? [],
-      best.lan,
-      trustedPartDurationSeconds(cid, pages, videoData),
-    );
-    if (!assessment.usable) {
-      return { kind: "absent", reason: `AI subtitle ${bvid} ${assessment.reason}` };
-    }
-  }
-
-  return {
-    kind: "track",
-    track: { segments: body, dataSource: ai ? "ai_subtitle" : "subtitle", language: best.lan },
-  };
+  verification.status = "unusable";
+  return { kind: "absent", reason: "No usable subtitle content", verification };
 }
 
 export async function getVideoTranscriptData(
@@ -400,7 +412,7 @@ export async function getVideoTranscriptData(
     if (wantsTimedOutput || wantsSearch) throw new AsrError("ASR_TIMING_UNSUPPORTED", "Speech timing required.");
   };
   const buildSegmentResult = (
-    { segments: body, dataSource, language, asr, text }: TranscriptTrack,
+    { segments: body, dataSource, language, asr, text, verification }: TranscriptTrack,
   ): VideoTranscriptData => {
     if (asr?.timing === "fixed_window" || asr?.timing === "untimed") requireSpeechTiming();
     const filteredBody = filterSegmentsByRange(body, startSeconds, endSeconds);
@@ -415,6 +427,7 @@ export async function getVideoTranscriptData(
         bvid,
         data_source: dataSource,
         ...(asr && { asr }),
+        ...(verification && { verification }),
         language,
         transcript,
         title,
@@ -456,6 +469,7 @@ export async function getVideoTranscriptData(
       bvid,
       data_source: dataSource,
       ...(asr && { asr }),
+      ...(verification && { verification }),
       language,
       transcript: text ?? mergeSubtitleText(filteredBody, includeTimestamps),
       title,
@@ -464,6 +478,7 @@ export async function getVideoTranscriptData(
     };
   };
 
+  let verification: SubtitleVerification | undefined;
   const buildDescriptionFallback = (reason: string): VideoTranscriptData => {
     if (!fallbackToDescription || wantsSearch || wantsTimedOutput) {
       const suffix = wantsSearch
@@ -471,12 +486,13 @@ export async function getVideoTranscriptData(
         : wantsTimedOutput
           ? "; description fallback is incompatible with timestamps or range"
           : "";
-      throw new NoSubtitleError(`${reason}${suffix}`);
+      throw new NoSubtitleError(`${reason}${suffix}`, verification);
     }
     return {
       bvid,
       data_source: "description",
       transcript: description,
+      ...(verification && { verification }),
       title,
       source_url: sourceUrl,
       page: resolvedPage,
@@ -490,7 +506,8 @@ export async function getVideoTranscriptData(
     if (fallbackToAsr) {
       const cached = sessionTranscriptCache.get(key)
         ?? sessionTranscriptCache.get(recognitionKey(providerIdentity(readAsrProvider())));
-      if (cached) return buildSegmentResult(cached);
+      if (cached && (!(wantsTimedOutput || wantsSearch) ||
+          cached.dataSource !== "asr" || cached.asr?.timing === "speech_segment")) return buildSegmentResult(cached);
     }
     const resolved = await sessionTranscriptCache.resolve(
       key, scope, bvid, part,
@@ -502,6 +519,7 @@ export async function getVideoTranscriptData(
       return buildSegmentResult(resolved.track);
     }
     reason = resolved.reason;
+    verification = resolved.verification;
     if (!fallbackToAsr) return buildDescriptionFallback(reason);
   }
 
@@ -581,6 +599,7 @@ export async function getVideoInfoWithSubtitle(
   if (resolved.kind === "absent") {
     return {
       data_source: "description",
+      verification: resolved.verification,
       video_info: {
         ...videoInfo,
         description: description || "该视频没有可用的简介",
@@ -592,6 +611,7 @@ export async function getVideoInfoWithSubtitle(
   if (track.dataSource === "asr") throw new Error("Unexpected ASR track in subtitle-only read");
   const result: SubtitleData = {
     data_source: track.dataSource,
+    verification: track.verification,
     video_info: { ...videoInfo, subtitle_text: mergeSubtitleText(track.segments) },
   };
   cacheManager.setVideoInfo(cacheKey, result);

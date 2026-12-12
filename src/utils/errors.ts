@@ -3,6 +3,8 @@
  * 提供详细的错误类型和错误处理功能
  */
 
+import type { SubtitleVerification } from "../bilibili/types.js";
+
 export class ValidationError extends Error {
   constructor(message: string) {
     super(message);
@@ -131,7 +133,7 @@ export class PaidVideoError extends Error {
 }
 
 export class NoSubtitleError extends Error {
-  constructor(message: string = '该视频没有可用的字幕') {
+  constructor(message = '该视频没有可用的字幕', public verification?: SubtitleVerification) {
     super(message);
     this.name = 'NoSubtitleError';
   }

@@ -181,8 +181,18 @@ export interface TranscriptMatch {
   timestamp_url: string;
 }
 
+export type RejectedTrack = "empty" | "unstable" | "overlong" | "wrong_language";
+export interface SubtitleVerification {
+  status: "usable" | "uncertain" | "missing" | "unusable";
+  tracks_checked: number;
+  rejected: RejectedTrack[];
+  checks: ("nonempty" | "stable" | "duration" | "zh_script" | "signed_in")[];
+  limitations: ("audio_not_checked" | "duration_unknown" | "sparse_cues" | "too_few_letters" | "ai_excluded")[];
+}
+
 // 视频转录数据类型
 export interface VideoTranscriptData {
+  verification?: SubtitleVerification;
   asr?: AsrProvenance;
   bvid: string;
   data_source: "subtitle" | "ai_subtitle" | "description" | "asr";

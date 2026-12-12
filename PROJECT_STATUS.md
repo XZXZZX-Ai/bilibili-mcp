@@ -71,10 +71,11 @@ Use [the ticket index](docs/specs/wave-3-local-asr/spec.md#delivery-order) and [
 | 04 | Management, verified imports and switches, repair rollback and asset protection. Real small snapshot verified in its physical directory, zero fetches. | 1,507 passed, 2 skipped. Fake-IP 128. Build, package, 12 tools on both entries, 15,934 bytes. `t04c-102959-proof.json`. |
 | 05 | Explicit trust, pinned Nano originals, fixed windows, no exact navigation. Real interpreter with offline package doubles. Local 10-file set matched the upstream snapshot. | 1,512 passed, 2 skipped. Fake-IP 128. Both entry points 15,934 bytes. `t05b-103854-proof.json`. |
 | 06 | Explicit local-only service setup, loopback HTTP doubles for IPv4/IPv6 and pinned localhost, streamed multipart, redirect rejection, redaction, cache partition and untimed text. | 1,518 passed, 2 skipped. Fake-IP 128. Both entries 15,934 bytes. `t06b-104637-proof.json`. |
+| 08 | Ranked eligible tracks, three distinct addresses at most, uncertainty and rejection evidence. Healthy fixture misses still used three requests and hits used zero in all five pairs. | 1,536 passed, 2 skipped. Fake-IP 128. Both entries 15,934 bytes. `t08b-105343-proof.json`. |
 
 ## Next Action
 
-01 has 25 matched short trials. Finish long input and warm controls, then validate the existing Nano environment within limits. 03 requires positive qualification. Continue with 08 while measuring. Manual pre-push checklist remains open.
+Finish 01 longer-input and Nano controls. Check the management milestone review findings on provider changes during a download, cancellation and redaction. 03 requires positive qualification. Manual pre-push checklist remains open.
 
 ## Release Gate (Always Manual)
 

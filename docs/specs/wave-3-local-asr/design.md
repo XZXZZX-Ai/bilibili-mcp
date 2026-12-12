@@ -113,3 +113,39 @@ Validate timestamps in order within the Part. Preserve text-only
 results as text with zero segments and no precise navigation. Refuse
 partial requests before upload when the adapter cannot crop. Do not
 retry with wider permissions, a different service or another model.
+
+## Subtitle selection
+
+Both video tools share one standard check per new track. Rank the
+explicit language code first, then its language family, then Chinese,
+English and the remaining tracks. Prefer human tracks within a family
+unless an exact AI code was requested. Respect exclusions throughout.
+Inspect up to three eligible tracks, once for humans and twice for
+nonempty AI candidates. Only confirmed empty content, failed stability,
+the existing Chinese AI script test or a Part-duration overrun permit a
+retry. Hitting the cap with unexamined options is a resource error.
+Never infer absence from an exception.
+
+Store bounded verification metadata with a successful track. Mark a
+missing duration or sparse cues (summed cue time below 10% of a Part
+at least a minute long) as limitations, never proof of missing speech.
+Return the track immediately. Preserve absence versus rejection on the
+two description paths and the no-subtitle error. Checks use no audio.
+
+### Ticket 08 offline comparison
+
+On Windows x64, Node 26.12.1, `benchmark-transcript-cache.mjs 1`
+ran against a68ce58 and the new build in five alternating pairs.
+Both used 2,000 healthy cues, warm bootstrap metadata and the default
+500 ms admission interval. Timings cover the tool handler including
+formatting. All misses used three fixture requests and hits used zero.
+No failures. A concurrent CPU study limits interpretation of small
+timing differences. No media, network or ASR requests were made by
+this fixture.
+
+| Operation | Before median (min–max), ms | After median (min–max), ms |
+| --- | ---: | ---: |
+| Range miss | 1505.38 (1497.20–1514.03) | 1506.53 (1504.19–1519.81) |
+| Range hit | 1.76 (1.54–2.53) | 2.86 (2.02–3.28) |
+| Search miss | 1488.49 (1480.03–1493.63) | 1479.25 (1475.40–1487.31) |
+| Search hit | 2.72 (2.19–2.96) | 2.39 (2.17–3.13) |

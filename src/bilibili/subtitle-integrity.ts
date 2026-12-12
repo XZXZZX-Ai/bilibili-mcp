@@ -7,8 +7,8 @@ import type { PartInfo } from "./types.js";
 import type { SubtitleBodyItem } from "./types.js";
 
 type AiSubtitleIntegrityVerdict =
-  | { usable: true }
-  | { usable: false; reason: string };
+  | { usable: true; scriptChecked: boolean }
+  | { usable: false; reason: "unstable" | "overlong" | "wrong_language" };
 
 /**
  * 取目标 Part 的可信时长（秒）：优先精确匹配的 Part 条目；仅单 Part 且其 cid
@@ -64,21 +64,18 @@ function countLetters(text: string, pattern: RegExp): number {
 // 语言信号（仅 ai-zh）：正文达到 80 个及以上 Unicode 字母、且其中 Han 字母占比低于 10%，
 // 视为与 ai-zh 高置信不匹配；其他 ai-* 语言（ai-en/ai-ja/ai-es 等）不因非中文正文被拒绝。
 // 阈值不满足则信号 inconclusive，不得拒绝。
-function languageMismatch(body: SubtitleBodyItem[]): boolean {
+function languageMismatch(body: SubtitleBodyItem[]): boolean | undefined {
   const text = bodyText(body);
   const letters = countLetters(text, /\p{L}/u);
-  if (letters < 80) return false;
+  if (letters < 80) return undefined;
   const han = countLetters(text, /\p{Script=Han}/u);
   return han / letters < 0.1;
 }
 
-// 时长哨兵：AI 字幕基于目标视频音频生成，末段 to 不应超过视频时长；
-// 超出绝对容差（转码/取整抖动级别）即判定为跨视频串台内容（B站 ai_subtitle
-// 偶发把其他视频的字幕文件挂到目标视频轨道上，见 issue #80）。
-// 视频时长不可信时信号 inconclusive，不得拒绝。
+// Allow rounding drift before rejecting a track whose cues exceed this Part (issue #80).
 const DURATION_SLACK_SECONDS = 5;
 
-function extendsBeyondVideoDuration(
+export function extendsBeyondVideoDuration(
   body: SubtitleBodyItem[],
   videoDurationSeconds: number | undefined,
 ): boolean {
@@ -113,21 +110,16 @@ export function assessAiSubtitleIntegrity(
   if (canonicalSubtitleBody(firstBody) !== canonicalSubtitleBody(secondBody)) {
     return {
       usable: false,
-      reason: "AI subtitle returned inconsistent content across reads",
+      reason: "unstable",
     };
   }
   if (extendsBeyondVideoDuration(firstBody, videoDurationSeconds)) {
     return {
       usable: false,
-      reason:
-        "AI subtitle extends beyond video duration (likely cross-video content)",
+      reason: "overlong",
     };
   }
-  if (trackLanguage === "ai-zh" && languageMismatch(firstBody)) {
-    return {
-      usable: false,
-      reason: "AI subtitle body language does not match ai-zh",
-    };
-  }
-  return { usable: true };
+  const mismatch = trackLanguage === "ai-zh" ? languageMismatch(firstBody) : undefined;
+  if (mismatch) return { usable: false, reason: "wrong_language" };
+  return { usable: true, scriptChecked: mismatch !== undefined };
 }

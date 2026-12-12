@@ -6,20 +6,21 @@ import {
 } from "../security/operation-context.js";
 import { credentialManager, type CredentialScope } from "../utils/credentials.js";
 import type { resolvePartCid } from "./navigation.js";
-import type { SubtitleBodyItem, VideoTranscriptData } from "./types.js";
+import type { SubtitleBodyItem, SubtitleVerification, VideoTranscriptData } from "./types.js";
 
 export type ResolvedPart = Awaited<ReturnType<typeof resolvePartCid>>;
 export type TranscriptTrack = {
   segments: SubtitleBodyItem[];
   language?: string;
   text?: string;
+  verification?: SubtitleVerification;
 } & (
   | { dataSource: "subtitle" | "ai_subtitle"; asr?: never }
   | { dataSource: "asr"; asr: NonNullable<VideoTranscriptData["asr"]> }
 );
 export type TranscriptResolution =
   | { kind: "track"; track: TranscriptTrack }
-  | { kind: "absent"; reason: string };
+  | { kind: "absent"; reason: string; verification?: SubtitleVerification };
 
 interface Entry {
   part: ResolvedPart;
