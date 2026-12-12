@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { deriveAsrPaths, readAsrState, venvPythonExe, writeAsrState } from "../src/asr/state.js";
-import { runAsrInstallation, runAsrPreflight } from "../src/asr/installer.js";
+import { detectedNvidia, installImportRuntime, runAsrInstallation, runAsrPreflight } from "../src/asr/installer.js";
 import { fetchModelFixture, modelFixtureManifest, modelFixtureBody } from "./fixtures/asr-model.js";
 
 vi.mock("../src/asr/model-manifest.js", async () => ({
@@ -13,6 +13,12 @@ vi.mock("../src/asr/python-manifest.js", async () => ({
   PYTHON_ARCHIVE: {
     name: "python.tar.gz", size: 6, sha256: (await import("node:crypto")).createHash("sha256").update("python").digest("hex"),
   },
+}));
+
+const smi = vi.hoisted(() => vi.fn());
+vi.mock("child_process", async original => ({
+  ...await original<typeof import("node:child_process")>(),
+  spawnSync: smi,
 }));
 
 let root: string;
@@ -141,4 +147,62 @@ it.skipIf(!windows)("preserves the previous model and marker if the new speech p
   expect(fs.readFileSync(paths.stateFile)).toEqual(before);
   expect(fs.readFileSync(python, "utf8")).toBe("old");
   expect(fs.readdirSync(root).some(name => name.includes("staging"))).toBe(false);
+});
+
+it.skipIf(!windows)("can install just the verified runtime for an import without system Python", async () => {
+  const { spawnFn, fetchFn } = setup();
+  const paths = deriveAsrPaths(root);
+  const normal = spawnFn.getMockImplementation()!;
+  spawnFn.mockImplementation(async (exe, args) => args.includes("--version") && !exe.startsWith(root + path.sep)
+    ? { code: 1, stdout: "", stderr: "" } : normal(exe, args));
+  const check = { asrBase: root, runtimeOnly: true, spawnFn };
+  expect(await runAsrPreflight({ ...check, pythonOverride: "unavailable" })).toMatchObject({ ok: false });
+  expect(await runAsrPreflight(check)).toMatchObject({ ok: true, portable: true, modelDownloadBytes: 0 });
+  expect(fetchFn).not.toHaveBeenCalled();
+  await installImportRuntime(paths, spawnFn, undefined, fetchFn);
+  expect(fetchFn).toHaveBeenCalledOnce();
+  expect(fs.existsSync(venvPythonExe(paths.venv))).toBe(true);
+  expect(fs.existsSync(paths.model)).toBe(false);
+  expect(fs.existsSync(paths.stateFile)).toBe(false);
+});
+
+it.skipIf(!windows)("supplies ProgramFiles only to the system NVIDIA detector without credentials", () => {
+  vi.stubEnv("ProgramFiles", "C:\\Program Files");
+  vi.stubEnv("BILIBILI_SESSDATA", "fake-marker");
+  vi.spyOn(fs, "existsSync").mockReturnValueOnce(true);
+  smi.mockImplementationOnce((file, _args, options) => {
+    expect(file).toBe(path.join(process.env.SystemRoot!, "System32", "nvidia-smi.exe"));
+    expect(JSON.stringify(options.env)).not.toContain("fake-marker");
+    return options.env.ProgramFiles === "C:\\Program Files"
+      ? { status: 0, stdout: "NVIDIA GeForce" } : { status: 255, stdout: "Failed to initialize NVML" };
+  });
+  expect(detectedNvidia()).toBe(true);
+});
+
+it("does not promise runtime-only reuse over an existing damaged environment", async () => {
+  const paths = deriveAsrPaths(root);
+  fs.mkdirSync(paths.venv);
+  const { spawnFn } = setup();
+  const result = await runAsrPreflight({ asrBase: root, runtimeOnly: true, spawnFn });
+  expect(result).toMatchObject({ ok: false, suggestion: expect.stringContaining("修复") });
+  expect(spawnFn).not.toHaveBeenCalled();
+});
+
+it.skipIf(!windows)("switches to the installed provider only when the ready marker is published", async () => {
+  const { options } = setup();
+  const paths = deriveAsrPaths(path.join(root, "managed"));
+  const file = paths.root + ".local.json";
+  const previous = JSON.stringify({ kind: "service", endpoint: "http://127.0.0.1:3000", model: "test", format: "json", useKey: false });
+  fs.writeFileSync(file, previous);
+  const rename = fs.renameSync;
+  const fail = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+    if (to === paths.stateFile) throw new Error("cannot publish");
+    rename(from, to);
+  });
+  const settings = { ...options, asrBase: paths.root };
+  expect((await runAsrInstallation(settings)).success).toBe(false);
+  expect(fs.readFileSync(file, "utf8")).toBe(previous);
+  fail.mockRestore();
+  expect((await runAsrInstallation(settings)).success).toBe(true);
+  expect(fs.existsSync(file)).toBe(false);
 });

@@ -9,9 +9,9 @@ import { transcribeService } from "./service.js";
 import { parseService, type LocalService } from "./service-config.js";
 import { probeAudio, acquireAsrInstallLock, installImportRuntime, verifyInstalledDeviceReadiness } from "./installer.js";
 import {
-  ASR_MODEL_SPECS, deriveAsrPaths, readAsrState, type AsrDevicePreference, type AsrModelKey,
+  ASR_MODEL_SPECS, deriveAsrPaths, readAsrState, writeAsrState, type AsrDevicePreference, type AsrModelKey,
 } from "./state.js";
-import { externalDirectory, hasRuntime, regularFile, saveSelection, verifyNano, verifyWeights, type NanoEnvironment } from "./selection.js";
+import { activateManaged, externalDirectory, hasRuntime, regularFile, saveSelection, verifyNano, verifyWeights, type NanoEnvironment } from "./selection.js";
 
 export async function discoverModels(directory?: string, signal?: AbortSignal) {
   const results: { directory: string; model: AsrModelKey }[] = [];
@@ -103,19 +103,30 @@ export async function connectService(config: LocalService, signal?: AbortSignal)
   saveSelection(service);
 }
 
-export async function testProvider(managed = false, signal?: AbortSignal) {
+export async function testProvider(managed = false, signal?: AbortSignal, preference?: AsrDevicePreference) {
   const paths = deriveAsrPaths();
-  const provider = managed
-    ? { kind: "faster-whisper" as const, paths, state: readAsrState(paths.stateFile) }
-    : readAsrProvider(paths);
-  if (provider.kind === "service") return probeService(provider, signal);
-  if (provider.kind === "funasr") return probeNano(provider, signal);
-  const { state } = provider;
-  if (state.kind !== "ready" || !state.modelKey || !state.executionProfile ||
-      !await verifyWeights(provider.paths.model, state.modelKey, signal)) {
-    throw new Error("模型或环境不完整。");
+  const release = managed ? acquireAsrInstallLock(paths.root) : undefined;
+  try {
+    const provider = managed
+      ? { kind: "faster-whisper" as const, paths, state: readAsrState(paths.stateFile) }
+      : readAsrProvider(paths);
+    if (provider.kind === "service") return probeService(provider, signal);
+    if (provider.kind === "funasr") return probeNano(provider, signal);
+    const { state } = provider;
+    if (state.kind !== "ready" || !state.modelKey || (!managed && !state.executionProfile) ||
+        !await verifyWeights(provider.paths.model, state.modelKey, signal)) {
+      throw new Error("模型或环境不完整。");
+    }
+    const device = preference ?? state.executionProfile?.device ?? "auto";
+    const result = await verifyInstalledDeviceReadiness(provider.paths, device, signal, undefined, state.profile);
+    throwIfAborted(signal);
+    if (!managed) return;
+    activateManaged(paths, () => {
+      if (state.executionProfile?.device !== result.executionProfile.device) {
+        writeAsrState(paths.stateFile, state.modelKey, { ...result, profile: state.profile });
+      }
+    });
+  } finally {
+    release?.();
   }
-  await verifyInstalledDeviceReadiness(provider.paths, state.executionProfile.device, signal, undefined, state.profile);
-  throwIfAborted(signal);
-  if (managed) unlinkProvider();
 }

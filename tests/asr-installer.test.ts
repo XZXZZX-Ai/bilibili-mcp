@@ -3775,6 +3775,7 @@ describe("runAsrInstallation device readiness", () => {
         success: false,
         failureCategory: "model_probe_failed",
         failureDevice: "cuda",
+        allowFallback: false,
       });
       expect(profiles).toEqual(["cuda/float16"]);
       expect(fs.readFileSync(stateFile, "utf8")).toBe(previousState);

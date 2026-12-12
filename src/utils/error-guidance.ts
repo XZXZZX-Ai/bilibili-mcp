@@ -187,11 +187,11 @@ export function buildStructuredErrorPayload(
         en: "Local ASR is not ready.",
         zh: "本地 ASR 尚未就绪。",
         stepsEn: [
-          "Run `npx -y @xzxzzx/bilibili-mcp@latest setup` outside the MCP call.",
+          "Run `npx -y @xzxzzx/bilibili-mcp@latest setup --asr` outside MCP to reuse, test or install a local model.",
           "Inspect `npx -y @xzxzzx/bilibili-mcp@latest doctor --json` before retrying.",
         ],
         stepsZh: [
-          "请在 MCP 调用之外运行 `npx -y @xzxzzx/bilibili-mcp@latest setup`。",
+          "请在 MCP 外运行 `npx -y @xzxzzx/bilibili-mcp@latest setup --asr`，可复用已有模型、试跑或安装。",
           "重试前请检查 `npx -y @xzxzzx/bilibili-mcp@latest doctor --json`。",
         ],
       },

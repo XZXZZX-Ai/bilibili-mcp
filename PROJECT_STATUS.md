@@ -75,10 +75,11 @@ Use [the ticket index](docs/specs/wave-3-local-asr/spec.md#delivery-order) and [
 | 04–06 review | Reproduced and blocked stale provider uploads, model changes, split credentials, unsafe POSIX selection permissions, uncancelled management probes and optional external program launches. | 314 focused tests, 1,542 passed, 2 skipped. Fake-IP 128. Both entries 15,934 bytes. `provider-boundaries-110849-proof.json`. |
 | 01 | [Qualification](docs/specs/wave-3-local-asr/01-qualification.md) supports small with bounded Mandarin on Windows x64 CPU. SenseVoice deferred on weight terms. Separate Nano GPU attempt failed. | 25 cold trials, 5 warm pairs, silence and 4 longer CPU trials. Synthetic audio only. `profiles-110424.json`. 15/16 starts under 7 s for bounded Mandarin. Reviewed measured DLL terms and portable Python SHA. |
 | 03 | Verified Windows x64 portable installation and CPU recognition with local small artifacts. Short 18.941 s, long 82.382 s and 16/16 starts after the pause fix. Repaired deep Windows staging and provider recovery. | `t03b-113126-proof.json` 1,551 passed, 2 skipped. Fake-IP 128. Both entries 15,934 bytes. One 10 s build hook timeout during concurrent CPU work passed separately (12/12) and in this full run without a timeout increase. |
+| 07 | Setup keeps working selections, offers v1 or imported reuse, estimates space and distinguishes a GPU detected on Windows from verified acceleration. Reprobe before switching. Preserve a local backup on failed restoration. | `t07c-115143-proof.json` 1,569 passed, 2 skipped, Fake-IP 128, 12 tools, 15,934 bytes. Four prior timeouts passed in a 15-test isolated replay and in the full two-worker suite at unchanged thresholds. Real detector matched NVIDIA after scoping ProgramFiles to that probe. |
 
 ## Next Action
 
-07 setup and device recommendations next. Nano direct CPU diagnostic exited without a transcript. Automatic selection remains off by default. Manual pre-push checklist remains open.
+09 local presets and automatic work budget next. On demand stays the default. Real Nano inference is unverified. Keep the live human checklist open until a dated report is available.
 
 ## Release Gate (Always Manual)
 

@@ -1,3 +1,4 @@
+import "./fixtures/setup-asr.js";
 import { readFile, stat } from "node:fs/promises";
 import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";

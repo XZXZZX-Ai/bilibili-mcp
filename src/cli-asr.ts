@@ -1,7 +1,42 @@
+import os from "node:os";
+import { AsrReadinessError, detectedNvidia, runAsrPreflight, supportsMandarin } from "./asr/installer.js";
 import { connectService, connectNano, discoverModels, importModel, removeManagedModel, testProvider, unlinkProvider } from "./asr/management.js";
 import { activeAsrSummary } from "./asr/provider.js";
 import { hasRuntime } from "./asr/selection.js";
-import { deriveAsrPaths, readAsrState, type AsrDevicePreference, type AsrModelKey } from "./asr/state.js";
+import { deriveAsrPaths, readAsrState, type AsrDevicePreference, type AsrModelKey, type LocalAsrSummary } from "./asr/state.js";
+
+interface Reuse {
+  device: AsrDevicePreference;
+  source: "managed" | { directory: string; install: boolean };
+}
+
+export async function reuseModel(
+  { source, device }: Reuse, ask: (question: string) => Promise<string>, signal?: AbortSignal,
+) {
+  const activate = (preference: AsrDevicePreference) => source === "managed"
+    ? testProvider(true, signal, preference)
+    : importModel(source.directory, preference, source.install, signal);
+  try {
+    await activate(device);
+  } catch (error) {
+    if (device !== "cuda" || !(error instanceof AsrReadinessError) || !error.allowFallback || signal?.aborted) throw error;
+    if (!/^y(es)?$/i.test((await ask("CUDA 验证失败，改用 CPU 验证并切换？[y/N] ")).trim())) throw error;
+    await activate("cpu");
+  }
+  console.log("已验证并切换到本机模型。");
+}
+
+function describeDevice(device: AsrDevicePreference) {
+  if (device === "auto") return "尝试现有 GPU，失败后自动验证 CPU";
+  return device === "cuda" ? "指定 CUDA，使用前验证" : "CPU INT8";
+}
+
+function explainCpu(verifiedGpu: boolean) {
+  if (verifiedGpu || detectedNvidia()) {
+    console.log("💡 已检测到 NVIDIA 显卡。轻量中文模型在 CPU 上也能高效运行，使用 CPU 可为其他任务保留显卡资源。" +
+      (verifiedGpu ? "你也可以选择 GPU 加速。" : ""));
+  }
+}
 
 export async function manageAsr(
   ask: (question: string) => Promise<string>,
@@ -75,9 +110,14 @@ export async function manageAsr(
     if (await ask(`重新安装托管 ${model} 并切换，可能下载运行库和权重。输入 y 确认 > `) === "y") return model;
     return;
   }
-  if (action === "test" || action === "managed") {
-    await testProvider(action === "managed", signal);
-    console.log(action === "managed" ? "验证通过，已切回托管模型。" : "本机推理测试通过。");
+  if (action === "managed") {
+    const device = preference === "auto" ? managed.executionProfile?.device ?? "auto" : preference;
+    await reuseModel({ source: "managed", device }, ask, signal);
+    return;
+  }
+  if (action === "test") {
+    await testProvider(false, signal);
+    console.log("本机推理测试通过。");
     return;
   }
   if (action === "find" || action === "import") {
@@ -97,10 +137,65 @@ export async function manageAsr(
     }
     if (!directory) return;
     const install = !hasRuntime(paths.venv);
+    if (install && supportsMandarin) console.log("若缺少 Python，将额外下载约 22 MB 的独立 Python。");
     if (install && await ask("需要安装本地运行库，无需下载权重。输入 y 确认 > ") !== "y") return;
-    await importModel(directory, preference, install, signal);
-    console.log("已验证并切换到用户模型。可随时解除关联。");
+    await reuseModel({ source: { directory, install }, device: preference }, ask, signal);
+    console.log("用户模型可随时解除关联。");
     return;
   }
   throw new Error("未知管理操作。");
+}
+
+export async function recommendAsr(current: LocalAsrSummary, requested?: AsrDevicePreference) {
+  const ready = current.status === "ready" && current.device_readiness === "ready";
+  const verifiedGpu = ready && current.device === "cuda" && current.model === "small";
+  if (ready && (!requested || requested === "auto" || current.device === requested || current.ownership)) {
+    if (current.ownership && requested && requested !== "auto" && current.device !== requested) {
+      console.log("保留当前配置不会更改外部模型或服务的设备。可输入 m 重新连接，或选择托管模型应用设备偏好。");
+    } else if (verifiedGpu) console.log("推荐保留 GPU。small 已通过 CUDA 验证，实测连续识别有收益，短音频可能受冷启动影响。");
+    console.log("回车保留当前配置，无需下载。选择其他模型可重新配置。");
+    return { choice: "keep" };
+  }
+  const available = Math.floor(os.freemem() / 1048576);
+  console.log(`可用内存约 ${available} MiB，系统内存约 ${Math.floor(os.totalmem() / 1048576)} MiB。`);
+  if (available < 1024) console.log("可用内存较少，建议先释放内存或考虑 tiny。");
+  const paths = deriveAsrPaths();
+  const managed = readAsrState(paths.stateFile);
+  if (managed.kind === "ready" && managed.modelKey) {
+    const device = requested ?? managed.executionProfile?.device ?? "auto";
+    console.log(`推荐复用托管 ${managed.modelKey}，${describeDevice(device)}。回车校验并切换，无需下载。`);
+    if (managed.profile && device === "cpu") explainCpu(verifiedGpu);
+    return { choice: "reuse", reuse: { source: "managed" as const, device } };
+  }
+  const found = (await discoverModels()).at(-1);
+  const install = !found || !hasRuntime(paths.venv);
+  const profile = !found && supportsMandarin ? "mandarin" : undefined;
+  const modelKey = found?.model ?? "small";
+  const budget = install ? await runAsrPreflight({ modelKey, profile, runtimeOnly: !!found }) : undefined;
+  if (budget && !budget.ok) {
+    console.log(`${budget.reason} ${budget.suggestion} 回车跳过，也可以选择其他模型。`);
+    return { choice: "q" };
+  }
+  const device: AsrDevicePreference = requested ?? (profile ? "cpu" : "auto");
+  const deviceLabel = describeDevice(device);
+  if (found) {
+    console.log(`推荐复用已校验的 ${modelKey}，无需下载权重。自动识别语言，${deviceLabel}，原文件由你管理。`);
+  } else {
+    console.log(profile ? `推荐 Windows x64 中文分段 small，适合中文和中英混合课程，${deviceLabel}。`
+      : `推荐 ${modelKey}，自动识别语言，${deviceLabel}。`);
+    console.log(budget?.modelDownloadBytes ? `权重预计还需 ${(budget.modelDownloadBytes / 1e6).toFixed(1)} MB。`
+      : "可复用已有权重或缓存，校验失败时需重新下载。");
+  }
+  if (budget) {
+    const runtime = budget.portable ? "独立 Python 约 22 MB" : "使用本地 Python";
+    console.log(`${runtime}，另需运行库，依赖下载量不固定。`);
+    console.log(`磁盘预留约 ${Math.ceil(budget.requiredBytes / 1048576)} MiB，可用 ${Math.floor(budget.availableBytes / 1048576)} MiB。`);
+  }
+  if (found) {
+    console.log("回车同意上述操作，验证设备后切换。");
+    return { choice: "reuse", reuse: { source: { directory: found.directory, install }, device } };
+  }
+  if (profile && device === "cpu") explainCpu(false);
+  console.log("回车接受推荐并安装。");
+  return { choice: profile ? "zh" : modelKey };
 }

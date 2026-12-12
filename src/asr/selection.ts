@@ -143,6 +143,21 @@ export function readSelection(paths: AsrPaths): ImportedModel | NanoEnvironment 
   return { kind: "invalid" };
 }
 
+export function activateManaged(paths: AsrPaths, publish: () => void): void {
+  const file = selectionFile(paths);
+  if (!fs.existsSync(file)) return publish();
+  const backup = file + ".backup-" + randomUUID();
+  fs.renameSync(file, backup);
+  try {
+    publish();
+  } catch (error) {
+    fs.copyFileSync(backup, file, fs.constants.COPYFILE_EXCL);
+    fs.unlinkSync(backup);
+    throw error;
+  }
+  try { fs.unlinkSync(backup); } catch { /* An inactive backup cannot undo a successful switch. */ }
+}
+
 export function saveSelection(selection: ImportedModel | NanoEnvironment | LocalService | undefined, paths = deriveAsrPaths()): void {
   const file = selectionFile(paths, selection !== undefined);
   if (!selection) {

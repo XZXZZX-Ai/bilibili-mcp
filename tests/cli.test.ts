@@ -1,3 +1,4 @@
+import "./fixtures/setup-asr.js";
 import fs from "fs";
 import os from "os";
 import path from "path";
@@ -762,7 +763,8 @@ describe("setup credential loadability", () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     const askHiddenFn = vi.fn()
       .mockResolvedValueOnce("y")
-      .mockResolvedValueOnce("");
+      .mockResolvedValueOnce("")
+      .mockResolvedValueOnce("n");
     process.exitCode = undefined;
 
     await setupCredentials(

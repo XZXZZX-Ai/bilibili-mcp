@@ -38,8 +38,7 @@ import {
   type AsrModelKey,
   type AsrModelSpec,
 } from "./asr/state.js";
-import { manageAsr } from "./cli-asr.js";
-import { unlinkProvider } from "./asr/management.js";
+import { manageAsr, recommendAsr, reuseModel } from "./cli-asr.js";
 import { activeAsrSummary } from "./asr/provider.js";
 import { runAsrInstallation, runAsrPreflight, supportsMandarin, type InstallResult } from "./asr/installer.js";
 
@@ -55,6 +54,7 @@ type AsrSetupResult = Pick<
   | "error"
   | "executionProfile"
   | "failureCategory"
+  | "allowFallback"
   | "failureDevice"
   | "gpuFailureCategory"
 >;
@@ -639,13 +639,12 @@ export async function setupCredentials(
     }
   }
 
-  // Read local readiness without installing or probing devices again.
   const asrState = activeAsrSummary();
   const reuseAsr = asrState.status === "ready" && asrState.device_readiness === "ready";
   console.log("");
   if (reuseAsr) {
-    console.log(`ASR 已安装并就绪：${asrState.model} / ${asrState.device} / ${asrState.compute_type ?? "用户环境"}`);
-    console.log("重新配置会重建运行环境并验证设备；相同模型复用文件，更换模型需下载。");
+    console.log(`ASR 已安装并就绪：${asrState.model} / ${asrState.device ?? "本机服务"} / ${asrState.compute_type ?? "用户环境"}`);
+    console.log("保留或验证当前模型无需重装。选择新安装会重建运行环境，可能下载权重。");
   } else {
     if (!options.asr) {
       console.log("ASR 语音识别（可选）：安装本地 faster-whisper 模型，");
@@ -667,33 +666,44 @@ export async function setupCredentials(
   }
 
   console.log("");
-  console.log("请选择模型（输入数字或名称，Enter 默认推荐 small）：");
+  const recommendation = await recommendAsr(asrState, options.asrDevice);
+  console.log("请选择模型，或输入 q 退出。以下选项自动识别语言。");
   for (let i = 0; i < ASR_MODEL_SPECS.length; i++) {
     const spec = ASR_MODEL_SPECS[i];
-    const marker = spec.key === "small" ? " [推荐]" : "";
+    const marker = spec.key === recommendation.choice ? " [推荐]" : "";
     console.log(
       `  ${i + 1}. ${spec.key}（约 ${spec.approximateMB} MB）${marker} — ${ASR_MODEL_TIER_DESCRIPTIONS[spec.key]}`,
     );
   }
 
   if (supportsMandarin) console.log("  zh. small 中文分段，Windows x64，默认 CPU，独立 Python 约 22 MB，另需运行库和模型。");
-  console.log("  m. 管理模型、导入或测试 · q. 退出");
+  console.log("  a. 高级设置 · m. 管理模型、导入或测试 · q. 退出");
   let profile: "mandarin" | undefined;
   let repair = false;
   let modelKey: AsrModelKey | null = null;
   while (modelKey === null) {
-    const choice = await askMenu("> ");
-    if (choice.trim().toLowerCase() === "q") return;
-    if (supportsMandarin && choice.trim().toLowerCase() === "zh") {
+    const choice = (await askMenu("> ")).trim().toLowerCase() || recommendation.choice;
+    if (choice === "q" || (choice === "keep" && reuseAsr)) return;
+    if (choice === "a") {
+      console.log("高级设置可输入 m 查看导入、试跑、本机服务和修复。");
+      console.log("用 setup --asr --asr-device cpu 指定 CPU，auto 先验证已有加速，再回退到 CPU。不会安装显卡依赖。");
+      if (asrState.device === "cuda") console.log("已验证的 GPU 也可用 --asr-device cuda 指定。");
+      continue;
+    }
+    if (supportsMandarin && choice === "zh") {
       modelKey = "small";
       profile = "mandarin";
       break;
     }
-    if (choice.trim().toLowerCase() === "m") {
+    if (choice === "m" || (choice === "reuse" && recommendation.reuse)) {
       const controller = new AbortController();
       const cancel = () => controller.abort();
       process.once("SIGINT", cancel);
       try {
+        if (choice === "reuse" && recommendation.reuse) {
+          await reuseModel(recommendation.reuse, askMenu, controller.signal);
+          return;
+        }
         const requested = await manageAsr(askMenu, devicePreference, controller.signal);
         if (!requested) return;
         modelKey = requested;
@@ -710,19 +720,21 @@ export async function setupCredentials(
     }
     modelKey = parseModelChoice(choice);
     if (modelKey === null) {
-      console.log(`无效选择，请输入 1/2/3 或 tiny/base/small，或直接按 Enter 选择 small。`);
+      console.log("无效选择，请输入 1/2/3、模型名称、m 管理或 q 退出。");
     }
   }
 
   const spec = resolveModelSpec(modelKey);
   console.log(`已选择：${spec.key}（约 ${spec.approximateMB} MB）`);
   const device = profile && options.asrDevice === undefined ? "cpu" : devicePreference;
-  const result = profile ? await runAsr(modelKey, device, repair, profile)
-    : repair ? await runAsr(modelKey, device, true) : await runAsr(modelKey, device);
-
-  if (!reportAsrSetupResult(result, device)) {
-    process.exitCode = 1;
-  }
+  const install = (choice: AsrDevicePreference) => profile ? runAsr(spec.key, choice, repair, profile)
+    : repair ? runAsr(spec.key, choice, true) : runAsr(spec.key, choice);
+  const result = await install(device);
+  if (reportAsrSetupResult(result, device)) return;
+  if (device === "cuda" && result.failureCategory && result.allowFallback !== false &&
+      /^y(es)?$/i.test((await askMenu("改为 CPU 重试安装并验证？可能重新下载运行库。[y/N] ")).trim()) &&
+      reportAsrSetupResult(await install("cpu"), "cpu")) return;
+  process.exitCode = 1;
 }
 
 async function runAsrSetup(
@@ -741,12 +753,10 @@ async function runAsrSetup(
       if (!preflight.ok) return { success: false, error: `${preflight.reason} ${preflight.suggestion}` };
       if (profile) console.log(`安装预检需要约 ${Math.ceil(preflight.requiredBytes / 1048576)} MiB 磁盘空间，当前可用 ${Math.floor(preflight.availableBytes / 1048576)} MiB。`);
     }
-    const result = await runAsrInstallation({
+    return await runAsrInstallation({
       modelKey, devicePreference, repair, profile, signal: controller.signal,
       onStage: (stage) => console.log(`  ${stage}`),
     });
-    if (result.success) unlinkProvider();
-    return result;
   } finally {
     process.removeListener("SIGINT", cancel);
   }
@@ -789,7 +799,7 @@ export function createCli() {
     .option("--asr", "跳过登录，直接安装、修复或重新配置本地 ASR")
     .option("--non-interactive", "非交互模式（与 --asr 同用时需指定 --asr-model）")
     .option("--asr-model <tiny|base|small>", "非交互模式下的 ASR 模型（需与 --non-interactive 同用）")
-    .option("--asr-device <auto|cpu|cuda>", "ASR 设备偏好（默认 auto，非交互模式下需指定 --asr-model）")
+    .option("--asr-device <auto|cpu|cuda>", "ASR 设备偏好（中文分段默认 cpu，其他默认 auto，非交互模式下需指定 --asr-model）")
     .action(async (cmdOptions: { asr?: boolean; nonInteractive?: boolean; asrModel?: string; asrDevice?: string }) => {
       const options: SetupCredentialsOptions = {
         asr: cmdOptions.asr,

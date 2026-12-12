@@ -198,3 +198,34 @@ Keep validated profile intent if managed files go missing. Recheck
 the VAD on local retest. Reuse verified read-only shared weights while
 rejecting shared writable cache files. Split at one-second word gaps
 only with complete text agreement, per the packaged comparison.
+
+## Ticket 07 · A reversible first choice
+
+The CLI reads the selected summary. Declining setup or keeping a working
+selection costs no discovery or device probe. On a first or broken
+installation, check the exact local snapshots before suggesting a
+download. A local trial still precedes adoption. The confirmation
+identifies runtime downloads separately from weights. Pressing Enter
+accepts only the displayed action. Always retain an exit and explicit
+model and device controls. Preserve scripted setup flags.
+
+Use the measured Windows x64 small path where available. A successful
+saved small CUDA probe and evidence of better repeated inference on
+the measured model support keeping GPU for sustained work. The earlier
+cold result for short Mandarin may favor CPU. Card detection alone
+carries no speed claim. Respect explicit CPU or CUDA and ask before a
+CPU retry of failed explicit CUDA. Explicit auto allows the existing
+probe and fallback. Never provision GPU libraries. Display free RAM
+and disk in the installation decision. Less than 1 GiB of available
+memory merits a warning in view of the ~707 MiB short trial peak and
+other client processes. This is advisory. Use the installer's disk
+preflight and retain its hard failure. Do not guess transitive costs.
+
+The recommendation also considers recoverable v1 profiles and an
+inactive managed profile when an external selection is unavailable.
+Recheck the weights and device before updating the managed marker.
+Explicit CUDA reuse can retry on CPU with consent. An existing damaged
+runtime blocks a runtime-only import until repair. With no local Python,
+Windows x64 may use the same checked portable archive for an import.
+The local NVIDIA detector needed ProgramFiles to initialize NVML here
+(exit 255 without it, exit 0 with it). Only this process receives it.

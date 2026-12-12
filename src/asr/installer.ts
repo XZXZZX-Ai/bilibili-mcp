@@ -1,4 +1,4 @@
-import { spawn } from "child_process";
+import { spawn, spawnSync } from "child_process";
 import { randomUUID } from "crypto";
 import fs from "fs";
 import os from "os";
@@ -11,7 +11,7 @@ import {
   nearestSafeDirectory,
   parseNoProxySubnets,
 } from "./model-download.js";
-import { regularFile, verifyWeights } from "./selection.js";
+import { activateManaged, regularFile, verifyWeights } from "./selection.js";
 import { modelFileManifest } from "./model-manifest.js";
 import {
   ASR_CUDA_EXECUTION_PROFILE,
@@ -56,6 +56,17 @@ const VENV_RUNTIME_BUDGET_BYTES = 512 * 1024 * 1024;
 const MANDARIN_WHEELS = ["--only-binary=:all:", "--no-cache-dir", "--no-compile", "av==18.1.0", "numpy==2.5.2", "onnxruntime==1.29.0"];
 export const supportsMandarin = process.platform === "win32" && process.arch === "x64";
 const systemTar = path.join(process.env.SystemRoot ?? "", "System32", "tar.exe");
+
+export function detectedNvidia(): boolean {
+  if (!supportsMandarin || !path.isAbsolute(systemTar)) return false;
+  const file = path.join(path.dirname(systemTar), "nvidia-smi.exe");
+  if (!fs.existsSync(file)) return false;
+  const probe = spawnSync(file, ["--query-gpu=name", "--format=csv,noheader"], {
+    env: { ...buildAsrChildEnv(process.env), ProgramFiles: process.env.ProgramFiles },
+    windowsHide: true, timeout: 2_000, maxBuffer: 4096, encoding: "utf8",
+  });
+  return probe.status === 0 && /\bNVIDIA\b/i.test(probe.stdout);
+}
 const PYTHON_PREFLIGHT_TIMEOUT_MS = 5_000;
 const INSTALL_OWNER = /^\.setup-owner-([1-9]\d{0,9})$/;
 
@@ -672,6 +683,7 @@ export interface InstallResult {
   pythonPath?: string;
   executionProfile?: AsrExecutionProfile;
   failureCategory?: AsrFailureCategory;
+  allowFallback?: boolean;
   failureDevice?: AsrExecutionProfile["device"];
   gpuFailureCategory?: AsrFailureCategory;
   asrPaths: AsrPaths;
@@ -806,6 +818,7 @@ type AsrPreflightResult =
       modelSpec: AsrModelSpec;
       hasReadyInstallation: boolean;
       modelBudgetBytes: number;
+      modelDownloadBytes: number;
       requiredBytes: number;
       availableBytes: number;
     }
@@ -823,6 +836,9 @@ export async function runAsrPreflight(options: AsrPreflightOptions = {}): Promis
     const existing = nearestSafeDirectory(paths.root, lstatSync);
     if (existing === null) {
       return { ok: false, reason: "ASR 路径被文件或符号链接占用。", suggestion: pathSuggestion };
+    }
+    if (options.runtimeOnly && lstatSync(paths.venv, { throwIfNoEntry: false })) {
+      return { ok: false, reason: "已有运行目录。", suggestion: "请先用 m 管理并修复托管运行环境。" };
     }
     existingPath = existing;
     fs.accessSync(existingPath, fs.constants.R_OK | fs.constants.W_OK | fs.constants.X_OK);
@@ -845,11 +861,13 @@ export async function runAsrPreflight(options: AsrPreflightOptions = {}): Promis
     ? await verifyWeights(paths.model, modelSpec.key, options.signal).catch(() => false)
     : hasReadyInstallation);
   const modelBudgetBytes = reusable || options.runtimeOnly ? 0 : modelInstallBudgetBytes(modelSpec);
+  let modelDownloadBytes = 0;
   let requiredBytes = VENV_RUNTIME_BUDGET_BYTES + modelBudgetBytes;
   if (modelBudgetBytes > 0) {
     try {
       const { modelBytes, cachedBytes } = modelDownloadBudget(paths.root, modelSpec);
-      requiredBytes += modelBytes - cachedBytes;
+      modelDownloadBytes = modelBytes - cachedBytes;
+      requiredBytes += modelDownloadBytes;
     } catch {
       return { ok: false, reason: "ASR 下载缓存包含不安全或不可访问的路径。", suggestion: pathSuggestion };
     }
@@ -861,13 +879,7 @@ export async function runAsrPreflight(options: AsrPreflightOptions = {}): Promis
   }
   const existingPortable = hasReadyInstallation && supportsMandarin &&
     fs.existsSync(path.join(path.dirname(managedPython), "python313.dll"));
-  const portable = !pythonOverride?.trim() && (options.profile === "mandarin" || existingPortable);
-  if (portable) {
-    requiredBytes += 128 * 1024 * 1024;
-    if (!path.isAbsolute(systemTar) || !fs.existsSync(systemTar) || !regularFile(systemTar)) {
-      return { ok: false, reason: "Windows 系统解压工具不可用。", suggestion: "请检查系统 tar.exe，或指定本地 Python 3.13。" };
-    }
-  }
+  let portable = !pythonOverride?.trim() && (options.profile === "mandarin" || existingPortable);
   const candidates = hasReadyInstallation && !pythonOverride?.trim()
     ? [pythonCommandForVenv(paths.venv), ...defaultCandidates()]
     : undefined;
@@ -887,16 +899,25 @@ export async function runAsrPreflight(options: AsrPreflightOptions = {}): Promis
     if (options.signal?.aborted) {
       return { ok: false, reason: "ASR 预检已取消。", suggestion: "需要继续时可重新运行 setup --asr。" };
     }
-    return {
-      ok: false,
-      reason: probe.signal.aborted ? "未能在 5 秒内确认 Python 3.9+ 可用。" : "未找到可运行的 Python 3.9+。",
-      suggestion: "请安装 Python 3.9+，或将 BILIBILI_ASR_PYTHON 指向可用的 Python 可执行文件。",
-    };
+    if (!supportsMandarin || !options.runtimeOnly || pythonOverride?.trim()) {
+      return {
+        ok: false,
+        reason: probe.signal.aborted ? "未能在 5 秒内确认 Python 3.9+ 可用。" : "未找到可运行的 Python 3.9+。",
+        suggestion: "请安装 Python 3.9+，或将 BILIBILI_ASR_PYTHON 指向可用的 Python 可执行文件。",
+      };
+    }
+    portable = true;
   } finally {
     clearTimeout(probeTimeout);
     unlinkAbort();
   }
 
+  if (portable) {
+    requiredBytes += 128 * 1024 * 1024;
+    if (!path.isAbsolute(systemTar) || !fs.existsSync(systemTar) || !regularFile(systemTar)) {
+      return { ok: false, reason: "Windows 系统解压工具不可用。", suggestion: "请检查系统 tar.exe，或指定本地 Python 3.13。" };
+    }
+  }
   let availableBytes: number;
   try {
     const stats = fs.statfsSync(existingPath);
@@ -915,14 +936,31 @@ export async function runAsrPreflight(options: AsrPreflightOptions = {}): Promis
       suggestion: "请在目标磁盘释放空间，或选择更小的模型后重试。",
     };
   }
-  return { ok: true, python, portable, profile: options.profile, modelSpec, hasReadyInstallation, modelBudgetBytes, requiredBytes, availableBytes };
+  return { ok: true, python, portable, profile: options.profile, modelSpec, hasReadyInstallation, modelBudgetBytes, modelDownloadBytes, requiredBytes, availableBytes };
 }
 
-export async function installImportRuntime(paths: AsrPaths, spawn: typeof execFile = execFile, signal?: AbortSignal) {
+async function deployPortablePython(
+  root: string, target: string, spawnFn: typeof execFile, options: Parameters<typeof downloadPortablePython>[1],
+) {
+  const archive = await downloadPortablePython(root, options);
+  const command = pythonCommandForVenv(target);
+  const bin = path.dirname(command.executable);
+  fs.mkdirSync(bin, { mode: 0o700 });
+  const unpacked = await spawnFn(systemTar, ["-xf", archive, "--strip-components", "1", "-C", bin]);
+  if (unpacked.code !== 0 || nearestSafeDirectory(bin) !== bin || !regularFile(command.executable)) {
+    throw new Error("独立 Python 解压失败。");
+  }
+  const version = await spawnFn(command.executable, ["-I", "--version"]);
+  if (version.code !== 0 || version.stdout.trim() !== "Python 3.13.18") throw new Error("独立 Python 未通过验证。");
+  return command;
+}
+
+export async function installImportRuntime(
+  paths: AsrPaths, spawn: typeof execFile = execFile, signal?: AbortSignal, fetchFn?: typeof fetch,
+) {
   const spawnFn: typeof execFile = (file, args, operation, env) => spawn(file, args, operation ?? signal, env);
   const check = await runAsrPreflight({ asrBase: paths.root, runtimeOnly: true, spawnFn, signal });
   if (!check.ok) throw new Error(check.reason);
-  if (!check.python) throw new Error("缺少本地 Python。");
   const release = acquireAsrInstallLock(paths.root);
   let staging: string | undefined;
   try {
@@ -930,8 +968,10 @@ export async function installImportRuntime(paths: AsrPaths, spawn: typeof execFi
       throw new Error("已有运行目录，请先诊断或修复。");
     }
     staging = prepareRuntimeStaging(paths);
-    const python = await createVenv(check.python, staging, spawnFn);
-    await installRuntime(python, spawnFn);
+    const env = buildAsrInstallEnv(process.env);
+    const python = check.python ? await createVenv(check.python, staging, spawnFn)
+      : await deployPortablePython(paths.root, staging, spawnFn, { installEnv: env, fetchFn, signal });
+    await installRuntimeFromSources(python, spawnFn, { env, signal, pinnedWheels: check.portable });
     throwIfAborted(signal);
     fs.renameSync(staging, paths.venv);
     staging = undefined;
@@ -1040,19 +1080,9 @@ export async function runAsrInstallation(options: AsrInstallationOptions = {}): 
     const target = venvStaging ?? asrPaths.venv;
     const venvPython = python
       ? await withHeartbeat("正在创建虚拟环境...", () => createVenv(python, target, spawnFn, mkdirSyncFn), options)
-      : await withHeartbeat("正在校验并部署独立 Python 3.13.18...", async () => {
-          const archive = await downloadPortablePython(asrPaths.root, { installEnv, fetchFn: options.fetchFn, signal: options.signal });
-          const command = pythonCommandForVenv(target);
-          const bin = path.dirname(command.executable);
-          fs.mkdirSync(bin, { mode: 0o700 });
-          const unpacked = await spawnFn(systemTar, ["-xf", archive, "--strip-components", "1", "-C", bin]);
-          if (unpacked.code !== 0 || nearestSafeDirectory(bin) !== bin || !regularFile(command.executable)) {
-            throw new Error("独立 Python 解压失败。");
-          }
-          const version = await spawnFn(command.executable, ["-I", "--version"]);
-          if (version.code !== 0 || version.stdout.trim() !== "Python 3.13.18") throw new Error("独立 Python 未通过验证。");
-          return command;
-        }, options);
+      : await withHeartbeat("正在校验并部署独立 Python 3.13.18...", () => deployPortablePython(
+          asrPaths.root, target, spawnFn, { installEnv, fetchFn: options.fetchFn, signal: options.signal },
+        ), options);
 
     await withHeartbeat("正在安装受控 ASR 运行时...", () => installRuntimeFromSources(
       venvPython, spawnFn, {
@@ -1134,7 +1164,7 @@ export async function runAsrInstallation(options: AsrInstallationOptions = {}): 
       modelPublished = true;
     }
 
-    writeAsrState(
+    activateManaged(asrPaths, () => writeAsrState(
       asrPaths.stateFile,
       modelSpec.key,
       { ...readiness, profile: options.profile },
@@ -1142,7 +1172,7 @@ export async function runAsrInstallation(options: AsrInstallationOptions = {}): 
       fs.renameSync,
       unlinkSyncFn,
       mkdirSyncFn,
-    );
+    ));
 
     // Publication is complete. Backup deletion is best-effort and cannot turn
     // an already-active verified Profile into a reported failure.
@@ -1246,6 +1276,7 @@ export async function runAsrInstallation(options: AsrInstallationOptions = {}): 
         ? "ASR setup failed and the previous installation could not be restored"
         : message,
       failureCategory: readinessError?.category,
+      ...((rollbackFailed || readinessError?.allowFallback === false) && { allowFallback: false }),
       failureDevice: readinessError?.device,
       gpuFailureCategory: readinessError?.gpuFailureCategory,
       asrPaths,

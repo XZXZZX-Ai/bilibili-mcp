@@ -49,6 +49,7 @@ vi.mock("../src/bilibili/client.js", () => ({
 
 vi.mock("../src/asr/installer.js", async (original) => ({
   ...await original<typeof import("../src/asr/installer.js")>(),
+  detectedNvidia: vi.fn(() => false),
   verifyInstalledDeviceReadiness: vi.fn(async () => ({ executionProfile: { device: "cpu", computeType: "int8" } })),
 }));
 
@@ -842,4 +843,63 @@ it("reads verified shared weights without treating them as writable cache files"
     unlinkProvider();
   }
   expect(fs.readFileSync(shared, "utf8")).toBe(modelFixtureBody("base", "model.bin"));
+});
+
+it("reuses the managed legacy model behind a disconnected provider only after verification", async () => {
+  const { ASR_PINNED_RUNTIME, deriveAsrPaths, resolveModelSpec, readAsrState } = await import("../src/asr/state.js");
+  const { saveSelection, readSelection } = await import("../src/asr/selection.js");
+  const { verifyInstalledDeviceReadiness } = await import("../src/asr/installer.js");
+  const { testProvider, unlinkProvider } = await import("../src/asr/management.js");
+  const { recommendAsr } = await import("../src/cli-asr.js");
+  const { activeAsrSummary } = await import("../src/asr/provider.js");
+  const { stateFile, model } = deriveAsrPaths();
+  fixtureModel(model, "tiny");
+  const { repository, revision } = resolveModelSpec("tiny");
+  const original = JSON.stringify({ version: 1, kind: "ready", runtime: ASR_PINNED_RUNTIME, model: repository, revision });
+  fs.writeFileSync(stateFile, original);
+  saveSelection({ kind: "service", endpoint: "http://localhost:9080", useKey: true, format: "json", model: "local" });
+  const output = vi.spyOn(console, "log").mockImplementation(() => {});
+  try {
+    expect(activeAsrSummary().status).toBe("incomplete");
+    await recommendAsr(activeAsrSummary());
+    expect(output.mock.calls.flat().join(" ")).toContain("托管 tiny");
+    vi.mocked(verifyInstalledDeviceReadiness).mockRejectedValueOnce(new Error("probe failed"));
+    await expect(testProvider(true)).rejects.toThrow();
+    expect(fs.readFileSync(stateFile, "utf8")).toBe(original);
+    expect(readSelection(deriveAsrPaths())?.kind).toBe("service");
+    const marker = deriveAsrPaths().root + ".local.json";
+    const alias = path.join(home, "selection-hardlink");
+    fs.linkSync(marker, alias);
+    try {
+      await expect(testProvider(true)).rejects.toThrow();
+      expect(fs.readFileSync(stateFile, "utf8")).toBe(original);
+    } finally {
+      fs.unlinkSync(alias);
+    }
+    expect(readSelection(deriveAsrPaths())?.kind).toBe("service");
+    await testProvider(true);
+    expect(readAsrState(stateFile)).toMatchObject({ modelKey: "tiny", deviceReadiness: "ready" });
+    expect(readSelection(deriveAsrPaths())).toBeUndefined();
+  } finally {
+    unlinkProvider();
+    output.mockRestore();
+  }
+});
+
+it("retains the previous selection on disk even if both publication and restoration fail", async () => {
+  const { deriveAsrPaths } = await import("../src/asr/state.js");
+  const { activateManaged, saveSelection } = await import("../src/asr/selection.js");
+  const paths = deriveAsrPaths(path.join(home, "recover", "asr"));
+  saveSelection({ kind: "service", endpoint: "http://127.0.0.1:1234", model: "sample", format: "json", useKey: false }, paths);
+  const marker = paths.root + ".local.json";
+  const previous = fs.readFileSync(marker);
+  expect(() => activateManaged(paths, () => {
+    fs.writeFileSync(marker, "concurrent change", { flag: "wx" });
+    throw new Error("publish failed");
+  })).toThrow();
+  expect(fs.readFileSync(marker, "utf8")).toBe("concurrent change");
+  const dir = path.dirname(marker);
+  const names = fs.readdirSync(dir).filter(name => name !== path.basename(marker));
+  expect(names).toHaveLength(1);
+  expect(fs.readFileSync(path.join(dir, names[0]))).toEqual(previous);
 });
