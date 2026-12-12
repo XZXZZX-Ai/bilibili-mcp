@@ -6,6 +6,15 @@ import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 
 import { modelFixtureBody, modelFixtureManifest } from "./fixtures/asr-model.js";
 
+vi.mock("../src/asr/nano-manifest.js", async () => {
+  const { createHash } = await import("node:crypto");
+  return {
+    nanoFiles: ["model.pt", "config.yaml", "Qwen3-0.6B/config.json"].map(name => ({
+      name, size: name.length, sha256: createHash("sha256").update(name).digest("hex"),
+    })),
+  };
+});
+
 vi.mock("../src/asr/model-manifest.js", async () => ({
   modelFileManifest: (await import("./fixtures/asr-model.js")).modelFixtureManifest,
 }));
@@ -77,7 +86,7 @@ beforeAll(async () => {
   }));
   child.mockImplementation((_exe, args, options) => {
     launched.push(args[4]);
-    expect(fs.statSync(args[4]).size).toBe(2);
+    if (args[7] !== "probe") expect(fs.statSync(args[4]).size).toBe(2);
     return spawn(process.execPath, ["-e", command || "process.stdout.write(" + JSON.stringify(success) + ")"], options);
   });
 });
@@ -433,6 +442,135 @@ it("rejects same-size imported weight changes before playback", async () => {
     expect(await transcript({ force_asr: true })).toMatchObject({ error: true, code: "ASR_NOT_READY" });
     expect(playback).not.toHaveBeenCalled();
   } finally {
+    unlinkProvider();
+  }
+});
+
+function nanoFixture() {
+  const root = path.join(home, "existing");
+  const python = path.join(root, process.platform === "win32" ? "python.exe" : "python3");
+  const directory = path.join(root, "nano");
+  fs.mkdirSync(path.join(directory, "Qwen3-0.6B"), { recursive: true });
+  fs.writeFileSync(python, Buffer.from(process.platform === "win32" ? "4d5a0000" : "7f454c46", "hex"));
+  for (const name of ["model.pt", "config.yaml", "Qwen3-0.6B/config.json"]) {
+    fs.writeFileSync(path.join(directory, name), name);
+  }
+  return { python, directory, kind: "funasr", device: "cpu" } as const;
+}
+
+it("probes original Nano, isolates credentials and preserves an external installation on disconnect", async () => {
+  const { connectNano, testProvider, unlinkProvider } = await import("../src/asr/management.js");
+  const { activeAsrSummary } = await import("../src/asr/provider.js");
+  const config = nanoFixture();
+  const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline"));
+  const secret = "fixture-private-value";
+  process.env.BILIBILI_SESSDATA = secret;
+  try {
+    await connectNano(config);
+    expect(activeAsrSummary()).toMatchObject({ model: "Fun-ASR-Nano-2512", ownership: "user", status: "ready" });
+    expect(child).toHaveBeenCalledOnce();
+    await testProvider();
+    expect(child).toHaveBeenCalledTimes(2);
+    await expect(transcript({ force_asr: true, query: "API" })).resolves.toMatchObject({ code: "ASR_TIMING_UNSUPPORTED" });
+    expect(playback).not.toHaveBeenCalled();
+    const result = await transcript({ force_asr: true });
+    expect(result).toMatchObject({
+      data_source: "asr", transcript: "中文 API",
+      asr: { provider: "funasr", model: "Fun-ASR-Nano-2512", timing: "fixed_window", window_seconds: 30 },
+    });
+    expect(JSON.stringify(result)).not.toContain(config.directory);
+    for (const args of [{ include_timestamps: true }, { start_seconds: 3 }, { query: "API" }]) {
+      expect(await transcript({ force_asr: true, ...args })).toMatchObject({ code: "ASR_TIMING_UNSUPPORTED" });
+    }
+    expect(playback).toHaveBeenCalledOnce();
+    expect(child).toHaveBeenCalledTimes(3);
+    for (const [exe, args, opts] of child.mock.calls) {
+      expect(exe).toBe(config.python);
+      expect(args.slice(0, 2)).toEqual(["-IB", "-c"]);
+      expect(args[2]).toContain("trust_remote_code=False");
+      expect(args[2]).toContain("disable_update=True");
+      expect(args[2]).toContain("MEMORY_LIMIT");
+      expect(args[2]).not.toContain("pip install");
+      expect(args[3]).toBe(config.directory);
+      expect(opts.shell).toBe(false);
+      expect(opts.env.HF_HUB_OFFLINE).toBe("1");
+      expect(JSON.stringify(opts)).not.toContain(secret);
+    }
+    expect(fetch).not.toHaveBeenCalled();
+  } finally {
+    fetch.mockRestore();
+    delete process.env.BILIBILI_SESSDATA;
+    unlinkProvider();
+  }
+  expect(fs.readFileSync(config.python).toString("hex")).toBe(process.platform === "win32" ? "4d5a0000" : "7f454c46");
+  expect(fs.readFileSync(path.join(config.directory, "model.pt"), "utf8")).toBe("model.pt");
+});
+
+it("rejects injected commands, ONNX substitutions, changed weights and broken Nano dependencies", async () => {
+  const { connectNano } = await import("../src/asr/management.js");
+  const { providerIdentity, readAsrProvider } = await import("../src/asr/provider.js");
+  const before = providerIdentity(readAsrProvider());
+  const config = nanoFixture();
+  for (const python of [config.python + " -c x", config.python + ".cmd", "python"]) {
+    await expect(connectNano({ ...config, python })).rejects.toThrow();
+  }
+  const pt = path.join(config.directory, "model.pt");
+  fs.renameSync(pt, pt + ".onnx");
+  await expect(connectNano(config)).rejects.toThrow();
+  fs.writeFileSync(pt, "modified");
+  await expect(connectNano(config)).rejects.toThrow();
+  expect(child).not.toHaveBeenCalled();
+  fs.writeFileSync(pt, "model.pt");
+  for (const invalid of ["process.exit(41)", "process.stdout.write('bad output')"]) {
+    command = invalid;
+    await expect(connectNano(config)).rejects.toThrow(/FunASR/);
+    expect(providerIdentity(readAsrProvider())).toBe(before);
+  }
+});
+
+it("cancels a Nano child, removes scratch files and never commits invalid results", async () => {
+  const { connectNano, unlinkProvider } = await import("../src/asr/management.js");
+  const { transcribeVideoPart } = await import("../src/asr/transcription.js");
+  await connectNano(nanoFixture());
+  try {
+    command = "setInterval(() => {}, 10000)";
+    const controller = new AbortController();
+    const operation = transcribeVideoPart({ bvid: "BV1T6PQzQErF", cid: 7, durationSeconds: 12 }, {}, controller.signal);
+    await vi.waitFor(() => expect(child).toHaveBeenCalledTimes(2));
+    controller.abort();
+    await expect(operation).rejects.toMatchObject({ name: "AbortError" });
+    command = "process.stdout.write('malformed')";
+    expect(await transcript({ force_asr: true })).toMatchObject({ code: "ASR_OUTPUT_INVALID" });
+    command = "";
+    expect((await transcript({ force_asr: true })).transcript).toBe("中文 API");
+  } finally {
+    unlinkProvider();
+  }
+});
+
+it("requires an explicit trust confirmation for Nano and gives actionable local failure guidance", async () => {
+  const { manageAsr } = await import("../src/cli-asr.js");
+  const { activeAsrSummary } = await import("../src/asr/provider.js");
+  const { unlinkProvider } = await import("../src/asr/management.js");
+  const { python, directory } = nanoFixture();
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  const run = (...answers: string[]) => manageAsr(async () => answers.shift() ?? "", "auto");
+  try {
+    await run("nano", python, directory, "cuda", "n");
+    expect(child).not.toHaveBeenCalled();
+    command = "process.exit(41)";
+    await expect(run("nano", python, directory, "cuda", "y")).rejects.toThrow();
+    expect(error.mock.calls.flat().join(" ")).toContain("PyAV");
+    command = "";
+    await run("nano", python, directory, "cuda", "y");
+    expect(activeAsrSummary()).toMatchObject({ provider: "funasr", device: "cuda", timing: "fixed_window" });
+    await run("doctor");
+    expect(log.mock.calls.flat().join(" ")).toContain("30 秒");
+    expect(JSON.stringify([log.mock.calls, error.mock.calls])).not.toContain("existing");
+  } finally {
+    log.mockRestore();
+    error.mockRestore();
     unlinkProvider();
   }
 });

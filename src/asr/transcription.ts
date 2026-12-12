@@ -39,7 +39,8 @@ import {
   type AsrFailureCategory,
   type AsrState,
 } from "./state.js";
-import { verifyWeights } from "./selection.js";
+import { verifyNano, verifyWeights, type NanoEnvironment } from "./selection.js";
+import { NANO_SCRIPT } from "./nano.js";
 import { providerIdentity, readAsrProvider, type AsrProvenance, type AsrProvider } from "./provider.js";
 import { ASR_PROGRESS_INTERVAL_MS, type AsrProgressObserver } from "./progress.js";
 
@@ -66,7 +67,7 @@ const ALLOWED_AUDIO_CONTENT_TYPES = new Set([
   "application/octet-stream",
 ]);
 
-const PYTHON_SCRIPT = [
+const PYTHON_LIMITS = [
   "import json, os, sys",
   "MEMORY_LIMIT = 4 * 1024 * 1024 * 1024",
   "CPU_LIMIT_SECONDS = 30 * 60",
@@ -110,6 +111,10 @@ const PYTHON_SCRIPT = [
   "        soft, hard = resource.getrlimit(resource.RLIMIT_NPROC)",
   "        cap = 64 if hard < 0 else min(64, hard)",
   "        resource.setrlimit(resource.RLIMIT_NPROC, (cap, cap))",
+].join("\n");
+
+const PYTHON_SCRIPT = [
+  PYTHON_LIMITS,
   "from faster_whisper import WhisperModel",
   "model = WhisperModel(sys.argv[1], device=sys.argv[3], compute_type=sys.argv[4])",
   "segments, info = model.transcribe(sys.argv[2], beam_size=5)",
@@ -629,18 +634,19 @@ function observeRuntimeProgress(
   return { scan, stop };
 }
 
+interface RuntimeOptions {
+  spawnFn?: typeof spawn;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  durationSeconds?: number;
+  onProgress?: AsrProgressObserver;
+}
+
 export async function runManagedAsrRuntime(
   pythonExecutable: string,
   modelPath: string,
   audioPath: string,
-  options: {
-    executionProfile: AsrExecutionProfile;
-    spawnFn?: typeof spawn;
-    timeoutMs?: number;
-    signal?: AbortSignal;
-    durationSeconds?: number;
-    onProgress?: AsrProgressObserver;
-  },
+  options: RuntimeOptions & { executionProfile: AsrExecutionProfile },
 ): Promise<AsrTranscriptionResult> {
   const executionProfile = resolveExecutionProfile(
     options.executionProfile.device,
@@ -649,6 +655,23 @@ export async function runManagedAsrRuntime(
   if (executionProfile === undefined) {
     throw new AsrError("ASR_NOT_READY", "The ASR execution profile is not allowlisted.");
   }
+  return runPython(pythonExecutable, [
+    "-I", "-c", PYTHON_SCRIPT, modelPath, audioPath, executionProfile.device, executionProfile.computeType,
+  ], options);
+}
+
+export function runNano(
+  config: NanoEnvironment, audioPath: string, options: RuntimeOptions, probe = false,
+) {
+  return runPython(config.python, [
+    "-IB", "-c", PYTHON_LIMITS + NANO_SCRIPT, config.directory, audioPath,
+    config.device, "30", probe ? "probe" : "transcribe",
+  ], options, path.dirname(audioPath));
+}
+
+function runPython(
+  pythonExecutable: string, args: string[], options: RuntimeOptions, scratch?: string,
+): Promise<AsrTranscriptionResult> {
   return new Promise((resolve, reject) => {
     const signal = getOperationSignal(options.signal);
     try {
@@ -658,19 +681,17 @@ export async function runManagedAsrRuntime(
       return;
     }
     const spawnFn = options.spawnFn ?? spawn;
+    const env = buildAsrRuntimeEnv(process.env);
+    if (scratch) Object.assign(env, {
+      HOME: scratch, USERPROFILE: scratch, TEMP: scratch, TMP: scratch, TMPDIR: scratch,
+      HF_HOME: scratch, HF_HUB_DISABLE_TELEMETRY: "1", XDG_CACHE_HOME: scratch, TORCH_HOME: scratch,
+      TORCH_FORCE_WEIGHTS_ONLY_LOAD: "1", MODELSCOPE_CACHE: scratch, CUDA_CACHE_PATH: scratch,
+    });
     const child = spawnFn(
-      pythonExecutable,
-      [
-        "-I",
-        "-c",
-        PYTHON_SCRIPT,
-        modelPath,
-        audioPath,
-        executionProfile.device,
-        executionProfile.computeType,
-      ],
+      pythonExecutable, args,
       {
-        env: buildAsrRuntimeEnv(process.env),
+        env,
+        cwd: scratch,
         shell: false,
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
@@ -751,6 +772,14 @@ export async function runManagedAsrRuntime(
       }
       if (overflowed) {
         finishReject(new AsrError("ASR_OUTPUT_INVALID", "Managed ASR output exceeded its limit."));
+        return;
+      }
+      if (scratch && (code === 41 || code === 42)) {
+        finishReject(new AsrError("ASR_NOT_READY", "FunASR dependencies or requested device unavailable."));
+        return;
+      }
+      if (scratch && (code === 43 || code === 44)) {
+        finishReject(new AsrError(code === 43 ? "ASR_LIMIT_EXCEEDED" : "ASR_OUTPUT_INVALID", "Invalid Nano data."));
         return;
       }
       if (code !== 0) {
@@ -976,46 +1005,61 @@ export async function transcribeVideoPart(
     assertDuration(request.durationSeconds);
     throwIfAborted(signal);
     const provider = dependencies.provider ?? readAsrProvider(dependencies.getPaths?.(), dependencies.getState);
-    const { paths, state } = provider;
-    if (state.kind !== "ready" || !state.modelKey) {
-      throw new AsrError(
-        "ASR_NOT_READY",
-        "Local ASR is not ready. Run `npx -y @xzxzzx/bilibili-mcp@latest setup`, then inspect `doctor --json`.",
-      );
-    }
-    let executionProfile = state.executionProfile !== undefined &&
-      state.deviceReadiness === "ready" &&
-      state.migrationStatus === "completed"
-      ? resolveExecutionProfile(
-          state.executionProfile.device,
-          state.executionProfile.computeType,
-        )
-      : undefined;
-    if (
-      executionProfile === undefined &&
-      state.executionProfile === undefined &&
-      state.deviceReadiness === "migration_pending" &&
-      state.migrationStatus === "pending"
-    ) {
-      executionProfile = await migrateLegacyState(paths, state, signal);
-      throwIfAborted(signal);
-      dependencies.onMigrated?.(providerIdentity(provider, executionProfile));
-    }
-    if (executionProfile === undefined) {
-      throw new AsrError(
-        "ASR_NOT_READY",
-        "Local ASR has no verified execution profile. Run setup, then inspect doctor --json.",
-      );
-    }
+    let recognize: (file: string) => Promise<AsrTranscriptionResult>;
+    if (provider.kind === "funasr") {
+      if (!await verifyNano(provider, signal).catch(() => false)) {
+        throwIfAborted(signal);
+        throw new AsrError("ASR_NOT_READY", "Verify the selected FunASR environment with setup --asr.");
+      }
+      asr = {
+        provider: "funasr", ownership: "user", model: "Fun-ASR-Nano-2512",
+        device: provider.device, timing: "fixed_window", window_seconds: 30,
+      };
+      recognize = (file) => runNano(provider, file, { signal, onProgress, durationSeconds: request.durationSeconds });
+    } else {
+      const { paths, state } = provider;
+      if (state.kind !== "ready" || !state.modelKey) {
+        throw new AsrError(
+          "ASR_NOT_READY",
+          "Local ASR is not ready. Run `npx -y @xzxzzx/bilibili-mcp@latest setup`, then inspect `doctor --json`.",
+        );
+      }
+      let executionProfile = state.executionProfile !== undefined &&
+        state.deviceReadiness === "ready" &&
+        state.migrationStatus === "completed"
+        ? resolveExecutionProfile(
+            state.executionProfile.device,
+            state.executionProfile.computeType,
+          )
+        : undefined;
+      if (
+        executionProfile === undefined &&
+        state.executionProfile === undefined &&
+        state.deviceReadiness === "migration_pending" &&
+        state.migrationStatus === "pending"
+      ) {
+        executionProfile = await migrateLegacyState(paths, state, signal);
+        throwIfAborted(signal);
+        dependencies.onMigrated?.(providerIdentity(provider, executionProfile));
+      }
+      if (executionProfile === undefined) {
+        throw new AsrError(
+          "ASR_NOT_READY",
+          "Local ASR has no verified execution profile. Run setup, then inspect doctor --json.",
+        );
+      }
 
-    if (provider.ownership && !await verifyWeights(paths.model, state.modelKey, signal).catch(() => false)) {
-      throwIfAborted(signal);
-      throw new AsrError("ASR_NOT_READY", "Imported weights have changed. Recheck with setup --asr.");
+      if (provider.ownership && !await verifyWeights(paths.model, state.modelKey, signal).catch(() => false)) {
+        throwIfAborted(signal);
+        throw new AsrError("ASR_NOT_READY", "Imported weights have changed. Recheck with setup --asr.");
+      }
+      asr = {
+        provider: provider.kind, model: state.modelKey, device: executionProfile.device, timing: "speech_segment",
+        ...(provider.ownership && { ownership: provider.ownership }),
+      };
+      const profile = executionProfile;
+      recognize = (file) => runRuntime(venvPythonExe(paths.venv), paths.model, file, profile, signal);
     }
-    asr = {
-      provider: provider.kind, model: state.modelKey, device: executionProfile.device, timing: "speech_segment",
-      ...(provider.ownership && { ownership: provider.ownership }),
-    };
     const playback = await getPlayback(request.bvid, request.cid, signal);
     throwIfAborted(signal);
     if (playback.durationSeconds !== undefined) {
@@ -1031,13 +1075,7 @@ export async function transcribeVideoPart(
     onProgress?.({ stage: "download", receivedBytes: 0 });
     await downloadAudio(playback.candidates, audioPath, signal);
     throwIfAborted(signal);
-    result = await runRuntime(
-      venvPythonExe(paths.venv),
-      paths.model,
-      audioPath,
-      executionProfile,
-      signal,
-    );
+    result = await recognize(audioPath);
   } finally {
     try {
       if (tempDir !== undefined) {

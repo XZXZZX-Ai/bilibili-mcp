@@ -4,22 +4,31 @@ import {
   ASR_CPU_EXECUTION_PROFILE, ASR_CUDA_EXECUTION_PROFILE, type LocalAsrSummary,
   type AsrExecutionProfile, type AsrModelKey, type AsrPaths, type AsrState,
 } from "./state.js";
-import { hasLayout, hasRuntime, readSelection, type ImportedModel } from "./selection.js";
+import { hasLayout, hasNanoLayout, hasRuntime, readSelection, type ImportedModel, type NanoEnvironment } from "./selection.js";
 
-export interface AsrProvider {
+export type AsrProvider = WhisperProvider | NanoEnvironment;
+
+export interface WhisperProvider {
   kind: "faster-whisper";
   ownership?: "imported";
   paths: AsrPaths;
   state: AsrState;
 }
 
-export interface AsrProvenance {
+export type AsrProvenance = {
+  provider: "funasr";
+  ownership: "user";
+  model: "Fun-ASR-Nano-2512";
+  device: "cpu" | "cuda";
+  timing: "fixed_window";
+  window_seconds: 30;
+} | {
   provider: "faster-whisper";
   ownership?: "imported";
   model: AsrModelKey;
   device: AsrExecutionProfile["device"];
   timing: "speech_segment";
-}
+};
 
 function importedState({ model, directory, device }: ImportedModel, paths: AsrPaths): AsrState {
   const spec = resolveModelSpec(model);
@@ -41,6 +50,7 @@ export function readAsrProvider(
 ): AsrProvider {
   const selected = readSelection(paths);
   if (!selected) return { kind: "faster-whisper", paths, state: readState(paths.stateFile) };
+  if (selected.kind === "funasr") return selected;
   if (selected.kind === "invalid") {
     return { kind: "faster-whisper", paths, state: { kind: "incomplete" } };
   }
@@ -51,15 +61,28 @@ export function readAsrProvider(
 }
 
 export function activeAsrSummary(readState = readAsrState, paths = deriveAsrPaths()): LocalAsrSummary {
-  const { state, ownership } = readAsrProvider(paths, readState);
+  const provider = readAsrProvider(paths, readState);
+  if (provider.kind === "funasr") {
+    const ready = hasNanoLayout(provider);
+    return {
+      provider: "funasr", model: "Fun-ASR-Nano-2512", timing: "fixed_window", ownership: "user",
+      status: ready ? "ready" : "incomplete", device: ready ? provider.device : null, compute_type: null,
+      device_readiness: ready ? "ready" : "not_ready", migration_status: null, failure_category: null,
+    };
+  }
+  const { state, ownership } = provider;
   const summary = buildLocalAsrSummary(() => state, paths);
   return ownership ? { ...summary, ownership } : summary;
 }
 
 export function providerIdentity(
-  { kind, paths, state, ownership }: AsrProvider,
-  profile = state.executionProfile,
+  provider: AsrProvider,
+  profile?: AsrExecutionProfile,
 ): string {
-  const identity = [kind, ownership, paths, state.kind, state.runtime, state.modelKey, state.revision, profile];
+  if (provider.kind === "funasr") {
+    return createHash("sha256").update(JSON.stringify([provider, hasNanoLayout(provider)])).digest("hex");
+  }
+  const { kind, paths, state, ownership } = provider;
+  const identity = [kind, ownership, paths, state.kind, state.runtime, state.modelKey, state.revision, profile ?? state.executionProfile];
   return createHash("sha256").update(JSON.stringify(identity)).digest("hex");
 }

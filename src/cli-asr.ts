@@ -1,4 +1,4 @@
-import { discoverModels, importModel, removeManagedModel, testProvider, unlinkProvider } from "./asr/management.js";
+import { connectNano, discoverModels, importModel, removeManagedModel, testProvider, unlinkProvider } from "./asr/management.js";
 import { activeAsrSummary } from "./asr/provider.js";
 import { hasRuntime } from "./asr/selection.js";
 import { deriveAsrPaths, readAsrState, type AsrDevicePreference, type AsrModelKey } from "./asr/state.js";
@@ -11,11 +11,28 @@ export async function manageAsr(
   const current = activeAsrSummary();
   const managed = readAsrState(paths.stateFile);
   console.log(`当前模型 ${current.model ?? "无"} / ${current.device ?? "未验证"} / ${current.status}`);
-  console.log(current.ownership === "imported" ? "用户导入，语音分段，移除只会解除关联。" : "项目托管，语音分段。");
+  if (current.provider === "funasr") console.log("用户环境，30 秒固定窗口，仅返回文本。解除关联将保留环境和权重。");
+  else console.log(current.ownership === "imported" ? "用户导入，语音分段，移除只会解除关联。" : "项目托管，语音分段。");
+  console.log("nano 连接现有 Fun-ASR-Nano-2512 环境（原始 model.pt）");
   console.log("find 自动发现 · import 导入目录 · managed 切回托管 · test 本地试跑 · doctor 诊断");
   console.log("repair 修复托管安装 · unlink 解除关联 · remove 移除托管权重 · 回车退出");
   const action = (await ask("管理操作 > ")).trim().toLowerCase();
   if (!action) return;
+  if (action === "nano") {
+    const python = (await ask("受信任的 Python 可执行文件绝对路径 > ")).trim();
+    const directory = (await ask("原始模型目录绝对路径，不支持 ONNX > ")).trim();
+    const device = preference === "auto" ? (await ask("选择已配置的设备 cpu 或 cuda > ")).trim() : preference;
+    if (device !== "cpu" && device !== "cuda") return;
+    if (await ask("试跑会执行该解释器及其已安装的包，不安装或升级。信任并继续请输入 y > ") !== "y") return;
+    try {
+      await connectNano({ kind: "funasr", python, directory, device });
+    } catch (error) {
+      console.error("请检查原始权重及 FunASR、PyTorch、PyAV、NumPy、设备兼容性和 4 GiB 进程上限。未自动修复。");
+      throw error;
+    }
+    console.log("已连接本机 Nano，30 秒固定窗口，不支持精确定位。");
+    return;
+  }
   if (action === "doctor") {
     console.log(JSON.stringify(current));
     return;

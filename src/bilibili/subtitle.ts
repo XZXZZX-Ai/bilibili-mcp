@@ -396,9 +396,13 @@ export async function getVideoTranscriptData(
   const resolvedPage = page ?? matchPartIdentity(videoData.cid, pages, videoData.title).page;
   const sourceUrl = buildTranscriptSourceUrl(bvid, pages, resolvedPage);
 
+  const requireSpeechTiming = () => {
+    if (wantsTimedOutput || wantsSearch) throw new AsrError("ASR_TIMING_UNSUPPORTED", "Speech timing required.");
+  };
   const buildSegmentResult = (
     { segments: body, dataSource, language, asr }: TranscriptTrack,
   ): VideoTranscriptData => {
+    if (asr?.timing === "fixed_window") requireSpeechTiming();
     const filteredBody = filterSegmentsByRange(body, startSeconds, endSeconds);
 
     if (searchOptions) {
@@ -502,6 +506,7 @@ export async function getVideoTranscriptData(
   }
 
   const provider = readAsrProvider();
+  if (provider.kind === "funasr") requireSpeechTiming();
   const resolved = await sessionTranscriptCache.resolve(
     recognitionKey(providerIdentity(provider)), scope, bvid, part,
     async (sharedSignal, report, rekey) => {

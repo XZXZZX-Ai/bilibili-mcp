@@ -104,9 +104,11 @@ export interface AsrState {
 }
 
 export interface LocalAsrSummary {
-  ownership?: "imported";
+  ownership?: "imported" | "user";
+  provider?: "funasr";
+  timing?: "fixed_window";
   status: AsrStateKind;
-  model: AsrModelKey | null;
+  model: AsrModelKey | "Fun-ASR-Nano-2512" | null;
   device: AsrExecutionProfile["device"] | null;
   compute_type: AsrExecutionProfile["computeType"] | null;
   device_readiness: AsrDeviceReadiness;

@@ -67,3 +67,24 @@ On Windows the trial snapshot's ancestor was a junction. Discovery
 refused to follow it. Supplying the real directory explicitly verified
 all four small files with no fetch calls. Do not canonicalize an
 untrusted link on the user's behalf.
+
+## Existing FunASR environment
+
+Accept one explicitly trusted local Python interpreter and the original
+[Fun-ASR-Nano-2512 snapshot](https://huggingface.co/FunAudioLLM/Fun-ASR-Nano-2512/tree/272c57b82523ada6fd87095e955f8e29100979ab).
+Verify pinned model, configuration and tokenizer contents before use.
+Never accept a command, script, downloaded code or ONNX substitution.
+Keep the selected environment in the private association. Doctor checks
+layout only. A local trial must complete before publishing a selection.
+Unlink removes the association. No installation, conversion or copies.
+
+Share playback, temp files, cancellation, process ceilings, offline
+environment and bounded newline-delimited JSON with Whisper. The
+[installed FunASR adapter](https://github.com/modelscope/FunASR/blob/main/funasr/auto/auto_model.py)
+uses a local model directory with updates and remote code disabled.
+Run with isolated imports and scratch-only caches. The user must trust
+both interpreter and installed packages, which can execute native code.
+Audio goes through PyAV into at most 30 s of samples per window.
+A window is coarse evidence. Declare its source and width, reject
+precise navigation before playback and on cache hits, and recommend
+a speech-timed provider for those requests.

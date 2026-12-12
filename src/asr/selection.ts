@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { nearestSafeDirectory, matchesManifest } from "./model-download.js";
+import { nanoFiles } from "./nano-manifest.js";
 import { modelFileManifest } from "./model-manifest.js";
 import {
   ASR_MODEL_SPECS, deriveAsrPaths, resolveDevicePreference, venvPythonExe,
@@ -51,6 +52,53 @@ export async function verifyWeights(directory: string, model: AsrModelKey, signa
   return true;
 }
 
+export interface NanoEnvironment {
+  kind: "funasr";
+  directory: string;
+  python: string;
+  device: "cpu" | "cuda";
+}
+
+function pythonPath(value: unknown, root: string): value is string {
+  const executable = process.platform === "win32" ? /^python(?:3(?:\.\d+)?)?\.exe$/i : /^python(?:3(?:\.\d+)?)?$/;
+  return externalDirectory(value, root) && executable.test(path.basename(value));
+}
+
+function pythonBinary(file: string) {
+  if (nearestSafeDirectory(path.dirname(file)) !== path.dirname(file) || !regularFile(file)) return false;
+  const fd = fs.openSync(file, "r");
+  try {
+    const header = Buffer.alloc(4);
+    return fs.readSync(fd, header) === 4 && (process.platform === "win32"
+      ? header.toString("ascii", 0, 2) === "MZ"
+      : ["7f454c46", "cffaedfe", "cafebabe", "feedfacf"].includes(header.toString("hex")));
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+export function hasNanoLayout(config: NanoEnvironment): boolean {
+  const { directory, python, device } = config;
+  try {
+    const { root } = deriveAsrPaths();
+    return (device === "cpu" || device === "cuda") && pythonPath(python, root) &&
+      externalDirectory(directory, root) && pythonBinary(python) &&
+      nearestSafeDirectory(path.join(directory, "Qwen3-0.6B")) === path.join(directory, "Qwen3-0.6B") &&
+      !fs.existsSync(path.join(directory, "model.pt.aria2")) &&
+      nanoFiles.every(file => regularFile(path.join(directory, file.name))?.size === file.size);
+  } catch {
+    return false;
+  }
+}
+
+export async function verifyNano(config: NanoEnvironment, signal?: AbortSignal) {
+  if (!hasNanoLayout(config)) return false;
+  for (const file of nanoFiles) {
+    if (!await matchesManifest(path.join(config.directory, file.name), file, signal)) return false;
+  }
+  return true;
+}
+
 function selectionFile(paths: AsrPaths) {
   const file = paths.root + ".local.json";
   if (nearestSafeDirectory(path.dirname(file)) === null) throw new Error("本机转录配置目录不安全。");
@@ -61,11 +109,17 @@ function selectionFile(paths: AsrPaths) {
   return file;
 }
 
-export function readSelection(paths: AsrPaths): ImportedModel | { kind: "invalid" } | undefined {
+export function readSelection(paths: AsrPaths): ImportedModel | NanoEnvironment | { kind: "invalid" } | undefined {
   try {
     const file = selectionFile(paths);
     if (!fs.existsSync(file)) return undefined;
     const item: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (item && typeof item === "object" && "kind" in item && item.kind === "funasr" &&
+        "directory" in item && externalDirectory(item.directory, paths.root) &&
+        "python" in item && pythonPath(item.python, paths.root) &&
+        "device" in item && (item.device === "cpu" || item.device === "cuda")) {
+      return { kind: "funasr", directory: item.directory, python: item.python, device: item.device };
+    }
     if (item && typeof item === "object" && "kind" in item && item.kind === "import" &&
         "directory" in item && externalDirectory(item.directory, paths.root) && "device" in item && "model" in item) {
       const model = ASR_MODEL_SPECS.find((spec) => spec.key === item.model)?.key;
@@ -80,7 +134,7 @@ export function readSelection(paths: AsrPaths): ImportedModel | { kind: "invalid
   return { kind: "invalid" };
 }
 
-export function saveSelection(selection: ImportedModel | undefined, paths = deriveAsrPaths()): void {
+export function saveSelection(selection: ImportedModel | NanoEnvironment | undefined, paths = deriveAsrPaths()): void {
   const file = selectionFile(paths);
   if (!selection) {
     fs.rmSync(file, { force: true });

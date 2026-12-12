@@ -4,10 +4,10 @@
 
 **Blocked by:** 04
 
-**Status:** ready-for-agent
+**Status:** done
 
 [Wave 3 specification](../spec.md) · User stories 5, 6, 15, 16
 
-- [ ] Validate user-selected interpreter, dependencies, device and original weight layout with a controlled adapter. Distinguish original model.pt from ONNX exports. No arbitrary script or shell command input.
-- [ ] Prove an isolated existing-environment transcript works with no package changes, weight download or hard-coded personal paths. A missing dependency yields guidance without automatic repair.
-- [ ] Label speech boundaries, fixed windows and untimed output accurately. Exercise unsupported navigation, malformed results, cancellation, cleanup and credential isolation.
+- [x] Validate user-selected interpreter, dependencies, device and original weight layout with a controlled adapter. Distinguish original model.pt from ONNX exports. No arbitrary script or shell command input.
+- [x] Prove an isolated existing-environment transcript works with no package changes, weight download or hard-coded personal paths. A missing dependency yields guidance without automatic repair.
+- [x] Label speech boundaries, fixed windows and untimed output accurately. Exercise unsupported navigation, malformed results, cancellation, cleanup and credential isolation.

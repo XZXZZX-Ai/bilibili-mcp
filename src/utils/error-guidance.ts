@@ -247,6 +247,12 @@ export function buildStructuredErrorPayload(
         stepsEn: ["Inspect `doctor --json`, then retry without changing the model inside MCP."],
         stepsZh: ["请检查 `doctor --json`，不要在 MCP 调用中切换模型，然后重试。"],
       },
+      ASR_TIMING_UNSUPPORTED: {
+        en: "This provider cannot locate speech precisely.",
+        zh: "当前转录方式无法定位到具体语句。",
+        stepsEn: ["Request plain text without timestamps, range or search, or choose a speech-timed model in setup --asr."],
+        stepsZh: ["请取消时间戳、区间和关键词搜索，或用 setup --asr 切换到支持语音分段的模型。"],
+      },
       ASR_OUTPUT_INVALID: {
         en: "The managed local ASR process returned invalid bounded output.",
         zh: "项目托管的本地 ASR 进程返回了无效的有界输出。",
@@ -264,7 +270,7 @@ export function buildStructuredErrorPayload(
       code: error.code,
       category: fakeIpDns ? "network" : "runtime",
       retryable: fakeIpDns ? false : error.retryable,
-      user_action_required: fakeIpDns || error.code === "ASR_NOT_READY" || error.code === "ASR_LIMIT_EXCEEDED",
+      user_action_required: fakeIpDns || error.code === "ASR_TIMING_UNSUPPORTED" || error.code === "ASR_NOT_READY" || error.code === "ASR_LIMIT_EXCEEDED",
       next_steps_en: selected.stepsEn,
       next_steps_zh: selected.stepsZh,
     });

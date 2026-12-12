@@ -68,10 +68,12 @@ Use [the ticket index](docs/specs/wave-3-local-asr/spec.md#delivery-order) and [
 | Ticket | Verified result | Local checks |
 | --- | --- | --- |
 | 02 | Same-Part provider isolation, v1 migration with concurrent readers, device changes, process exit and cleanup. | 1,494 passed, 2 skipped. Fake-IP 128. Build, package and both stdio entries passed. 12 tools, 15,934 bytes. `t02-recheck-100742-proof.json`. |
+| 04 | Management, verified imports and switches, repair rollback and asset protection. Real small snapshot verified in its physical directory, zero fetches. | 1,507 passed, 2 skipped. Fake-IP 128. Build, package, 12 tools on both entries, 15,934 bytes. `t04c-102959-proof.json`. |
+| 05 | Explicit trust, pinned Nano originals, fixed windows, no exact navigation. Real interpreter with offline package doubles. Local 10-file set matched the upstream snapshot. | 1,512 passed, 2 skipped. Fake-IP 128. Both entry points 15,934 bytes. `t05b-103854-proof.json`. |
 
 ## Next Action
 
-01 is waiting for permission for a new weight download and sustained trials. The SenseVoice usage clarification is open. No profile has qualified. 03 requires positive evidence, 07 and 13 depend on it. Continue independently with 04, then 05, 06 and 08–12. The manual checklist remains pending.
+01 has approval for isolated trials. Run the bounded Nano check after the serial Whisper comparison before final compatibility claims. 03 still needs positive evidence. Continue with 06 and 08–12. No remote delivery until final manual checks.
 
 ## Release Gate (Always Manual)
 

@@ -30,7 +30,6 @@ import {
   readAsrState,
   deriveAsrPaths,
   resolveDevicePreference,
-  resolveExecutionProfile,
   type AsrDevicePreference,
   type AsrFailureCategory,
   type LocalAsrSummary,
@@ -41,7 +40,7 @@ import {
 } from "./asr/state.js";
 import { manageAsr } from "./cli-asr.js";
 import { unlinkProvider } from "./asr/management.js";
-import { activeAsrSummary, readAsrProvider } from "./asr/provider.js";
+import { activeAsrSummary } from "./asr/provider.js";
 import { runAsrInstallation, runAsrPreflight, type InstallResult } from "./asr/installer.js";
 
 const ASR_MODEL_TIER_DESCRIPTIONS: Record<AsrModelKey, string> = {
@@ -641,29 +640,25 @@ export async function setupCredentials(
   }
 
   // Read local readiness without installing or probing devices again.
-  const { state: asrState } = readAsrProvider();
-  const profile = asrState.executionProfile && resolveExecutionProfile(
-    asrState.executionProfile.device, asrState.executionProfile.computeType,
-  );
-  const reuseAsr = asrState.kind === "ready" && profile !== undefined &&
-    asrState.deviceReadiness === "ready" && asrState.migrationStatus === "completed";
+  const asrState = activeAsrSummary();
+  const reuseAsr = asrState.status === "ready" && asrState.device_readiness === "ready";
   console.log("");
   if (reuseAsr) {
-    console.log(`ASR 已安装并就绪：${asrState.modelKey} / ${profile.device} / ${profile.computeType}`);
+    console.log(`ASR 已安装并就绪：${asrState.model} / ${asrState.device} / ${asrState.compute_type ?? "用户环境"}`);
     console.log("重新配置会重建运行环境并验证设备；相同模型复用文件，更换模型需下载。");
   } else {
     if (!options.asr) {
       console.log("ASR 语音识别（可选）：安装本地 faster-whisper 模型，");
       console.log("用于后续在没有 CC/AI 字幕时提供本地语音识别。setup 会用程序生成的短 WAV 验证设备，不访问 Bilibili。");
     }
-    if (asrState.kind !== "not_installed") {
+    if (asrState.status !== "not_installed") {
       console.log("检测到已有 ASR，但安装不完整或设备尚未验证，需要修复或重新验证。");
     }
   }
 
   if (!options.asr) {
     const answer = await askMenu(reuseAsr ? "是否重新配置 ASR？[y/N] "
-      : asrState.kind === "not_installed" ? "是否现在安装？[y/N] " : "是否修复或重新验证 ASR？[y/N] ");
+      : asrState.status === "not_installed" ? "是否现在安装？[y/N] " : "是否修复或重新验证 ASR？[y/N] ");
     if (answer.toLowerCase() !== "y" && answer.toLowerCase() !== "yes") {
       console.log(reuseAsr ? "继续使用现有 ASR，无需重新安装。"
         : "已跳过 ASR 安装或修复。稍后可重新运行 setup --asr。");

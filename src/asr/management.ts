@@ -1,13 +1,14 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { ASR_TEMP_PREFIX, cleanupAsrTempDir, createAsrTempDir, runNano } from "./transcription.js";
 import { readAsrProvider } from "./provider.js";
 import { modelFileManifest } from "./model-manifest.js";
 import { acquireAsrInstallLock, installImportRuntime, verifyInstalledDeviceReadiness } from "./installer.js";
 import {
   ASR_MODEL_SPECS, deriveAsrPaths, readAsrState, type AsrDevicePreference, type AsrModelKey,
 } from "./state.js";
-import { externalDirectory, hasRuntime, regularFile, saveSelection, verifyWeights } from "./selection.js";
+import { externalDirectory, hasRuntime, regularFile, saveSelection, verifyNano, verifyWeights, type NanoEnvironment } from "./selection.js";
 
 export async function discoverModels(directory?: string) {
   const results: { directory: string; model: AsrModelKey }[] = [];
@@ -67,11 +68,29 @@ export async function removeManagedModel(confirmed: AsrModelKey) {
   }
 }
 
+async function probeNano(config: NanoEnvironment) {
+  if (!await verifyNano(config).catch(() => false)) throw new Error("FunASR 原始权重或解释器不匹配。");
+  const scratch = await createAsrTempDir(ASR_TEMP_PREFIX);
+  try {
+    await runNano(config, path.join(scratch, "probe"), { timeoutMs: 180_000 }, true);
+  } catch {
+    throw new Error("FunASR 试跑失败。请检查 Python 环境、依赖和设备。");
+  } finally {
+    await cleanupAsrTempDir(scratch);
+  }
+}
+
+export async function connectNano(config: NanoEnvironment) {
+  await probeNano(config);
+  saveSelection(config);
+}
+
 export async function testProvider(managed = false) {
   const paths = deriveAsrPaths();
   const provider = managed
-    ? { paths, state: readAsrState(paths.stateFile) }
+    ? { kind: "faster-whisper" as const, paths, state: readAsrState(paths.stateFile) }
     : readAsrProvider(paths);
+  if (provider.kind === "funasr") return probeNano(provider);
   const { state } = provider;
   if (state.kind !== "ready" || !state.modelKey || !state.executionProfile ||
       !await verifyWeights(provider.paths.model, state.modelKey)) {
