@@ -1,4 +1,8 @@
 import { createHash } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { modelFileManifest } from "./model-manifest.js";
+import { nanoFiles } from "./nano-manifest.js";
 import type { RecognitionRange } from "./whisper.js";
 import {
   buildLocalAsrSummary, deriveAsrPaths, readAsrState, resolveModelSpec, ASR_PINNED_RUNTIME,
@@ -6,7 +10,6 @@ import {
   type AsrExecutionProfile, type AsrModelKey, type AsrPaths, type AsrState,
 } from "./state.js";
 import { hasLayout, hasNanoLayout, hasRuntime, readSelection, type ImportedModel, type NanoEnvironment } from "./selection.js";
-
 import { serviceKey, type LocalService } from "./service-config.js";
 
 export type AsrProvider = WhisperProvider | NanoEnvironment | LocalService;
@@ -102,6 +105,15 @@ function configuredKey(service: LocalService) {
   }
 }
 
+function fileVersion(file: string) {
+  try {
+    const stat = fs.lstatSync(file, { bigint: true });
+    return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+  } catch {
+    return null;
+  }
+}
+
 export function providerIdentity(
   provider: AsrProvider,
   profile?: AsrExecutionProfile,
@@ -110,9 +122,15 @@ export function providerIdentity(
     return createHash("sha256").update(JSON.stringify([provider, configuredKey(provider)])).digest("hex");
   }
   if (provider.kind === "funasr") {
-    return createHash("sha256").update(JSON.stringify([provider, hasNanoLayout(provider)])).digest("hex");
+    const assets = hasNanoLayout(provider) && [
+      fileVersion(provider.python), ...nanoFiles.map(file => fileVersion(path.join(provider.directory, file.name))),
+    ];
+    return createHash("sha256").update(JSON.stringify([provider, assets])).digest("hex");
   }
   const { kind, paths, state, ownership } = provider;
-  const identity = [kind, ownership, paths, state.kind, state.runtime, state.modelKey, state.revision, state.profile, profile ?? state.executionProfile];
+  const assets = ownership && state.modelKey &&
+    modelFileManifest(state.modelKey).map(file => fileVersion(path.join(paths.model, file.name)));
+  const identity = [kind, ownership, paths, assets, state.kind, state.runtime, state.modelKey,
+    state.revision, state.profile, profile ?? state.executionProfile];
   return createHash("sha256").update(JSON.stringify(identity)).digest("hex");
 }

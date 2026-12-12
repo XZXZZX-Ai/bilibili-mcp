@@ -13,7 +13,7 @@ This page preserves detailed behavior, parameters, examples, error contracts, an
 | Read a chosen creator's overview, video catalog, Collections, Series, or Dynamics | `get_bilibili_creator_content` | One live overview or bounded content page (at most 20 rows); follow `next_cursor`; no image download or automatic Video evidence fetch |
 | Start from my Bilibili Favorites | `list_bilibili_favorite_videos` | One bounded page of videos from the current account's created Favorite Folders (at most 20 rows); follow `next_cursor` until absent; no subtitles, comments, or downloads |
 | Summarize a video | `get_video_info` | Subtitles first; falls back to title, description, tags |
-| Get clean transcript text or locate keywords | `get_video_transcript` | Native subtitles first, explicit ASR fallback; supports timestamps, ranges, and keyword search |
+| Get clean transcript text or locate keywords | `get_video_transcript` | Choose captions or authorized recognition. Speech segments support ranges, keyword search and evidence links |
 | See structured metadata | `get_video_metadata` | Title, author, duration, publish date, tags, stats, multi-Part listing |
 | View audience reactions | `get_video_comments` | Popular comments, timestamped highlights, optional replies |
 | See video Chapters | `get_video_chapters` | Chapter titles, start/end seconds; empty list when absent |
@@ -31,7 +31,7 @@ All 12 MCP tools declare `readOnlyHint: true` and `destructiveHint: false`. The 
 - Supports multi-language subtitle selection (defaults to Simplified Chinese).
 - Supports explicit subtitle languages `zh-Hans`, `zh-CN`, `zh-Hant`, `en`, `ja`, `ko`, and `ai-zh`; `ai-zh` reaches selection unchanged, while unsupported values return `VALIDATION_ERROR`.
 - When any of Bilibili's AI tracks (`ai-zh`, `ai-en`, etc.) is selected, `data_source` is `ai_subtitle` (not `subtitle`); `ai_subtitle` is Bilibili AI transcription, may be inaccurate, and is not equivalent to a human-checked citation.
-- Every selected `ai-*` track passes an unconditional integrity assessment first; an unusable track returns the description result (`data_source: "description"`) without caching, never its body.
+- Skip unusable tracks and return the first usable candidate with `verification`. If none remain, return an uncached description. This tool never starts ASR.
 - Optional parameter `exclude_ai_subtitles`: filters out all Bilibili AI tracks (`ai-zh`, `ai-en`, etc.) so only human subtitles remain; AI-only results degrade to description (default `false`).
 
 ### 2. Comment Summarization (`get_video_comments`)
@@ -47,34 +47,46 @@ All 12 MCP tools declare `readOnlyHint: true` and `destructiveHint: false`. The 
   - `include_replies`: Whether to include top replies (default `true`).
 
 ### 3. Video Transcript (`get_video_transcript`)
-- Returns newline-joined native subtitles or explicitly requested local ASR transcription.
-- Supports preferred language selection (defaults to `zh-Hans` > `ai-zh` > `zh-CN` > `zh-Hant` > `en` priority).
-- Supports multi-Part selection, timestamp output, time-range filtering, and optional keyword search.
-- Successful calls return both the backward-compatible formatted JSON text and the same data as MCP `structuredContent`.
-- Optional parameters:
-  - `preferred_lang`: Preferred subtitle language code: `zh-Hans`, `zh-CN`, `zh-Hant`, `en`, `ja`, `ko`, or `ai-zh`. `ai-zh` reaches selection unchanged; unsupported values return `VALIDATION_ERROR`.
-  - `fallback_to_description`: Fall back to video description if subtitles unavailable (default `false`).
-  - `fallback_to_asr`: Run ready local ASR only after subtitles are definitively unavailable (default `false`).
-  - `exclude_ai_subtitles`: Filter out all Bilibili AI subtitles (`ai-zh`, `ai-en`, etc.) so only human subtitles remain; AI-only results are treated as definitive absence (default `false`).
-  - `force_asr`: Bypass subtitle metadata and content selection and transcribe the resolved Part with the ready local ASR, even when valid human subtitles exist; does not require `fallback_to_asr` and wins over `exclude_ai_subtitles` (default `false`).
-  - `page`: Multi-Part video page number (1-based positive integer).
-  - `include_timestamps`: Prefix each line with `[HH:MM:SS --> HH:MM:SS]`.
-  - `start_seconds` / `end_seconds`: Only return segments overlapping this range.
-  - `query`: Keyword search term (max 100 chars, case-insensitive literal matching).
-  - `max_matches`: Maximum matches to return (1-20, default 10).
-  - `context_segments`: Context segments per match side (0-5, default 1).
-- By default, returns `SUBTITLE_UNAVAILABLE` error when no subtitles exist.
-- On a cache miss with no usable subtitles, the server attempts the authorized ASR or description fallback. If ASR is enabled, description fallback requires both explicit permission and a valid empty audio set from the playback API.
-- When any `ai-*` track is selected, `data_source` is `ai_subtitle`. On a cache miss, the selected `ai-*` track is read twice and passes a deterministic integrity assessment before its body is returned: cross-read stability (two reads with different normalized bodies are unusable; applies to every `ai-*` language) and language (ai-zh only: a body with at least 80 Unicode letters and under 10% Han letters is an `ai-zh` mismatch; other `ai-*` languages are not rejected for being non-Chinese). Stable same-language bodies that are semantically off-topic are an accepted limitation, controlled by `force_asr` / `exclude_ai_subtitles`. Human subtitles stay single-read and are never assessed.
-- An unusable body is never returned: `fallback_to_asr: true` invokes the local ASR; otherwise the existing `fallback_to_description` contract applies, with `SUBTITLE_UNAVAILABLE` when no fallback is authorized; `get_video_info` returns the description result without caching it. A transport, timeout, auth, or parse failure on the second read remains visible and never becomes an integrity failure or ASR trigger.
-- ASR starts only for a confirmed empty subtitle list, selected subtitle, or subtitle body, an `ai-*` track judged unusable by the integrity assessment (stability; language for ai-zh only. ASR only with explicit `fallback_to_asr`), or explicit `force_asr`. Cookie, HTTP, timeout, parse, anti-bot, and other API errors remain visible.
-- ASR uses the model and device profile verified by setup, with one temporary audio file. MCP calls never download or switch models.
-- Bounds: one Part up to 7,200 seconds; 128 MiB audio; 3 candidate URLs with 3 redirects each; 120-second download; 30-minute transcription; 2 MiB stdout; 10,000 segments; one active job and no queue.
-- Timestamps/range filtering/keyword search is incompatible with description fallback.
-- Cookie expiration always returns `COOKIE_EXPIRED`, never silently falls back.
-- Evidence links:
-  - Root `source_url` on every successful result: browser URL of the selected Part (multi-Part videos append `p=<page>`).
-  - `timestamp_url` on each search `matches[]` item: same as `source_url` plus `t=<start_seconds>`, opening the player at the matched subtitle.
+
+Supply `bvid_or_url`. `page` starts at 1. Success returns formatted JSON text and matching MCP `structuredContent` with `bvid`, `title`, `page`, `transcript`, `data_source` and the selected Part's `source_url`. `language` is optional. This section describes the Wave 3 branch and requires a matching server.
+
+#### Selection and evidence
+
+- `preferred_lang` accepts `zh-Hans` (default), `zh-CN`, `zh-Hant`, `en`, `ja`, `ko` or `ai-zh`. Other values return `VALIDATION_ERROR`. `exclude_ai_subtitles: true` removes all `ai-*` tracks first and defaults to false. Selection favors the exact language code, then the same language family, Chinese, English and other languages. Human tracks have priority within a group. Explicit `ai-zh` can prioritize Chinese AI captions.
+- Check up to three distinct URLs, stopping at the first usable track. Read human subtitles once and Bilibili AI subtitles twice. Skip empty tracks, cues ending more than five seconds past a trusted duration and inconsistent reads. For `ai-zh` only, also skip a body with at least 80 Unicode letters and fewer than 10% Han letters. If unchecked candidates remain at the cap, an error asks for a language preference.
+- `verification` may appear on captions, descriptions and `SUBTITLE_UNAVAILABLE`. `tracks_checked` counts candidates. `rejected` gives reasons for skips, `checks` lists completed checks and `limitations` states the gaps. `status` is `usable`, `uncertain`, `missing` or `unusable`. Sparse cues, too few letters or unknown duration can leave the text available with an uncertainty flag. `audio_not_checked` means there was no audio comparison. Stable text can still be off topic. `get_video_info` shares these rules and never starts recognition.
+
+#### Authorization and source
+
+Use the first applicable row. Presets saved through `setup --asr` → `p` only affect this tool and persist across provider changes.
+
+| Request | Behavior |
+|---|---|
+| `force_asr: true` | Skip subtitle selection, even with `fallback_to_asr: false`. Reuse matching recognition if available |
+| `fallback_to_asr: false` | Disable automatic transcription for this call |
+| `fallback_to_asr: true` | Explicitly allow recognition for missing captions. Try subtitles first even under `local-first` |
+| Only `force_asr: false` | Treat `local-first` as `smart` for this call. Other presets stay unchanged |
+| Omit both | `on-demand` (default) never starts automatically. `smart` starts only after confirmed absence. `local-first` goes straight to local recognition |
+
+If only excluded AI captions remain, there are no eligible candidates. An empty list requires a login check. Uncertainty, no keyword match, expired credentials, transport, parsing and risk-control errors never trigger Smart fallback. Errors such as `COOKIE_EXPIRED` stay visible. `fallback_to_description` defaults to false and only applies to plain text. A description is possible after subtitle absence without recognition authorization or when authorized playback explicitly returns an empty audio set. Recognition failures stay visible.
+
+#### Navigation and cost
+
+- `include_timestamps: true` prefixes lines with `[HH:MM:SS --> HH:MM:SS]`. `start_seconds` and `end_seconds` are nonnegative and can be used separately. End must be at least start. Keep whole cues overlapping the interval, including contact with either boundary.
+- `query` is a case-insensitive literal search up to 100 characters. `max_matches` is 1–20, default 10. `context_segments` is 0–5 per side, default 1. Filter by time before selecting matches and context. Each `matches[]` entry includes a `timestamp_url` on the original Part timeline. Zero matches can be a successful result.
+- `data_source` is `subtitle`, `ai_subtitle`, `description` or `asr`. Recognition includes `asr.provider`, `model` and `timing`, with optional `device`, `profile` or `ownership`. `speech_segment` gives cue boundaries without word alignment guarantees.
+
+| `asr.provider` | Timing and limitations |
+|---|---|
+| `faster-whisper` | Managed or `ownership: "imported"`. Speech segments and range recognition. Mandarin segmentation adds `profile: "mandarin"`. `coverage` gives the original interval covered by a partial result. `processed_seconds` counts actual input audio, including up to five seconds per side. Cues solely in padding stay out of results |
+| `funasr` | `ownership: "user"`. Experimental Nano with `fixed_window` and `window_seconds: 30`, text only |
+| `local_service` | `ownership: "user"`. Trusted loopback with `speech_segment` or `untimed` according to the actual response. No range inference. An already cached complete track with speech segments can answer covered queries |
+
+Range recognition still downloads the complete audio. Missing timestamps or required audio cause an error without retrying the whole Part. Fixed windows and untimed results cannot supply timestamps, ranges or keyword navigation. Configure a service locally. Tools do not accept paths, endpoints, credentials or install instructions.
+
+Automatic recognition has a 120-second deadline excluding download. Initially admit at most 120 seconds of audio, including padding. After three valid measurements for the same configuration, estimate using the slowest ratio of elapsed time to audio duration among the last five. Count successful nonempty jobs processing at least ten seconds each. Python checks decoded sample counts. Loopback relies on duration metadata and a request deadline. Explicit authorization skips the automatic budget and keeps the hard limits below.
+
+One Part per call and one active recognition per process, without a queue. Limits are 7,200 seconds per Part, 128 MiB of audio, three candidate URLs with three redirects each, 120 seconds for download and 30 minutes for explicit recognition. Python is limited to 4 GiB. Recognition output is capped at 2 MiB, 10,000 segments and 500,000 characters. Temporary files are cleaned up on cancellation, failure and timeout.
 
 ### 4. Video Metadata (`get_video_metadata`)
 - Returns video title, author, duration, publish date, description, tags, and stats (views, likes, coins, etc.).
@@ -138,7 +150,7 @@ All 12 MCP tools declare `readOnlyHint: true` and `destructiveHint: false`. The 
 ### 10. Credential Helper Tools
 
 - `get_credential_setup_instructions` recommends `npx -y @xzxzzx/bilibili-mcp@latest setup` to sign in locally by QR with the mobile Bilibili App, with manual Cookie entry as an option. See the [QR preview and manual paste guide](./client-setup.en.md#credential-setup-and-verification).
-- `check_bilibili_credentials` checks credentials and login, reports Credential Shadowing, and summarizes Managed Local ASR readiness. See the [response fields](#check_bilibili_credentials).
+- `check_bilibili_credentials` checks credentials, live login status, Credential Shadowing and the current local recognition configuration. See [response fields](#check_bilibili_credentials).
 - `check_mcp_update` compares the installed version with npm latest and gives update guidance. Use `update_commands.npx_setup` to sign in. Existing workflows can still use `update_commands.npx_config`.
 
 ### 11. Behavior and Error Handling
@@ -168,7 +180,7 @@ All 12 MCP tools declare `readOnlyHint: true` and `destructiveHint: false`. The 
 
 For `get_video_transcript`, `SUBTITLE_UNAVAILABLE` provides bilingual `next_steps` based on local state.
 
-- With no configured credentials, sign in by QR using `npx -y @xzxzzx/bilibili-mcp@latest setup`. With credentials configured and Managed Local ASR ready or eligible for migration, retry with `fallback_to_asr: true`. If ASR is unready, run `npx -y @xzxzzx/bilibili-mcp@latest setup --asr` in a local terminal to install or repair it. See [preflight, mirrors, resume, and offline transcription](./client-setup.en.md#optional-asr-speech-recognition-model).
+- When credentials are missing, sign in locally with `setup`. For a ready or migratable installation, consider `fallback_to_asr: true`. Otherwise use `setup --asr` to configure, test or repair it. See [setup and reuse](./client-setup.en.md#optional-asr-speech-recognition-model).
 - If `exclude_ai_subtitles: true` was set, the error notes that Bilibili AI Subtitles were excluded and suggests retrying with `false`.
 - When description fallback is off and the request has no keyword search, timestamp output, or time-range filters, the error can also suggest `fallback_to_description: true` to retrieve the video description.
 
@@ -209,14 +221,17 @@ Supported error codes:
 | `VALIDATION_ERROR` | Invalid input parameter | Fix the `bvid_or_url` or other parameter |
 | `COOKIE_EXPIRED` | Cookie expired or not logged in | Sign in by QR with `npx -y @xzxzzx/bilibili-mcp@latest setup`. If you use `env`, update the credentials there |
 | `SUBTITLE_UNAVAILABLE` | No usable subtitles for this video | Follow the `next_steps` for your current state |
-| `ASR_NOT_READY` | Local ASR is not ready | Run local `setup --asr`, then confirm readiness with `doctor --json` |
-| `ASR_AUDIO_UNAVAILABLE` | Safe temporary audio is unavailable | Retry later; Bilibili playback URLs are temporary |
+| `ASR_NOT_READY` | Local provider unavailable or changed | Run `setup --asr`, then `m` → `test` |
+| `ASR_AUDIO_UNAVAILABLE` | Unreliable duration, audio or timeline | Check the Part and interval before retrying |
+| `ASR_BUDGET_EXCEEDED` | Automatic budget exceeded | Shorten the interval, use metadata or get explicit authorization to transcribe |
+| `ASR_TIMING_UNSUPPORTED` | No reliable speech segments | Read plain text or choose a provider with speech timing |
+| `ASR_RANGE_UNSUPPORTED` | No range recognition | Choose Whisper or explicitly request a full Part after considering cost |
 | `ASR_FAKE_IP_DNS` | Proxy DNS returned standard Fake-IP for Bilibili audio media domains | Explain the three safe choices and wait for the user's explicit choice; do not retry automatically |
 | `ASR_LIMIT_EXCEEDED` | Part, audio, or output exceeds a safety bound | Choose a shorter Part or use native subtitles |
 | `ASR_BUSY` | One local ASR job is already active | Retry after it finishes; requests are not queued |
 | `ASR_TRANSCRIPTION_TIMEOUT` | Local transcription exceeded 30 minutes | Retry later or choose a shorter Part |
-| `ASR_TRANSCRIPTION_FAILED` | Managed Python/model execution failed | Check `doctor --json`, then retry |
-| `ASR_OUTPUT_INVALID` | Managed ASR returned invalid or oversized NDJSON | Check local ASR state and report repeated failures |
+| `ASR_TRANSCRIPTION_FAILED` | Worker or local service failed | Check the device or service and run `m` → `test` |
+| `ASR_OUTPUT_INVALID` | Invalid or oversized result | Check format, timeline and size. Keep raw responses private |
 | `NETWORK_ERROR` | Network request failed (HTTP 5xx, connection errors, etc.) | Retry later; check network/proxy/firewall if it keeps happening |
 | `NETWORK_TIMEOUT` | Request to Bilibili timed out | Retry later; check network/proxy/firewall if it keeps happening |
 | `API_RATE_LIMITED` | Bilibili API rate limit hit (HTTP 429) | Wait and retry; reduce request frequency or raise `BILIBILI_RATE_LIMIT_MS` |
@@ -277,7 +292,7 @@ The response contains these fields and never includes Cookie values.
 |---|---|
 | `configured`, `source` | The Local Readiness Check reports the detected source (`env` / `global_config` / `none`). A source other than `none` sets `configured` to `true`, even if the credentials have expired. |
 | `shadowed_sources` | Lists shadowed sources. It contains `["global_config"]` when `env` masks a loadable global config, and is otherwise empty. |
-| `asr` | The same read-only Local Readiness Check summary as in `doctor --json`. It includes `status` (`not_installed` / `incomplete` / `ready`), `model`, `device`, `compute_type`, `device_readiness`, `migration_status`, and `failure_category`. Reading it requires no network or subprocess. |
+| `asr` | Read-only local summary. `doctor --json` also reports `preset` in automatic modes. Includes `status` (`not_installed` / `incomplete` / `ready`), `model`, `device`, `compute_type`, `device_readiness`, `migration_status` and `failure_category`. May include `provider`, `ownership`, `timing` or `profile`. No inference or service availability probe. |
 | `logged_in` | When a source is detected, Live Session Verification calls Bilibili with the available credentials, if any. With no detected source, this is `false` and the online check is skipped. |
 | `next_steps`, `next_steps_en`, `next_steps_zh` | The backward-compatible `next_steps` and bilingual guidance. Shadowing guidance can appear even when `logged_in: true`. |
 | `security_notes`, `security_notes_en`, `security_notes_zh` | Credential security guidance. |
@@ -451,9 +466,9 @@ Request:
 }
 ```
 
-Returns: `bvid`, `title`, `language`, `transcript` (newline-joined), `data_source` (`subtitle`, `ai_subtitle`, `asr`, or `description`), `page`.
+Returns: `bvid`, `title`, optional `language`, `transcript` (newline-joined), `data_source` (`subtitle`, `ai_subtitle`, `asr`, or `description`), `page`.
 
-> `preferred_lang` accepts only `zh-Hans`, `zh-CN`, `zh-Hant`, `en`, `ja`, `ko`, or `ai-zh`. Explicit `ai-zh` is not rewritten to another language; unsupported values return `VALIDATION_ERROR`. By default, the tool returns `SUBTITLE_UNAVAILABLE` when no usable subtitles remain. Follow the `next_steps` for your current state. `data_source: "ai_subtitle"` means the selected track is a Bilibili AI Subtitle whose text may contain recognition errors.
+> This example disables automatic recognition via `fallback_to_asr: false`. Omit it to use the saved preset. With no usable subtitles and no authorized fallback, follow `next_steps` in `SUBTITLE_UNAVAILABLE`.
 
 **Explicit ASR fallback example**:
 
@@ -469,7 +484,7 @@ Returns: `bvid`, `title`, `language`, `transcript` (newline-joined), `data_sourc
 }
 ```
 
-With `fallback_to_asr` enabled, the tool tries Managed Local ASR once it confirms no usable subtitle remains. With `force_asr: true`, it skips subtitle selection and tries to transcribe the selected Part directly. Both modes require a usable local model and support ready installations and legacy installations eligible for migration. An ASR Transcript returns `data_source: "asr"` and uses the same range, keyword, context, `source_url`, and `timestamp_url` fields.
+The example allows recognition for missing captions. Timestamps require speech segments. Add `"start_seconds": 60, "end_seconds": 90` to focus on that interval. Use `force_asr: true` to work from audio regardless of subtitle availability.
 
 **Excluding AI subtitles example**:
 
@@ -601,11 +616,11 @@ Returns: `comments[]` (author, content, likes, timestamp, has_timestamp), `summa
 
 ### Session Transcript Cache and progress
 
-The Session Transcript Cache lives in server memory and is partitioned by active credentials. It stores up to 32 Parts and 8 MiB for 30 minutes, evicting least recently used entries first. Verified Human Subtitles, verified Bilibili AI Subtitles, and nonempty ASR Transcripts can be reused for new time ranges, timestamps, and keyword searches. The cache clears when the process exits. Missing subtitles, description fallbacks, failed integrity checks, and request errors are skipped.
+The in-memory Session Transcript Cache is isolated by credentials, Part, language preference and AI exclusion. It evicts least recently used entries first, with limits of 32 entries, 8 MiB and 30 minutes. Recognition also distinguishes local source, model and device. Missing subtitles, errors and descriptions are never cached.
 
-`get_video_info` and `get_video_transcript` can share segments for the same Part and subtitle settings. `force_asr` checks only the ASR cache. Other requests prefer cached subtitles and can reuse cached ASR on a subtitle cache miss only with `fallback_to_asr: true`. Concurrent callers for the same Part and resolution mode share one request or transcription. Canceling one caller detaches that caller. The shared work stops if all callers cancel.
+Both tools can share subtitles. Forced and local-first requests only look up recognition results. On-demand calls with explicit fallback can reuse a prior recognition when there is no cached subtitle. Smart checks for recovered captions first. A partial entry must cover the entire requested range. Entries cannot be stitched. Identical requests with matching authorization and interval can share work. The underlying job stops when the last waiter cancels.
 
-To receive progress while Managed Local ASR runs, an MCP client can send a string or numeric `progressToken` in the `get_video_transcript` request `_meta`. The server uses that token in `notifications/progress` for audio download, model loading, transcription, and completion. Progress increases on a 0–100 scale. Updates within a stage are limited to about one every two seconds, and stage transitions and completion can update immediately. Each active caller with a token receives updates. Messages use generic stage names and omit local paths, media URLs, credentials, and transcript text.
+Supply a string or numeric `progressToken` in MCP request `_meta` for `notifications/progress`. Actual stages can include download, loading, recognition and completion. Cache hits need no job. Notifications omit transcript text, credentials and temporary paths.
 
 ### Upstream Risk Cooldown
 

@@ -53,12 +53,12 @@ function readyDependencies() {
   };
 }
 
-function fakeNdjson() {
+function fakeNdjson(samples?: number) {
   return [
     JSON.stringify({ type: "meta", language: "zh" }),
     JSON.stringify({ type: "segment", start: 0, end: 1.25, text: "你好" }),
     JSON.stringify({ type: "segment", start: 1.25, end: 2.5, text: "世界" }),
-    JSON.stringify({ type: "done", count: 2 }),
+    JSON.stringify({ type: "done", count: 2, samples }),
     "",
   ].join("\n");
 }
@@ -139,7 +139,7 @@ describe("ASR child isolation and lifecycle", () => {
       expect(onProgress).toHaveBeenLastCalledWith({
         stage: "transcribing", segmentCount: 1, endSeconds: 2, durationSeconds: 60,
       });
-      child.stdout.write('{"type":"done","count":1}\n');
+      child.stdout.write('{"type":"done","count":1,"samples":960000}\n');
       child.emit("close", 0);
       await expect(output).resolves.toMatchObject({ segments: [{ from: 0, to: 2 }] });
       expect(vi.getTimerCount()).toBe(0);
@@ -165,7 +165,7 @@ describe("ASR child isolation and lifecycle", () => {
       "temporary-audio",
       { executionProfile: CPU_PROFILE, spawnFn: spawnFn as never },
     );
-    child.stdout.write(fakeNdjson());
+    child.stdout.write(fakeNdjson(40000));
     child.emit("close", 0);
 
     await expect(promise).resolves.toMatchObject({ language: "zh" });

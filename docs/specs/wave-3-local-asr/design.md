@@ -26,7 +26,9 @@ providers, protocol errors and cancellation propagate separately.
 
 The local installer owns the existing v1 and v2 state. Reading it performs
 no migration. The first authorized transcription may run the existing v1
-device probe and atomic upgrade. The verified profile rekeys its shared in-flight
+device probe and atomic upgrade under the installer lock. Pass cancellation
+through the probe and recheck selection before publishing. The verified
+profile rekeys its shared in-flight
 read immediately after migration. No caller initiates installation through MCP.
 
 Keep the one-job slot, pinned download, temporary directory, last-waiter
@@ -50,7 +52,9 @@ the current association atomically. A separate owner-only file alongside
 the managed root keeps v1/v2 installation state intact. Missing local
 resources yield incomplete readiness. Never silently choose a different
 runtime. The doctor checks layout without starting Python. Transcription
-validates imported content before using it. No directory scan executes code.
+checks imported hashes before playback and after download. Include the
+external files’ identities, sizes and file timestamps in the cache key so
+same-size edits invalidate warm results. No directory scan executes code.
 
 Use a single active external association and the existing managed slot.
 Changing back to managed or unlinking forgets that association. Copying
@@ -62,6 +66,8 @@ old environments under `.venv-backup-*` because the installation marker
 cannot establish ownership of every file. This trades disk space for
 recovery. Keep unverified model backups too. A valid marker with missing
 runtime files can identify the model to repair, never a ready provider.
+Stage a fresh runtime even when there is no old executable. Block a
+runtime-only import over a stale managed marker until repair.
 
 On Windows the trial snapshot's ancestor was a junction. Discovery
 refused to follow it. Supplying the real directory explicitly verified
@@ -275,7 +281,11 @@ budgeted waiter cannot extend an explicit job after the explicit caller
 cancels. A different authorization receives ASR_BUSY while the slot is
 occupied. Completed entries remain reusable after source selection.
 If playback supplies another duration, use the larger duration for
-admission and the smaller for measuring throughput.
+whole-Part admission. Enforce the audio allowance on decoded samples
+before passing blocks to either Python model. Meter actual samples for
+both adapters. Loopback has no trusted sample counter. Use the smaller
+metadata duration to estimate its throughput and limit the HTTP request.
+The server cannot stop work retained by a user-operated service.
 
 Test the boundary and eviction with deterministic measurements. Exercise
 opt-in, revocation, confirmed absence, explicit flags, cache isolation,
@@ -305,14 +315,18 @@ ends. Allow a shorter trailing pad. Verify the child's consumed sample
 count and every cue against decoded bounds. Use the actual duration for
 calibration. A failed request adds neither cache entries nor measurements.
 Run bounded Whisper windows on the retained samples. Restore the original
-Part offset on every cue. Keep the existing whole-Part scripts when
-there is no range. Reuse the same inclusive cue overlap filter before
+Part offset on every cue. Whole-Part Whisper also checks the decoded
+timeline and reports consumed samples. Keep the single language-detecting
+model call for classic full audio. Allow up to one second of difference
+at the end of a whole Part for metadata rounding. A later range beyond
+the decoded end still needs a fresh coverage check. Reuse the same
+inclusive cue overlap filter before
 literal search and context selection. Only complete overlapping cues
 may cross a boundary. Never expose cues belonging only to padding.
 
 Declare requested coverage and processed duration on newly recognized
 partial tracks. Cache on the existing identity plus unpadded bounds.
-Completed full results can answer any range. A partial result can answer
+A full result can answer a range within its coverage. A partial result can answer
 only a contained interval. No stitching, rounding of evidence or use of
 context as requested coverage. Coalesce identical work with matching
 authorization, preserve selection identity through legacy migration and

@@ -837,8 +837,9 @@ export async function runAsrPreflight(options: AsrPreflightOptions = {}): Promis
     if (existing === null) {
       return { ok: false, reason: "ASR 路径被文件或符号链接占用。", suggestion: pathSuggestion };
     }
-    if (options.runtimeOnly && lstatSync(paths.venv, { throwIfNoEntry: false })) {
-      return { ok: false, reason: "已有运行目录。", suggestion: "请先用 m 管理并修复托管运行环境。" };
+    if (options.runtimeOnly && (lstatSync(paths.venv, { throwIfNoEntry: false }) ||
+        lstatSync(paths.stateFile, { throwIfNoEntry: false }))) {
+      return { ok: false, reason: "存在未完成的托管安装。", suggestion: "请先用 m 管理并修复托管运行环境。" };
     }
     existingPath = existing;
     fs.accessSync(existingPath, fs.constants.R_OK | fs.constants.W_OK | fs.constants.X_OK);
@@ -964,8 +965,9 @@ export async function installImportRuntime(
   const release = acquireAsrInstallLock(paths.root);
   let staging: string | undefined;
   try {
-    if (fs.lstatSync(paths.venv, { throwIfNoEntry: false })) {
-      throw new Error("已有运行目录，请先诊断或修复。");
+    if (fs.lstatSync(paths.venv, { throwIfNoEntry: false }) ||
+        fs.lstatSync(paths.stateFile, { throwIfNoEntry: false })) {
+      throw new Error("已有托管安装，请先诊断或修复。");
     }
     staging = prepareRuntimeStaging(paths);
     const env = buildAsrInstallEnv(process.env);
@@ -1076,8 +1078,8 @@ export async function runAsrInstallation(options: AsrInstallationOptions = {}): 
       if (!existingVenv.isDirectory() || existingVenv.isSymbolicLink()) throw new Error("Unsafe ASR runtime");
       logStage("重建后将保留旧环境和其中的用户文件（安装目录的 .venv-backup-*），需要额外磁盘空间。");
     }
-    if (existingVenv || options.profile) venvStaging = prepareRuntimeStaging(asrPaths);
-    const target = venvStaging ?? asrPaths.venv;
+    const target = prepareRuntimeStaging(asrPaths);
+    venvStaging = target;
     const venvPython = python
       ? await withHeartbeat("正在创建虚拟环境...", () => createVenv(python, target, spawnFn, mkdirSyncFn), options)
       : await withHeartbeat("正在校验并部署独立 Python 3.13.18...", () => deployPortablePython(
@@ -1130,7 +1132,7 @@ export async function runAsrInstallation(options: AsrInstallationOptions = {}): 
       stateBackup = candidateStateBackup;
     }
 
-    if (venvStaging && existingVenv) {
+    if (existingVenv) {
       const venvStat = fs.lstatSync(asrPaths.venv);
       if (!venvStat.isDirectory() || venvStat.isSymbolicLink()) {
         throw new Error("Existing ASR runtime path is unsafe");
@@ -1139,12 +1141,10 @@ export async function runAsrInstallation(options: AsrInstallationOptions = {}): 
       fs.renameSync(asrPaths.venv, candidateVenvBackup);
       venvBackup = candidateVenvBackup;
     }
-    if (venvStaging) {
-      if (fs.lstatSync(asrPaths.venv, { throwIfNoEntry: false })) throw new Error("ASR runtime changed during setup.");
-      fs.renameSync(venvStaging, asrPaths.venv);
-      runtimePublished = true;
-      venvStaging = undefined;
-    }
+    if (fs.lstatSync(asrPaths.venv, { throwIfNoEntry: false })) throw new Error("ASR runtime changed during setup.");
+    fs.renameSync(venvStaging, asrPaths.venv);
+    runtimePublished = true;
+    venvStaging = undefined;
 
     if (modelStaging !== undefined) {
       if (fs.existsSync(asrPaths.model)) {

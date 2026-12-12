@@ -154,6 +154,18 @@ it("rejects invalid times, key echoes, parse failures and streamed overflow with
   }
 });
 
+it.each(["api_token", "OPENAI_API_KEY", "BILIBILI_ASR_SERVICE_KEY"])(
+  "rejects credential assignments in service text and configuration (%s)", async field => {
+    const { parseService } = await import("../src/asr/service-config.js");
+    const { transcribeService } = await import("../src/asr/service.js");
+    const assignment = field + ":private-fixture";
+    respond = res => res.end(JSON.stringify({ text: assignment }));
+    const error = await transcribeService(service, file, 4).then(() => null, err => err);
+    expect.soft(error).toMatchObject({ code: "ASR_OUTPUT_INVALID" });
+    expect(parseService({ ...service, model: assignment, useKey: false })).toBeUndefined();
+  },
+);
+
 it("cancels or times out an unresponsive local service", async () => {
   const { transcribeService } = await import("../src/asr/service.js");
   respond = () => {};

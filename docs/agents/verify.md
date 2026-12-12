@@ -51,6 +51,6 @@ npm run test:fake-ip
 
 Automated checks intentionally stop before live Bilibili credentials and audio downloads. Before authorizing `git push` or an npm release, run these live checks manually on your own machine:
 
-1. **QR / Cookie Setup**: run `node dist/cli.js setup`, verify QR login (and Wave 1 `b` local HTML preview / manual paste fallback), then confirm `node dist/cli.js check` reports valid login without printing secrets.
+1. **QR / Cookie Setup**: run `node dist/cli.js setup`, verify QR login (and Wave 1 `b` local HTML preview / manual paste fallback), then confirm `node dist/cli.js check` loads credentials without printing secrets. Verify `logged_in` separately with the `check_bilibili_credentials` tool in the matching client.
 2. **Transcript & Guidance**: query one public Chinese Bilibili video via your MCP client (`get_video_info` / `get_video_transcript`) and verify readable Chinese guidance and evidence links.
 3. **Local ASR Fallback (when ASR changed)**: transcribe one short video without CC subtitles via `fallback_to_asr: true` and verify progress reporting and clean temporary file removal.

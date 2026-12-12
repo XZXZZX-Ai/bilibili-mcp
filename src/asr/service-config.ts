@@ -10,6 +10,11 @@ export interface LocalService {
 
 const loopback = /^http:\/\/(127\.0\.0\.1|\[::1\]|localhost):([1-9]\d{0,4})(?:\/v1(?:\/audio\/transcriptions)?)?\/?$/;
 
+export function exposesCredential(text: string, key?: string) {
+  return (key && text.includes(key)) ||
+    /(?:^|[^a-z0-9])(?:(?:set-)?cookie|authorization|api[-_]?(?:key|token)|asr_service_key|sessdata|bili_jct|dedeuserid)["']?\s*[:=]|\bbearer\s+\S+/i.test(text);
+}
+
 export function parseService(input: unknown): LocalService | undefined {
   if (!input || typeof input !== "object" || !("kind" in input) || input.kind !== "service" ||
       Object.keys(input).length !== 5 ||
@@ -18,8 +23,7 @@ export function parseService(input: unknown): LocalService | undefined {
       !("format" in input) || (input.format !== "verbose_json" && input.format !== "json") ||
       !("model" in input) || typeof input.model !== "string" ||
       !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$/.test(input.model)) return;
-  const key = process.env.BILIBILI_ASR_SERVICE_KEY;
-  if (key && input.model.includes(key)) return;
+  if (exposesCredential(input.model, process.env.BILIBILI_ASR_SERVICE_KEY)) return;
   const match = loopback.exec(input.endpoint);
   if (!match || Number(match[2]) > 65535) return;
   const host = match[1] === "localhost" ? "127.0.0.1" : match[1];

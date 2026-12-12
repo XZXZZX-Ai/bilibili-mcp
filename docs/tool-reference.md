@@ -13,7 +13,7 @@
 | 从选定 UP 主（mid）读取概览、视频目录、合集、系列或动态 | `get_bilibili_creator_content` | 一个实时概览或有界内容页（最多 20 条），按 `next_cursor` 翻页；不下载图片或自动抓取视频证据 |
 | 从我的 Bilibili 收藏夹开始读取 | `list_bilibili_favorite_videos` | 当前账号所有创建的收藏夹的一页视频（最多 20 条），按 `next_cursor` 翻页直到结束；不读取字幕、评论或下载 |
 | 想让 AI 总结一个视频 | `get_video_info` | 字幕优先；无字幕时返回标题、简介、标签 |
-| 只想拿完整转录文本或关键词定位 | `get_video_transcript` | 原生字幕优先，可显式 ASR 回退；支持时间戳、区间过滤和关键词搜索 |
+| 只想拿完整转录文本或关键词定位 | `get_video_transcript` | 按授权读取字幕或本机转录，语音段支持时间区间、关键词和证据链接 |
 | 想查看标题、作者、播放量等结构化信息 | `get_video_metadata` | 标题、作者、时长、发布时间、标签、统计数据、多P分集列表（`pages`） |
 | 想看观众反馈和热门评论 | `get_video_comments` | 热门评论、时间戳评论、可选回复 |
 | 想看视频章节/进度条分段 | `get_video_chapters` | 章节标题、起止时间；无章节时返回空列表 |
@@ -31,7 +31,7 @@
 - 支持多语言字幕选择（默认优先简体中文）
 - 可手动指定偏好字幕语言：`zh-Hans`、`zh-CN`、`zh-Hant`、`en`、`ja`、`ko`、`ai-zh`；`ai-zh` 会原样传入选择逻辑，未知值返回 `VALIDATION_ERROR`
 - 选中任意 Bilibili AI 识别字幕（`ai-zh`、`ai-en` 等 `ai-*` 语言）时结果 `data_source` 为 `ai_subtitle`（不是 `subtitle`）；`ai_subtitle` 是 Bilibili 的 AI 转录，可能不准确，不能当作人工校验过的引用
-- 每个选中的 `ai-*` 都会先做确定性完整性评估；不通过时返回简介结果（`data_source: "description"`）且不缓存，绝不返回不可用正文
+- 跳过已知不可用的轨道，找到可用候选后返回正文与 `verification`。没有可用字幕时返回简介且不缓存，始终不运行 ASR。
 - 可选参数 `exclude_ai_subtitles`：排除全部 AI 字幕（`ai-zh`、`ai-en` 等 `ai-*` 语言），只保留人工字幕；仅剩 AI 字幕时视为无字幕并返回简介降级（默认 `false`）
 
 ### 2. 评论总结 (`get_video_comments`)
@@ -47,35 +47,46 @@
   - `include_replies`: 是否包含高赞回复（默认 `true`）
 
 ### 3. 视频转录 (`get_video_transcript`)
-- 返回按行合并的原生字幕或显式请求的本地 ASR 转录
-- 支持指定偏好语言（默认按 `zh-Hans` > `ai-zh` > `zh-CN` > `zh-Hant` > `en` 优先级选择）
-- 支持多P分集选择、时间戳输出和时间区间过滤
-- 支持可选关键词搜索：返回带上下文的时间戳匹配列表（大小写不敏感字面匹配）
-- 成功调用会同时返回向后兼容的格式化 JSON 文本和内容相同的 MCP `structuredContent`
-- 可选参数：
-  - `preferred_lang`: 偏好字幕语言代码，支持 `zh-Hans`、`zh-CN`、`zh-Hant`、`en`、`ja`、`ko`、`ai-zh`；`ai-zh` 会原样传入选择逻辑，未知值返回 `VALIDATION_ERROR`
-  - `fallback_to_description`: 字幕不可用时是否降级为视频描述（默认 `false`）
-  - `fallback_to_asr`: 确认无可用字幕时是否运行已就绪的本地 ASR（默认 `false`）
-  - `exclude_ai_subtitles`: 排除 Bilibili AI 识别字幕（`ai-zh`、`ai-en` 等 `ai-*` 语言），只保留人工字幕；仅剩 AI 字幕时视为无字幕（默认 `false`）
-  - `force_asr`: 绕过字幕元数据与内容选择，直接用已就绪的本地 ASR 转录当前 Part；无需同时设置 `fallback_to_asr`，优先于 `exclude_ai_subtitles`（默认 `false`）
-  - `page`: 多P视频分集编号（从1开始的正整数）
-  - `include_timestamps`: 每行添加 `[HH:MM:SS --> HH:MM:SS]` 时间戳前缀
-  - `start_seconds` / `end_seconds`: 只返回与此区间重叠的字幕段
-  - `query`: 关键词搜索词（最多100字符，大小写不敏感字面匹配）
-  - `max_matches`: 最大匹配数（1-20，默认10）
-  - `context_segments`: 每个匹配前后的上下文段数（0-5，默认1）
-- 默认不降级：无字幕时返回 `SUBTITLE_UNAVAILABLE` 错误
-- 缓存未命中且确认没有可用字幕时，按显式授权尝试 ASR 或简介回退。启用了 ASR 时，只有播放 API 返回有效的空音频集合且同时授权了简介回退，才会返回简介。
-- 选中任意 `ai-*` 时 `data_source` 为 `ai_subtitle`。缓存未命中时，选中的 `ai-*` 会双读并做确定性完整性评估，通过后才返回正文：跨读取稳定性（两次读取的正文不一致即不可用，适用于所有 `ai-*`）、语言（仅针对 `ai-zh`：正文含至少 80 个 Unicode 字母且 Han 占比低于 10% 视为不匹配；其他 `ai-*` 语言不因非中文正文被拒绝）。稳定但同语言语义不符的正文是已接受的限制，可用 `force_asr` / `exclude_ai_subtitles` 控制。人工字幕保持单读且不做评估
-- 完整性评估不通过时绝不返回正文：`fallback_to_asr: true` 调用本地 ASR；否则遵循 `fallback_to_description`，无授权回退时返回 `SUBTITLE_UNAVAILABLE`；`get_video_info` 返回简介结果且不缓存。第二次读取的传输/超时/认证/解析错误照常可见，不会转化为完整性失败或触发 ASR
-- 只有字幕列表、选中字幕或字幕正文被确认为空、完整性评估判定选中的 `ai-*` 不可用（稳定性；语言仅针对 `ai-zh`。仅在显式开启 `fallback_to_asr` 时触发 ASR），或 `force_asr` 显式请求时才触发 ASR；Cookie、HTTP、超时、解析、风控和其他 API 错误保持可见
-- ASR 使用 setup 验证的就绪模型、设备配置和一个临时音频文件；MCP 调用不会下载或切换模型
-- 有界限制：单 Part 最长 7200 秒、音频 128 MiB、3 个候选地址/每个 3 次重定向、下载 120 秒、转录 30 分钟、stdout 2 MiB、10000 段、同时一个任务且不排队
-- 时间戳/区间过滤/关键词搜索与描述降级不兼容：请求 timed 输出或搜索时不会静默降级
-- Cookie 失效时始终返回 `COOKIE_EXPIRED`，不静默降级
-- 证据链接：
-  - 成功结果根字段 `source_url`：指向当前选中 Part 的 Bilibili 浏览器源 URL（多 P 视频附加 `p=<page>`）
-  - 关键词搜索的每个 `matches[]` 项附带 `timestamp_url`：在 `source_url` 基础上叠加 `t=<start_seconds>`，直达命中字幕的播放时刻
+
+传入 `bvid_or_url`。`page` 从 1 开始。成功返回格式化 JSON 文本和内容相同的 MCP `structuredContent`，包括 `bvid`、`title`、`page`、`transcript`、`data_source` 和指向当前分 P 的 `source_url`。知道语言时另有 `language`。本节说明 Wave 3 分支的行为，需使用匹配的服务端。
+
+#### 选轨与证据
+
+- `preferred_lang` 可选 `zh-Hans`（默认）、`zh-CN`、`zh-Hant`、`en`、`ja`、`ko`、`ai-zh`，其他值报 `VALIDATION_ERROR`。`exclude_ai_subtitles: true` 先排除全部 `ai-*`，默认关闭。优先精确匹配语言代码，再找同语种、中文、英文和其他语言。组内优先人工字幕。显式 `ai-zh` 可优先选择中文自动字幕。
+- 每次最多检查 3 个不同地址，找到可用轨就停止。人工字幕单读，Bilibili AI 字幕双读。空轨、结尾超出可信时长 5 秒以上、双读不一致的轨道会被跳过。只对 `ai-zh` 做额外检查，正文至少 80 个 Unicode 字母且汉字少于 10% 时跳过。还有未检查的候选时，超限会报错，请指定语言。
+- `verification` 可出现在字幕、简介或 `SUBTITLE_UNAVAILABLE` 中。`tracks_checked` 是检查的候选数，`rejected` 是已跳过的原因，`checks` 是已做的检查，`limitations` 记录限制。`status` 为 `usable`、`uncertain`、`missing` 或 `unusable`。内容稀疏、样本字数少或时长未知等情况会保留可疑正文并标明限制。`audio_not_checked` 表示未听音核验。稳定也可能离题。`get_video_info` 共用这些规则，始终不调用 ASR。
+
+#### 授权与来源
+
+按表中顺序应用第一个符合的条件。`setup --asr` → `p` 中保存的本机模式只影响这个工具，切换模型后仍生效。
+
+| 请求 | 行为 |
+|---|---|
+| `force_asr: true` | 跳过选轨，即使 `fallback_to_asr: false` 也直接请求本地识别，可复用匹配的缓存 |
+| `fallback_to_asr: false` | 禁止本次自动转录 |
+| `fallback_to_asr: true` | 字幕优先，缺可用字幕时明确允许本机转录。即使模式为 `local-first` 也先看字幕 |
+| 仅指定 `force_asr: false` | `local-first` 本次按 `smart` 处理，其他模式不变 |
+| 省略两项 | `on-demand`（默认）不自动识别。`smart` 只在确认无可用字幕时自动识别。`local-first` 直接尝试本机识别 |
+
+仅剩被排除的 AI 字幕视为无候选。空列表需要验证登录。`uncertain`、关键词未命中、凭证失效、网络、解析和风控错误都不会触发智能回退。`COOKIE_EXPIRED` 等错误直接返回。`fallback_to_description` 默认关闭，显式开启也只对纯文本有效。没有可用字幕且未获准识别，或获准后播放接口明确返回空音轨时，才可返回 `description`。不能用简介掩盖识别失败。
+
+#### 定位与开销
+
+- `include_timestamps: true` 在每行前添加 `[HH:MM:SS --> HH:MM:SS]`。`start_seconds` 和 `end_seconds` 为非负秒数，可单独使用，结束不得早于开始。保留接触任一边界或在区间内的完整语音段。
+- `query` 做不区分大小写的字面搜索，最长 100 字符。`max_matches` 为 1–20，默认 10。`context_segments` 为每侧 0–5 段，默认 1。先按区间筛选，再查关键词及上下文。每个 `matches[]` 提供指向原始分 P 秒数的 `timestamp_url`。零命中也可成功返回。
+- `data_source` 分别为 `subtitle`、`ai_subtitle`、`description` 或 `asr`。本机结果有 `asr.provider`、`model`、`timing`，按来源另有 `device`、`profile` 或 `ownership`。`speech_segment` 表示语音段，不能推断逐字对齐。
+
+| `asr.provider` | 时间能力和边界 |
+|---|---|
+| `faster-whisper` | 托管或 `ownership: "imported"`，支持语音段和区间识别。中文分段另标 `profile: "mandarin"`。`coverage` 表示已有局部结果覆盖的原始秒数区间。`processed_seconds` 是实际输入的音频秒数，包含前后各最多 5 秒的上下文。仅在上下文中的段不会出现在结果中 |
+| `funasr` | `ownership: "user"`，实验性 Nano，`fixed_window` 和 `window_seconds: 30`，只提供文本 |
+| `local_service` | `ownership: "user"`，可信回环服务，按实际返回标记 `speech_segment` 或 `untimed`。不支持局部识别，完整的语音段缓存可回答其覆盖范围内的查询 |
+
+区间识别仍整条下载，缺少可靠时间线或所需音频时失败，不能自动重试全量。固定窗口和无时间结果不支持时间戳、区间或关键词定位。服务须由用户在本机配置，工具不接受路径、地址、密钥或安装指令。
+
+自动识别单独限时 120 秒，不含下载。测速不足时最多接受 120 秒音频，含区间前后文。同一配置至少有 3 次有效记录后，按最近最多 5 次中最慢的耗时比估算，仅计处理至少 10 秒音频的非空成功任务。Python 还检查解码样本数，回环服务按元数据估算并限制请求时长。显式授权可跳过自动预算，仍受下列硬限制。
+
+每次只处理一个分 P，同一进程最多一个识别任务，不排队。单 P 最长 7,200 秒，音频 128 MiB，最多 3 个地址，每个最多 3 次重定向，下载限 120 秒，显式识别限 30 分钟。Python 子进程内存上限 4 GiB，识别输出上限 2 MiB、10,000 段、500,000 字符。取消、失败或超时都会清理临时文件。
 
 ### 4. 视频元数据 (`get_video_metadata`)
 - 返回视频标题、作者、时长、发布时间、描述、标签、播放/点赞/投币等统计信息
@@ -139,7 +150,7 @@
 ### 10. 凭证助手工具
 
 - `get_credential_setup_instructions` 首选 `npx -y @xzxzzx/bilibili-mcp@latest setup`，引导用户在本机用手机 B站 App 扫码，也提供手动 Cookie 入口。详见[扫码预览和手动粘贴指引](./client-setup.md#凭证配置与验证)。
-- `check_bilibili_credentials` 检查当前凭据和登录状态，并报告凭据遮蔽（Credential Shadowing）和托管本地 ASR（Managed Local ASR）就绪摘要。详见[返回字段](#check_bilibili_credentials)。
+- `check_bilibili_credentials` 检查凭据、真实登录状态、凭据遮蔽及当前本地识别配置。见[返回字段](#check_bilibili_credentials)。
 - `check_mcp_update` 检查本地包版本与 npm latest 是否一致，并返回更新指引。用 `update_commands.npx_setup` 登录，`update_commands.npx_config` 保留给兼容旧流程。
 
 ### 11. 行为说明与错误处理
@@ -167,7 +178,7 @@
 
 对 `get_video_transcript`，`SUBTITLE_UNAVAILABLE` 的双语 `next_steps` 随本地状态变化。
 
-- 凭据未配置时，先运行 `npx -y @xzxzzx/bilibili-mcp@latest setup` 扫码。凭据已配置时，如果托管本地 ASR 就绪或旧安装可迁移，设置 `fallback_to_asr: true` 后重试。如果 ASR 未就绪，在本地终端运行 `npx -y @xzxzzx/bilibili-mcp@latest setup --asr` 安装或修复。详见[安装预检、镜像、续传与离线转录](./client-setup.md#可选-asr-语音识别模型安装)。
+- 凭据未配置时先在本机 `setup` 扫码。识别已就绪或旧安装可迁移时可明确选择 `fallback_to_asr: true`，否则用 `setup --asr` 配置、验证或修复。见[安装和复用](./client-setup.md#可选-asr-语音识别模型安装)。
 - 设置了 `exclude_ai_subtitles: true` 时，错误会说明本次排除了 Bilibili AI 字幕，并提示可改为 `false` 后重试。
 - 调用还未开启简介回退，且没有关键词搜索、时间戳输出或时段过滤时，可按提示设置 `fallback_to_description: true` 获取视频简介。
 
@@ -211,14 +222,17 @@
 | `VALIDATION_ERROR` | 输入参数不合法 | 检查并修正 `bvid_or_url` 或其他参数 |
 | `COOKIE_EXPIRED` | Cookie 已失效或未登录 | 运行 `npx -y @xzxzzx/bilibili-mcp@latest setup` 扫码重登。若使用 `env`，更新它提供的凭据 |
 | `SUBTITLE_UNAVAILABLE` | 视频无可用的字幕 | 按当前状态返回的 `next_steps` 操作 |
-| `ASR_NOT_READY` | 本地 ASR 未就绪 | 在本地运行 `setup --asr`，并用 `doctor --json` 确认就绪 |
-| `ASR_AUDIO_UNAVAILABLE` | 无法安全获取临时纯音频 | 稍后重试；Bilibili 播放地址是临时的 |
+| `ASR_NOT_READY` | 本地方案不可用或已变化 | 运行 `setup --asr`，用 `m` → `test` 验证 |
+| `ASR_AUDIO_UNAVAILABLE` | 无可靠时长、音频或连续时间线 | 检查分 P 和时间范围，避免无条件重试 |
+| `ASR_BUDGET_EXCEEDED` | 自动识别超出预算 | 缩短区间、只读元数据，或获准后显式请求本机识别 |
+| `ASR_TIMING_UNSUPPORTED` | 当前结果没有可靠的语音段 | 只读文本，或选择提供语音段的方案 |
+| `ASR_RANGE_UNSUPPORTED` | 当前方案无法仅识别这段 | 换用 Whisper，或确认成本后单独请求整 P |
 | `ASR_FAKE_IP_DNS` | 代理 DNS 为 Bilibili 音频媒体域名返回标准 Fake-IP | 向用户解释三个安全方案，并等待用户明确选择；不要自动重试 |
 | `ASR_LIMIT_EXCEEDED` | 分集、音频或输出超过安全限制 | 选择更短的 Part 或使用原生字幕 |
 | `ASR_BUSY` | 已有一个本地 ASR 任务 | 当前任务完成后重试；不会排队 |
 | `ASR_TRANSCRIPTION_TIMEOUT` | 本地转录超过 30 分钟 | 稍后重试或选择更短的 Part |
-| `ASR_TRANSCRIPTION_FAILED` | 托管 Python/模型运行失败 | 检查 `doctor --json` 后重试 |
-| `ASR_OUTPUT_INVALID` | 托管 ASR 返回无效或超限的 NDJSON | 检查本地 ASR 状态并反馈重复错误 |
+| `ASR_TRANSCRIPTION_FAILED` | 识别子进程或本机服务失败 | 复查本机设备和服务，运行 `m` → `test` |
+| `ASR_OUTPUT_INVALID` | 识别结果无效或超限 | 检查输出格式、时间线和长度，勿转发原始响应 |
 | `NETWORK_ERROR` | 网络请求失败（HTTP 5xx、连接错误等） | 稍后重试；如反复出现请检查网络/代理/防火墙 |
 | `NETWORK_TIMEOUT` | 请求 Bilibili 超时 | 稍后重试；如反复出现请检查网络/代理/防火墙 |
 | `API_RATE_LIMITED` | 触发 Bilibili API 频率限制（HTTP 429） | 等待一段时间后重试；降低调用频率或调大 `BILIBILI_RATE_LIMIT_MS` |
@@ -281,7 +295,7 @@ Agent 不得自动关闭 TUN、修改代理配置、使用公共 DoH 绕过用�
 |---|---|
 | `configured`、`source` | 本机就绪检查（Local Readiness Check）报告检测到的凭据来源（`env` / `global_config` / `none`）。只要来源不是 `none`，`configured` 就为 `true`，凭据仍可能已过期。 |
 | `shadowed_sources` | 被遮蔽的来源列表。可加载的 `global_config` 被 `env` 覆盖时为 `["global_config"]`，其余情况为空。 |
-| `asr` | 与 `doctor --json` 相同的只读本机就绪摘要。包含 `status`（`not_installed` / `incomplete` / `ready`）、`model`、`device`、`compute_type`、`device_readiness`、`migration_status`、`failure_category`。读取时无网络请求或子进程。 |
+| `asr` | 只读本地摘要。`doctor --json` 在自动模式下另含 `preset`。含 `status`（`not_installed` / `incomplete` / `ready`）、`model`、`device`、`compute_type`、`device_readiness`、`migration_status`、`failure_category`，视配置附加 `provider`、`ownership`、`timing` 或 `profile`。不试跑，不代表服务在线。 |
 | `logged_in` | 检测到来源时，向 Bilibili 发起实时会话验证（Live Session Verification）。有可用凭据时随请求发送。无来源时为 `false`，跳过网络验证。 |
 | `next_steps`、`next_steps_en`、`next_steps_zh` | 兼容原有 `next_steps` 和双语指引字段。即使 `logged_in: true`，若检测到遮蔽也会给出处理指引。 |
 | `security_notes`、`security_notes_en`、`security_notes_zh` | 凭据安全提醒。 |
@@ -455,9 +469,9 @@ Series 使用相同模式但 `section` 为 `"series"`，且必须使用 Series �
 }
 ```
 
-返回内容：`bvid`、`title`、`language`、`transcript`（按行合并）、`data_source`（`subtitle`、`ai_subtitle`、`asr` 或 `description`）、`page`（分集编号）。
+返回内容：`bvid`、`title`、可选的 `language`、`transcript`（按行合并）、`data_source`（`subtitle`、`ai_subtitle`、`asr` 或 `description`）、`page`（分集编号）。
 
-> `preferred_lang` 仅接受 `zh-Hans`、`zh-CN`、`zh-Hant`、`en`、`ja`、`ko`、`ai-zh`；显式传入 `ai-zh` 不会被改写为其他语言，未知值返回 `VALIDATION_ERROR`。默认无可用字幕时返回 `SUBTITLE_UNAVAILABLE`，请按当前状态返回的 `next_steps` 操作。`data_source: "ai_subtitle"` 表示选中了 Bilibili AI 识别字幕——它是 AI 转录，可能不准确，不能当作人工校验过的引用。
+> 示例以 `fallback_to_asr: false` 禁用自动识别。省略该参数可遵循本机模式。没有可用字幕且未启用回退时返回 `SUBTITLE_UNAVAILABLE`，请按 `next_steps` 操作。
 
 **显式 ASR 回退示例**：
 
@@ -473,7 +487,7 @@ Series 使用相同模式但 `section` 为 `"series"`，且必须使用 Series �
 }
 ```
 
-启用 `fallback_to_asr` 后，确认无可用字幕时才会尝试使用托管本地 ASR。`force_asr: true` 跳过字幕选择，直接尝试转录所选 Part。两种方式都需要可用的本地模型，支持就绪安装和可迁移的旧安装。ASR 转录以 `data_source: "asr"` 返回，使用同一套区间、关键词、上下文、`source_url` 和 `timestamp_url` 字段。
+示例在无可用字幕时允许本机识别。时间戳需要语音段。只关心第 60 到 90 秒时可加 `"start_seconds": 60, "end_seconds": 90`。若无论有无字幕都要以音频为准，改用 `force_asr: true`。
 
 **排除 AI 字幕示例**：
 
@@ -605,11 +619,11 @@ Series 使用相同模式但 `section` 为 `"series"`，且必须使用 Series �
 
 ### 会话转录缓存与进度
 
-会话转录缓存（Session Transcript Cache）在进程内存中按凭证分区，以最近最少使用顺序淘汰。最多保留 32 个分集、8 MiB，单条有效期 30 分钟。已校验的人工字幕、Bilibili AI 字幕和非空 ASR 转录可用于后续时间区间、时间戳和关键词查询。进程结束后缓存清空。缺失字幕、简介回退、字幕完整性失败和请求错误均不会进入缓存。
+会话转录缓存按凭证、分 P、语言偏好和 AI 排除设置隔离。仅保留在进程内存，最近最少使用的结果先淘汰，最多 32 条、8 MiB、30 分钟。模型、设备和本地来源也参与识别结果的区分。缺字幕、错误、简介不缓存。
 
-`get_video_info` 与 `get_video_transcript` 可共享同一分集和字幕设置的分段数据。开启 `force_asr` 只查 ASR 缓存。其他调用先查字幕缓存，只有 `fallback_to_asr: true` 才能在字幕缓存缺失时直接复用 ASR 结果。同一分集和解析模式的并发调用共享一次请求或转写。取消一个调用只会停止该调用的等待，所有等待方均取消时才会停止底层工作。
+两个工具可共享字幕。`force_asr` 和本机优先只查识别结果。按需模式显式允许回退时，可在没有字幕缓存时直接复用此前的识别结果。智能模式会先检查字幕是否恢复。局部缓存必须覆盖整个请求范围，不能拼接。相同授权和范围的并发请求可共享工作，最后一个等待者取消才中止底层操作。
 
-调用 `get_video_transcript` 时，MCP 客户端可以在请求 `_meta` 中提供字符串或数字 `progressToken`。实际执行托管本地 ASR 时，服务器使用该令牌发送 `notifications/progress`，覆盖下载音频、模型加载、转写和完成。进度使用 0–100 的递增数值。同一阶段约每两秒最多更新一次，切换阶段和完成时可立即更新。每个仍在等待且提供令牌的调用独立接收通知。消息使用通用阶段名称，省略本地路径、媒体地址、凭证和转录正文。
+在 MCP 请求的 `_meta` 提供字符串或数字 `progressToken` 可收到 `notifications/progress`。进度按实际执行阶段报告，可能包括下载、加载、识别、完成。命中缓存无需启动任务。消息不含转录内容、凭据或临时路径。
 
 ### 上游风控冷却
 

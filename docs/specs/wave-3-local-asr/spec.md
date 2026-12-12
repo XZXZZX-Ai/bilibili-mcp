@@ -1,13 +1,13 @@
 # Wave 3 Specification: Chinese-first local transcription
 
-- **Triage Label:** `ready-for-agent`
+- **Triage Label:** `done`
 - **Target Branch:** `feat/v2-polish`
-- **Scope:** Approved product decisions and work breakdown, 2026-12-12. Candidate performance remains unverified.
+- **Scope:** Approved product decisions and work breakdown, 2026-12-12. See [measured decisions](01-qualification.md) and [integrated offline acceptance](13-acceptance.md) for the implemented scope and pending live checks.
 - **Authority:** [Domain terms](../../../CONTEXT.md), [standards](../../../CODING_STANDARDS.md), [navigation](../../adr/0001-navigable-transcript-interface.md), [providers](../../adr/0005-chinese-first-open-asr-providers.md), [cache](../../adr/0006-ephemeral-transcript-cache-and-mcp-v2-path.md), [upstream errors](../../adr/0007-three-layer-upstream-risk-protection.md), [local processing](../../adr/0008-local-only-transcription.md).
 
 ## Problem Statement
 
-A learner needs a usable transcript even when a Part has no subtitles, or when they want to check the spoken words directly. A laptop user should not need to choose a Python environment or understand model formats. Experienced users may already have suitable weights, an accelerated runtime or a local service. Today a short time-range request can trigger recognition of the entire Part. Extra verification can also slow down the common case where subtitles suffice.
+A learner needs a usable transcript even when a Part has no subtitles, or when they want to check the spoken words directly. A laptop user should not need to choose a Python environment or understand model formats. Experienced users may already have suitable weights, an accelerated runtime or a local service. At the start of this wave, a short time-range request could trigger recognition of the entire Part. Extra verification can also slow down the common case where subtitles suffice.
 
 ## Solution
 

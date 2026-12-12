@@ -60,9 +60,13 @@ sys.modules["faster_whisper"] = SimpleNamespace(WhisperModel=WhisperModel)
 sys.modules["faster_whisper.vad"] = SimpleNamespace(get_speech_timestamps=silence)
 `;
 
-function fixture(script: string, range?: RecognitionRange, progress: string[] = []) {
+function fixture(
+  script: string, range?: RecognitionRange, progress: string[] = [],
+  durationSeconds = range ? 120 : 47, profile: "mandarin" | "classic" = "mandarin", maxAudioSeconds?: number,
+) {
   return runManagedAsrRuntime(python, "fixture", "fixture.m4a", {
-    executionProfile: { device: "cpu", computeType: "int8" }, profile: "mandarin", durationSeconds: range ? 120 : 47, range,
+    executionProfile: { device: "cpu", computeType: "int8" }, profile: profile === "mandarin" ? profile : undefined,
+    durationSeconds, range, maxAudioSeconds,
     onProgress: event => progress.push(event.stage),
     spawnFn(exe, args, options) {
       const input = [...args];
@@ -163,4 +167,35 @@ it.skipIf(available.status !== 0)("keeps exact decimal cue boundaries after addi
   const start = await fixture(packages.replaceAll("start=0.25, end=n", "start=5.4, end=n"),
     { start_seconds: 5.2, end_seconds: 5.6 });
   expect(start.segments[0].from).toBe(5.6);
+});
+
+it.skipIf(available.status !== 0).each([
+  [packages, 120], [packages.replace("16000 * frame", "17000 * frame"), 47],
+] as const)("rejects short or discontinuous whole tracks before they can answer a range (%#)", async (script, duration) => {
+  await expect(fixture(script, undefined, [], duration)).rejects.toMatchObject({ code: "ASR_AUDIO_UNAVAILABLE" });
+});
+
+it.skipIf(available.status !== 0)("bounds automatic inference even when both durations understate decoded audio", async () => {
+  const oversized = packages.replace("[11, 18, 18]", "[20] * 6 + [1]");
+  const exact = packages.replace("[11, 18, 18]", "[20] * 6");
+  await expect(fixture(oversized, undefined, [], 120, "mandarin", 120)).rejects.toMatchObject({ code: "ASR_BUDGET_EXCEEDED" });
+  expect((await fixture(exact, undefined, [], 120, "mandarin", 120)).processedSeconds).toBe(120);
+  expect((await fixture(oversized, undefined, [], 120)).processedSeconds).toBe(121);
+});
+
+it.skipIf(available.status !== 0)("validates the classic whole audio while keeping one language-detecting Whisper call", async () => {
+  const script = packages + `
+sys.modules["numpy"].frombuffer = lambda buf,dtype: buf.cast("f")
+class Classic:
+    def __init__(self, root, **kw): assert kw["local_files_only"]
+    def transcribe(self, data, **kw):
+        assert len(data) == 47 * 16000 and kw == {"beam_size":5}
+        return [SimpleNamespace(text="hello", start=1, end=2)], SimpleNamespace(language="en")
+sys.modules["faster_whisper"].WhisperModel = Classic
+`;
+  expect(await fixture(script, undefined, [], 47, "classic")).toEqual({
+    processedSeconds: 47, language: "en", segments: [{ from: 1, to: 2, content: "hello" }],
+  });
+  await expect(fixture(script, undefined, [], 45, "classic", 46)).rejects.toMatchObject({ code: "ASR_BUDGET_EXCEEDED" });
+  await expect(fixture(script, undefined, [], 120, "classic")).rejects.toMatchObject({ code: "ASR_AUDIO_UNAVAILABLE" });
 });

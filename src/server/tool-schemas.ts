@@ -265,7 +265,7 @@ export const toolSchemas: Tool[] = [
         preferred_lang: {
           type: "string",
           enum: [...SUPPORTED_LANGUAGES],
-          description: "Subtitle language, default zh-Hans. ai-zh is passed through.",
+          description: "Default zh-Hans. ai-zh prefers AI Chinese.",
         },
         page: {
           type: "integer",
@@ -274,7 +274,7 @@ export const toolSchemas: Tool[] = [
         },
         exclude_ai_subtitles: {
           type: "boolean",
-          description: "Exclude all ai-* subtitles (default false).",
+          description: "Skip ai-* (default false).",
         },
       },
       required: ["bvid_or_url"],
@@ -329,19 +329,19 @@ export const toolSchemas: Tool[] = [
         preferred_lang: {
           type: "string",
           enum: [...SUPPORTED_LANGUAGES],
-          description: "Subtitle language, default zh-Hans. ai-zh is passed through.",
+          description: "Default zh-Hans. ai-zh prefers AI Chinese.",
         },
         fallback_to_description: {
           type: "boolean",
-          description: "Description if no subtitle (default false). No timestamps, range or query.",
+          description: "Use if no captions (off). No timestamps, ranges or query.",
         },
         fallback_to_asr: {
           type: "boolean",
-          description: "Allow ASR if no usable subtitles. False vetoes automatic ASR. Omit for local preset.",
+          description: "Allow ASR if no usable captions. False vetoes auto ASR. Omit for preset.",
         },
         exclude_ai_subtitles: {
           type: "boolean",
-          description: "Exclude all ai-* subtitles (default false).",
+          description: "Skip ai-* (default false).",
         },
         force_asr: {
           type: "boolean",
@@ -358,11 +358,11 @@ export const toolSchemas: Tool[] = [
         },
         start_seconds: {
           type: "number",
-          description: "Nonnegative seconds. Keep cues ending at or after start.",
+          description: "Seconds >= 0. Keep cues ending >= start.",
         },
         end_seconds: {
           type: "number",
-          description: "Seconds >= start (or 0). Keep cues starting at or before end.",
+          description: "Keep cues starting <= end. End >= start or 0.",
         },
         query: {
           type: "string",
@@ -373,13 +373,13 @@ export const toolSchemas: Tool[] = [
           type: "integer",
           minimum: 1,
           maximum: 20,
-          description: "Maximum matches with query; default 10.",
+          description: "With query, default 10.",
         },
         context_segments: {
           type: "integer",
           minimum: 0,
           maximum: 5,
-          description: "Cues on each side of a match with query; default 1.",
+          description: "Cues per side with query, default 1.",
         },
       },
       required: ["bvid_or_url"],
@@ -392,6 +392,8 @@ export const toolSchemas: Tool[] = [
           type: "string",
           enum: ["subtitle", "ai_subtitle", "description", "asr"],
         },
+        verification: { type: "object", required: ["status", "limitations"] },
+        asr: { type: "object", required: ["provider", "model", "timing"] },
         language: { type: "string" },
         transcript: { type: "string" },
         title: { type: "string" },

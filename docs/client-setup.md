@@ -71,11 +71,10 @@ bilibili-mcp --help
 
    完成凭证配置后，setup 会询问是否安装可选的本地 ASR 模型。
    让我在本机自行选择，不要代收模型文件。按提示
-   输入 y 继续，或直接回车跳过 [y/N]。选择安装后会显示三个模型选项，
-   自行选择或按 Enter 选择推荐的 small，设备默认 auto。以后可用 setup --asr 跳过登录，
-   直接安装或修复 ASR，需要时用 --asr-device <auto|cpu|cuda> 覆盖设备偏好。
-   安装完成后，可在明确需要无字幕回退时调用 get_video_transcript 并设置
-   fallback_to_asr=true；默认调用不会运行 ASR，也不会在 MCP 内下载或切换模型。
+   输入 y 继续，或直接回车跳过 [y/N]。配置前先让我看清将保留、复用还是安装模型。
+   以后可用 setup --asr 跳过登录，按需修复或管理模型。
+   默认按需转录，可用 fallback_to_asr=true 在缺字幕时转录。
+   自动模式仅由我在本机选择并确认。MCP 工具不安装或切换模型。
    自动化/无终端场景：bilibili-mcp setup --non-interactive 使用已有的环境变量或
    全局配置文件凭据，绝不从 stdin/argv 读取凭据值、绝不提示；无 --asr-model 时仅确认凭据可加载
    即成功退出（exit 0），加 --asr-model <tiny|base|small> 可安装指定模型，
@@ -1351,36 +1350,48 @@ bilibili-mcp check
 
 ### 可选 ASR 语音识别模型安装
 
-`setup` 会在凭据配置完成后询问是否安装托管本地 ASR（Managed Local ASR，默认否 `[y/N]`）。单独安装、修复或切换模型时，用 `setup --asr` 直接进入 ASR 配置，跳过凭据加载和验证。
+`setup` 完成登录后会询问是否配置自动语音识别（ASR），直接回车可跳过。独立入口 `setup --asr` 跳过凭证加载和验证。下文说明 Wave 3 源码分支的菜单。若发布版还没有这些选项，先在仓库中安装项目依赖，再构建并使用同一份 `dist/index.js` 启动 MCP 客户端。
 
 ```bash
-npx -y @xzxzzx/bilibili-mcp@latest setup --asr
+npm run build
+node dist/cli.js setup --asr
+node dist/cli.js doctor --json
 ```
 
-独立入口需要支持 `--asr` 的版本。从源码试用时，构建后运行 `node dist/cli.js setup --asr`。独立入口直接显示模型菜单，普通 `setup` 在选择安装或重新配置后才显示该菜单。
+#### 第一次选择
 
-- 有三个可选模型：
-  - `1. tiny`（约 78.2 MB）— 速度优先：适合快速提取和长视频初筛，准确率相对较低
-  - `2. base`（约 148 MB）— 均衡：兼顾速度、质量和资源占用
-  - `3. small`（约 486 MB）— 质量优先：耗时和内存占用更高；[推荐]，Enter 默认选择
-- 输入数字 `1/2/3` 或名称 `tiny/base/small` 选择；无效输入会重新提示，不会启动安装。
-- 选完模型后默认使用 `auto`，先验证 GPU，失败时报告脱敏原因并验证 CPU。高级用户可用 `--asr-device <auto|cpu|cuda>` 覆盖。`cpu` 跳过 GPU 检查，显式 `cuda` 验证失败时直接报错。
-- 无交互终端时可运行 `setup --asr --non-interactive --asr-model <tiny|base|small>`，可选加 `--asr-device`，必须指定模型。已有凭据时，旧形式 `setup --non-interactive --asr-model <tiny|base|small>` 也继续可用。
-- runtime 固定为 `faster-whisper==1.2.1` 与 `ctranslate2==4.8.0`，加上运行时库的总磁盘开销。
-- 安装前先做秒级只读预检（ASR Preflight），检查 Python 3.9+（可通过 `BILIBILI_ASR_PYTHON` 指定）、目标目录是否安全可写，以及虚拟环境和模型所需的合计空间。失败会给出修复提示并以非零状态退出，安装目录无写入。
-- 较长的安装阶段由 Node.js 定期显示阶段和耗时，下载时还显示源与字节进度。安装子进程输出仍受 64 KiB 上限约束。
-- 默认先试清华 TUNA 和阿里云 PyPI 镜像，失败再试官方 PyPI。模型默认先用魔搭 ModelScope，失败回退官方 Hugging Face。可用 `PIP_INDEX_URL` 或 `HF_ENDPOINT` 优先尝试自定义 HTTPS 镜像，镜像 URL 不可内嵌凭据。安装支持 HTTP 或 HTTPS 代理（`HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`）及 `NO_PROXY`。
-- 模型下载每次使用一个连接。中断后重跑可利用 `.download-cache/` 中的进度，通过 HTTP `Range` 续传。每个新下载文件都按官方固定版本校验完整大小和 SHA-256 指纹，校验通过才会启用。语音识别本身全程离线，安装镜像和代理设置不会传入识别进程。MCP 从 Bilibili 获取源音频仍需联网。
-- 安装内容存放在用户管理的 `~/.bilibili-mcp/asr/` 中；不修改系统 Python。
-- 同一目录只保留一个活跃模型；切换模型或显式 CUDA 验证失败时，原来已验证的模型与 Profile 不会被替换。
-- readiness 使用所选本地模型和程序生成的固定短 WAV，真实加载模型、执行最小转写并完整消费结果；临时 WAV 随后清理，不访问 Bilibili。系统 FFmpeg 不需要另装（PyAV 已捆绑相关库）。
-- 对于旧版 ASR v1 安装，`doctor --json` 会显示 `migration_pending`。首次实际运行 ASR 时会验证已安装的模型并保存设备配置，然后继续同一次请求。迁移失败时运行 `setup` 重新验证。
-- 项目不会安装或修改 NVIDIA 驱动、CUDA、cuBLAS、cuDNN、系统 `PATH`、`LD_LIBRARY_PATH` 或全局 Python。GPU 失败时可继续使用已验证 CPU，或自行修复环境后重新运行 `setup`；每次重跑都会重新验证。
-- 新安装失败不会留下 ready 状态；已有 ready 配置在失败时保持不变。
-- `doctor --json` 与 `check_bilibili_credentials` 返回同一结构的只读 `asr` 摘要，包含 `status`、`model`、`device`、`compute_type`、`device_readiness`、`migration_status` 和 `failure_category`。读取摘要不会探测设备或启动子进程，`doctor --json` 的退出码仍由凭据检查和内部错误决定。
-- MCP 使用当前已安装的模型。确认无可用字幕时可显式开启 `fallback_to_asr: true`，也可用 `force_asr: true` 直接转录所选 Part。无可用字幕时，`SUBTITLE_UNAVAILABLE` 会按凭据、ASR 就绪状态、是否排除 Bilibili AI 字幕及视频简介回退条件给出下一步。详见[工具参考](./tool-reference.md#11-行为说明与错误处理)。
-- ASR 只处理一个已解析 Part，单 Part 最长 2 小时、临时音频最多 128 MiB，同时只允许一个转录任务且不排队。
-- Cookie 只用于 Bilibili 播放 API，不发送给临时 CDN 或 Python；签名地址不写入结果/日志，临时目录在成功、失败和超时后清理。
+1. 看当前方案、设备、剩余空间和预计下载量。回车执行屏幕显示的建议，可能是保留现有设置、验证并复用、安装或在预检失败时退出。输入 `q` 可退出，`a` 查看高级入口。
+2. **中文课程**可在 Windows x64 选 `zh`，使用 small 中文分段，固定中文识别，支持中英混讲，默认 CPU INT8。一般使用独立的 Python 3.13.18（压缩包约 22 MB），另需约 486 MB 权重和依赖。实测的一次隔离安装预留约 2 GB，磁盘需求以预检为准。
+3. **多语种**可选 `1/tiny`、`2/base`、`3/small`，分别约 78、148、486 MB。三者自动识别语言，均输出语音段时间。普通安装预检要求 Python 3.9+，依赖必须有适用的发行包。可用 `BILIBILI_ASR_PYTHON` 指定可用解释器。其他平台沿用普通安装，本轮未验证跨平台性能。
+4. 等待设备试跑完成。普通安装默认 `auto`，先试现有 NVIDIA CUDA 半精度推理，失败后验证 CPU。只用 CPU 可运行 `node dist/cli.js setup --asr --asr-device cpu`。显式 `cuda` 失败时，交互菜单只在允许回退的情况下询问是否改用 CPU，拒绝就退出。不会安装或改动显卡依赖、全局 Python 或系统路径。
+
+自动化安装必须指定普通模型。`setup --asr --non-interactive --asr-model small --asr-device cpu` 无需登录。已有凭据时也支持 `setup --non-interactive --asr-model small`。将 `small` 换成 `tiny` 或 `base` 即可。这些命令不会开启自动转录。
+
+#### 复用和维护
+
+在 `setup --asr` 输入 `m`。托管权重与运行环境在 `~/.bilibili-mcp/asr/`。本地关联（`asr.local.json`）和模式（`asr.policy.json`）与该目录同级。关联文件包含本机路径或服务地址，请勿分享。
+
+| 输入 | 会发生什么 |
+|---|---|
+| `find` / `import` | 前者只检查 `~/.cache/huggingface/hub` 中已知仓库的指定快照，后者需要托管目录外的真实绝对路径。校验通过后试跑，成功才切换。缺运行库时会说明下载需要，Windows x64 缺 Python 时可用独立解释器。无需复制或重新下载权重 |
+| `test` / `doctor` | `test` 使用合成的短音频验证当前方案。`doctor` 只读本地状态，不下载、不测速、不启动识别、不连接服务 |
+| `managed` / `repair` | 校验并切回托管版本，或确认后修复托管安装。修复可复用已验证的权重。切换采用临时目录，保留需保护的旧目录和备份，可能额外占用磁盘 |
+| `unlink` / `remove` | 前者解除关联，保留用户文件和服务。后者要求输入托管模型名，只移除经核验的托管权重及状态记录，保留运行环境，遇到共享文件或链接会停止 |
+| `nano` / `service` | 分别连接下述两类用户自管方案。先确认信任并完成试跑，失败不会切换 |
+
+**兼容权重**限固定版本的 `Systran/faster-whisper-tiny`、`-base`、`-small`，须有对应的 `model.bin`、`config.json`、`tokenizer.json` 和 `vocabulary.txt`，大小及 SHA-256 指纹均须匹配。额外的 `preprocessor_config.json`、符号链接和目录联接会被拒绝。请提供真实目录，勿改写原缓存。导入使用自动语言识别。托管安装残缺时，请先用 `repair` 修复。
+
+**实验性 Fun-ASR-Nano-2512** 需要可信 Python 可执行文件和完整原始模型目录的绝对路径，包括固定版本的 `model.pt` 和 `Qwen3-0.6B`。不支持 ONNX。现有环境需自行配好 FunASR、PyTorch、PyAV、NumPy 和所选设备。会执行已有解释器及其包，禁用远程模型代码和更新，不代装或升级。每 30 秒处理一窗，只提供文本。本轮真实环境未通过资源限制内的试跑，请保留可用方案。
+
+**本机服务**只接受显式端口的 HTTP 回环地址，如 `http://127.0.0.1:8080`、`http://[::1]:8080`。`localhost` 固定为 `127.0.0.1`。服务须接受 `POST /v1/audio/transcriptions`，表单字段为 `file`、`model`、`response_format`，试跑发送 1 秒合成静音 WAV，实际请求发送 M4A。`verbose_json` 可返回语音段，`json` 适合纯文本。需要鉴权时只能由本地启动环境为 setup 和服务端进程提供 `BILIBILI_ASR_SERVICE_KEY`，请勿把密钥写进命令、模型名或聊天。拒绝局域网、云端、代理和重定向。服务本身可能留存或转发音频，务必确认它只在本机离线处理。
+
+#### 转录模式和故障排查
+
+输入 `p` 可选择 `on-demand`（默认按需）、`smart`（确认无可用字幕才转录）或 `local-first`（优先转录）。自动模式需要输入 `y` 确认，切换模型后仍生效。要关闭可重新选择 `on-demand`。模型上下文协议（MCP）工具不能安装、切换模型或改写模式。见[工具参考](./tool-reference.md#3-视频转录-get_video_transcript)。
+
+- **安装失败**。检查 Python、系统解压工具、可用内存和空间。运行库固定 `faster-whisper==1.2.1`、`ctranslate2==4.8.0`，PyAV 限 `av>=11,<19`，无需另装 FFmpeg。默认依次尝试清华、阿里云和官方 PyPI，模型优先 ModelScope 再试 Hugging Face。可指定不含凭据的 HTTPS `PIP_INDEX_URL`、`HF_ENDPOINT`，以及安装代理 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY` 和 `NO_PROXY`。重试可用 `.download-cache/` 单连接续传，完整校验后才启用。
+- **状态和试跑结果不一致**。`doctor --json` 反映本地配置，退出码取决于凭据可加载性及内部错误。用 `m` → `test` 复核运行库、设备或服务。`migration_pending` 表示旧版托管安装将在首次获准识别时验证设备，成功后才保存迁移结果。失败可用 `m` → `repair`。
+- **超出预算或无法定位**。自动识别限时 120 秒，初始最多接受 120 秒音频，区间两侧各计最多 5 秒。先缩短区间，或确认成本后明确请求全量识别。文本服务和 Nano 不提供精确定位。实际音频仍整条下载，最长 2 小时、最多 128 MiB。凭证和媒体签名地址不传给识别端，临时音频在结束或取消时清理。
 
 ### Docker、本地开发或受控运行环境
 

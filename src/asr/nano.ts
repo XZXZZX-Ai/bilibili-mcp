@@ -51,8 +51,7 @@ with contextlib.redirect_stdout(sys.stderr):
     count = offset = 0
     for data in windows():
         end = offset + len(data)
-        if end > 7200 * 16000:
-            sys.exit(43)
+        check_samples(end)
         raw = model.generate(input=[torch.from_numpy(data)], cache={}, language="中文", itn=True,
                              llm_dtype="bf16" if device == "cuda" else "fp32", batch_size=1)
         if not isinstance(raw, list) or len(raw) != 1 or not isinstance(raw[0], dict) or not isinstance(raw[0].get("text"), str):
@@ -64,5 +63,5 @@ with contextlib.redirect_stdout(sys.stderr):
         offset = end
     if not offset:
         sys.exit(44)
-    emit({"type":"done","count":count})
+    emit({"type":"done","count":count,"samples":offset})
 `;

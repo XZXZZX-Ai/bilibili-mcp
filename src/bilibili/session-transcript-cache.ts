@@ -94,7 +94,8 @@ export class SessionTranscriptCache {
   get(key: string, range?: RecognitionRange): TranscriptTrack | undefined {
     if (range) {
       const full = this.get(key);
-      if (full) return full;
+      if (full && (full.asr?.provider !== "faster-whisper" ||
+          (full.asr.processed_seconds ?? 0) >= range.end_seconds)) return full;
       this.pruneExpired();
       for (const [id, { coverage }] of this.entries) {
         if (coverage?.key === key && coverage.start_seconds <= range.start_seconds &&

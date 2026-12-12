@@ -65,14 +65,14 @@ type Cue = [number, number, string];
 const standard: Cue[] = [[2, 4, "中文 API"]];
 let cues = standard;
 let delay = 0;
-function output(samples?: number) {
+function output(samples: number, rows = cues) {
   return [
     { type: "meta", language: "zh" },
-    ...cues.map(([start, end, text]) => ({ type: "segment", start, end, text })),
-    { type: "done", count: cues.length, samples },
+    ...rows.map(([start, end, text]) => ({ type: "segment", start, end, text })),
+    { type: "done", count: rows.length, samples },
   ].map(item => JSON.stringify(item)).join("\n") + "\n";
 }
-const success = output();
+const success = output(60 * 16000);
 
 beforeAll(async () => {
   vi.stubEnv("HOME", home);
@@ -100,8 +100,9 @@ beforeAll(async () => {
   child.mockImplementation((_exe, args, options) => {
     launched.push(args[4]);
     if (args[7] !== "probe") expect(fs.statSync(args[4]).size).toBe(2);
-    const samples = args.length === 10 ? Number(args[8]) - Number(args[7]) : undefined;
-    const write = "setTimeout(() => process.stdout.write(" + JSON.stringify(output(samples)) + "), " + delay + ")";
+    const samples = args.length === 10 ? Number(args[8]) - Number(args[7]) : Math.round(upstream.duration * 16000);
+    const response = args[7] === "probe" ? output(16000, []) : output(samples);
+    const write = "setTimeout(() => process.stdout.write(" + JSON.stringify(response) + "), " + delay + ")";
     return spawn(process.execPath, ["-e", command || write], options);
   });
 });
@@ -203,6 +204,41 @@ it.each([
   command = "";
   expect(await transcript({ force_asr: true })).toMatchObject({ transcript: "中文 API" });
   expect(child).toHaveBeenCalledTimes(2);
+});
+
+it.each(["abort", "switch", "busy"])("protects the v1 marker during a live readiness probe (%s)", async action => {
+  const { verifyInstalledDeviceReadiness, acquireAsrInstallLock } = await import("../src/asr/installer.js");
+  const { transcribeVideoPart } = await import("../src/asr/transcription.js");
+  const { deriveAsrPaths, resolveModelSpec, readAsrState, writeAsrState, ASR_PINNED_RUNTIME } = await import("../src/asr/state.js");
+  const { repository, revision } = resolveModelSpec("tiny");
+  const { root, stateFile } = deriveAsrPaths();
+  const legacy = JSON.stringify({ version: 1, kind: "ready", runtime: ASR_PINNED_RUNTIME, model: repository, revision });
+  fs.writeFileSync(stateFile, legacy);
+  const controller = new AbortController();
+  const release = action === "busy" ? acquireAsrInstallLock(root) : undefined;
+  const probe = vi.mocked(verifyInstalledDeviceReadiness);
+  if (!release) probe.mockImplementationOnce(async () => {
+    if (action === "abort") controller.abort();
+    else writeAsrState(stateFile, "small");
+    return { executionProfile: { device: "cpu", computeType: "int8" } };
+  });
+  try {
+    const result = await transcribeVideoPart({ bvid: "BV1T6PQzQErF", cid: 7, durationSeconds: 60 }, {}, controller.signal)
+      .catch(error => error);
+    if (action === "abort") {
+      expect(result).toMatchObject({ name: "AbortError" });
+      expect.soft(probe.mock.calls[0][2]?.aborted).toBe(true);
+    } else {
+      expect.soft(result).toMatchObject({ code: action === "busy" ? "ASR_BUSY" : "ASR_NOT_READY" });
+    }
+    if (action === "switch") expect(readAsrState(stateFile).modelKey).toBe("small");
+    else expect(fs.readFileSync(stateFile, "utf8")).toBe(legacy);
+    if (release) expect(probe).not.toHaveBeenCalled();
+    expect(playback).not.toHaveBeenCalled();
+  } finally {
+    release?.();
+  }
+  acquireAsrInstallLock(root)();
 });
 
 it("keeps the child until the last reader cancels and cleans the download", async () => {
@@ -452,6 +488,24 @@ it("rejects directory escapes and invalid local associations without running dis
     }), { numRuns: 15 });
   } finally {
     fs.rmSync(file, { force: true });
+  }
+});
+
+it.each(["import", "nano"])("invalidates a cached transcript after same-size weight changes (%s)", async kind => {
+  const { importModel, connectNano, unlinkProvider } = await import("../src/asr/management.js");
+  const nano = nanoFixture();
+  const dir = kind === "import" ? fixtureModel(path.join(home, "changed-cached"), "base") : nano.directory;
+  if (kind === "import") await importModel(dir, "cpu");
+  else await connectNano(nano);
+  try {
+    expect(await transcript({ force_asr: true })).toMatchObject({ transcript: "中文 API" });
+    const file = path.join(dir, kind === "import" ? "model.bin" : "model.pt");
+    fs.writeFileSync(file, "x".repeat(fs.statSync(file).size));
+    expect(await transcript({ fallback_to_asr: true })).toMatchObject({ code: "ASR_NOT_READY" });
+    expect(await transcript({ force_asr: true })).toMatchObject({ code: "ASR_NOT_READY" });
+    expect(playback).toHaveBeenCalledOnce();
+  } finally {
+    unlinkProvider();
   }
 });
 
@@ -1067,6 +1121,7 @@ it("uses the larger playback duration before downloading and records only succes
     expect(pair.map(item => item.data_source)).toEqual(["asr", "asr"]);
     expect((await transcript({})).data_source).toBe("asr");
     expect(child).toHaveBeenCalledOnce();
+    expect(child.mock.calls[0][2].env.ASR_INPUT_SAMPLE_BUDGET).toBe(String(120 * 16000));
     expect(record).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/^[0-9a-f]{64}$/), 120, expect.any(Number));
   } finally {
     record.mockRestore();
@@ -1214,5 +1269,64 @@ it("does not cache incomplete audio and calibrates a retry from the samples actu
     expect(child).toHaveBeenCalledTimes(2);
   } finally {
     record.mockRestore();
+  }
+});
+
+it("limits reuse of a whole Part to actual audio even when its metadata rounds up", async () => {
+  const { deriveAsrPaths, writeAsrState } = await import("../src/asr/state.js");
+  writeAsrState(deriveAsrPaths().stateFile, "small");
+  const read = (end?: number) => transcript({ force_asr: true, end_seconds: end });
+  command = "process.stdout.write(" + JSON.stringify(output(47 * 16000)) + ")";
+  expect(await read()).toMatchObject({ code: "ASR_AUDIO_UNAVAILABLE" });
+  command = "process.stdout.write(" + JSON.stringify(output(59.5 * 16000)) + ")";
+  expect(await read()).toMatchObject({ transcript: "中文 API", asr: { processed_seconds: 59.5 } });
+  expect((await read(59.5)).transcript).toBe("中文 API");
+  expect(child).toHaveBeenCalledTimes(2);
+  expect(await read(60)).toMatchObject({ code: "ASR_AUDIO_UNAVAILABLE" });
+  expect(child).toHaveBeenCalledTimes(3);
+});
+
+it("returns tool-schema validated evidence, progress and cached ranges to an MCP client after setup", async () => {
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+  const { server } = await import("../src/server.js");
+  const { deriveAsrPaths, writeAsrState } = await import("../src/asr/state.js");
+  writeAsrState(deriveAsrPaths().stateFile, "small", { profile: "mandarin" });
+  expect(await setPreset("smart")).toBe("smart");
+  const [local, peer] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "offline", version: "1" });
+  const progress: number[] = [];
+  const call = async (args: Record<string, unknown>) => {
+    const result = await client.callTool({
+      name: "get_video_transcript", arguments: { bvid_or_url: "BV1T6PQzQErF", ...args },
+    }, undefined, { onprogress: event => progress.push(event.progress) });
+    expect(result.isError).not.toBe(true);
+    expect(result.content[0]).toMatchObject({ type: "text" });
+    if (result.content[0].type === "text") expect(result.structuredContent).toEqual(JSON.parse(result.content[0].text));
+    return result.structuredContent;
+  };
+  try {
+    await server.connect(peer);
+    await client.connect(local);
+    const { tools } = await client.listTools();
+    expect(tools).toHaveLength(12);
+    expect(await call({ start_seconds: 1, end_seconds: 9 })).toMatchObject({
+      data_source: "asr", asr: { processed_seconds: 14, profile: "mandarin" },
+    });
+    expect(progress.at(-1)).toBe(100);
+    expect(progress.every((n, i) => !i || n > progress[i - 1])).toBe(true);
+    progress.length = 0;
+    expect(await call({ start_seconds: 2, end_seconds: 3, query: "API" })).toMatchObject({
+      total_matches: 1, matches: [{ start_seconds: 2, timestamp_url: expect.stringContaining("t=2") }],
+    });
+    upstream.tracks = [human];
+    upstream.content.mockResolvedValue(eligible);
+    expect(await call({})).toMatchObject({ data_source: "subtitle", verification: { status: "uncertain" } });
+    expect(progress).toHaveLength(0);
+    expect(child).toHaveBeenCalledOnce();
+    expect(media).toHaveBeenCalledOnce();
+  } finally {
+    await client.close();
+    await server.close();
   }
 });

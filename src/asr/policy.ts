@@ -24,10 +24,14 @@ export class RecognitionBudget {
     }
   }
 
-  permits(identity: string, audioSeconds: number): boolean {
+  maxAudioSeconds(identity: string) {
     const recent = this.rates.get(identity);
     return recent && recent.length >= 3
-      ? audioSeconds * Math.max(...recent) <= AUTOMATIC_RECOGNITION_MS
-      : audioSeconds <= UNMEASURED_AUDIO_SECONDS;
+      ? AUTOMATIC_RECOGNITION_MS / Math.max(...recent)
+      : UNMEASURED_AUDIO_SECONDS;
+  }
+
+  permits(identity: string, audioSeconds: number): boolean {
+    return audioSeconds <= this.maxAudioSeconds(identity);
   }
 }

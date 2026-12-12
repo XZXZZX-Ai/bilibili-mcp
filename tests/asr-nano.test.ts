@@ -22,6 +22,8 @@ it.skipIf(available.status !== 0)("runs the embedded adapter through an existing
   try {
     const { deriveAsrPaths, venvPythonExe } = await import("../src/asr/state.js");
     const { connectNano, unlinkProvider } = await import("../src/asr/management.js");
+    const { RecognitionBudget } = await import("../src/asr/policy.js");
+    const { savePreset } = await import("../src/asr/selection.js");
     const { transcribeVideoPart } = await import("../src/asr/transcription.js");
     expect(os.homedir()).toBe(home);
     expect(deriveAsrPaths().root.startsWith(home + path.sep)).toBe(true);
@@ -45,17 +47,20 @@ empty = zeros
 class Source:
     def __enter__(self): return self
     def __exit__(self, *args): pass
-    def decode(self, audio): return [1, 2]
+    def decode(self, audio):
+        import os
+        if os.path.exists(os.path.join(os.path.dirname(__file__), "short")): return [1]
+        return range(16) if os.path.exists(os.path.join(os.path.dirname(__file__), "long")) else range(4)
 def open(name, **options):
     assert options["options"]["protocol_whitelist"] == "file"
     return Source()
 class AudioResampler:
     def __init__(self, **kwargs): assert kwargs["rate"] == 16000
-    def resample(self, frame): return [self] if frame else []
+    def resample(self, frame): return [self] if frame is not None else []
     def to_ndarray(self): return self
     def ravel(self): return self
     def astype(self, dtype): return self
-    def __truediv__(self, value): return [0] * (16 * 16000)
+    def __truediv__(self, value): return [0] * (8 * 16000)
 `);
     fs.writeFileSync(path.join(site, "funasr.py"), `
 import sys, os
@@ -88,9 +93,10 @@ class AutoModel:
     const initial = external();
     await connectNano({ kind: "funasr", python: interpreter, directory, device: "cpu" });
     let file = "";
-    const run = () => transcribeVideoPart(
-      { bvid: "BV1T6PQzQErF", cid: 7, durationSeconds: 32 },
+    const run = (automatic?: "smart", durationSeconds = 32) => transcribeVideoPart(
+      { bvid: "BV1T6PQzQErF", cid: 7, durationSeconds },
       {
+        automatic,
         getPlayback: async () => ({ candidates: [{ url: "https://fixture.invalid", mimeType: "audio/mp4", bandwidth: 1, representationId: 1 }] }),
         downloadAudio: async (_, audio) => { file = audio; fs.writeFileSync(audio, "fixture"); },
       },
@@ -102,6 +108,27 @@ class AutoModel:
     ]);
     expect(result?.asr.timing).toBe("fixed_window");
     expect(fs.existsSync(path.dirname(file))).toBe(false);
+    const long = path.join(site, "long");
+    savePreset("smart");
+    const record = vi.spyOn(RecognitionBudget.prototype, "record");
+    const short = path.join(site, "short");
+    try {
+      fs.writeFileSync(short, "");
+      await expect.soft(run("smart", 60)).rejects.toMatchObject({ code: "ASR_AUDIO_UNAVAILABLE" });
+      expect.soft(record).not.toHaveBeenCalled();
+      fs.unlinkSync(short);
+      await run("smart", 33);
+      expect(record).toHaveBeenCalledExactlyOnceWith(expect.any(String), 32, expect.any(Number));
+    } finally {
+      record.mockRestore();
+    }
+    fs.writeFileSync(long, "");
+    await expect(run("smart")).rejects.toMatchObject({ code: "ASR_BUDGET_EXCEEDED" });
+    expect(fs.existsSync(path.dirname(file))).toBe(false);
+    expect((await run())?.segments.at(-1)?.to).toBe(128);
+    expect((await run("smart", 128))?.processedSeconds).toBe(128);
+    expect(fs.existsSync(path.dirname(file))).toBe(false);
+    fs.unlinkSync(long);
     const bad = path.join(site, "malformed");
     fs.writeFileSync(bad, "");
     await expect(run()).rejects.toMatchObject({ code: "ASR_OUTPUT_INVALID" });

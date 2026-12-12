@@ -32,7 +32,7 @@ Bilibili MCP is a local MCP server that lets AI agents read Bilibili. You can re
 - **Find Creators** — search Creator candidates and confirm the account you actually mean.
 - **Understand a Creator** — browse their profile, videos, Collections, Series, and Dynamics to see what they mainly publish.
 - **Browse favorites** — traverse every Favorite Folder your logged-in account created and Bilibili currently shows, page by page.
-- **Transcribe subtitle-less videos locally** — for videos confirmed to have no subtitles, opt in to a local faster-whisper transcription that returns the same transcript shape as subtitles. Off by default; you can choose to download an ASR model during `setup`. See [Local ASR (optional)](#local-asr-optional).
+- **Local automatic speech recognition (ASR)** runs on demand by default. Reuse an existing model or opt into Smart mode for videos without usable subtitles. See [Local ASR](#local-asr-optional).
 
 ## Get started
 
@@ -167,57 +167,48 @@ set to true and transcribe the current Part with local ASR. Return timestamped
 text.
 ```
 
-When no usable subtitle remains, Managed Local ASR can produce one ASR Transcript for the selected Part. It returns `data_source: "asr"` and supports timestamps, range filters, keyword search, and moment links. Use `doctor --json` to inspect device readiness. A legacy installation may migrate during its first transcription. If you get `ASR_NOT_READY`, run `setup --asr` to install or repair it. See [Local ASR](#local-asr-optional).
+For a specific passage, choose a model with speech segment timing. Add `start_seconds: 60` and `end_seconds: 90` to the request above. Whisper can recognize that interval with some surrounding audio and report times relative to the original Part. `data_source: "asr"` identifies a local transcript and `asr.timing` describes its precision.
 
-### Distinguishing AI subtitles (ai-*) from human subtitles
+### Checking a subtitle before quoting it
 
-Bilibili marks some videos' AI-generated subtitles as `ai-zh`, `ai-en`, `ai-ja`, and other `ai-*` languages. To keep them distinguishable from human subtitles, when any `ai-*` track is selected both `get_video_transcript` and `get_video_info` return `data_source: "ai_subtitle"` (not `"subtitle"`; managed local ASR stays `"asr"`).
+`get_video_info` and `get_video_transcript` identify human (`subtitle`) and Bilibili automatic (`ai_subtitle`) captions. By default they look for Simplified Chinese and prefer human captions within a language. `preferred_lang: "ai-zh"` prioritizes Chinese AI captions. `exclude_ai_subtitles: true` removes every `ai-*` track before selection.
 
-- `ai_subtitle` is Bilibili AI transcription; it may be inaccurate and is not equivalent to a human-checked citation.
-- `exclude_ai_subtitles: true` (both tools, default `false`): filters out all Bilibili AI tracks (`ai-zh`, `ai-en`, etc.) before selection and prefers any remaining human subtitle. If only AI tracks remain, the result is treated as definitive absence — `get_video_transcript` may use explicit `fallback_to_asr` / `fallback_to_description`, and `get_video_info` returns the description.
-- `force_asr: true` (transcript only, default `false`): bypasses subtitle metadata and content selection and transcribes the resolved Part with the local ASR, even when valid human subtitles exist. It does not require `fallback_to_asr: true` and wins over `exclude_ai_subtitles`.
-- On a cache miss, the selected `ai-*` track is read twice and passes a deterministic integrity assessment before its body is returned: cross-read stability (two reads with different normalized bodies are unusable; applies to every `ai-*` language) and language (ai-zh only: a body with at least 80 Unicode letters and under 10% Han letters is an `ai-zh` mismatch; other `ai-*` languages are not rejected for being non-Chinese). An unusable track invokes the local ASR with `fallback_to_asr: true`, otherwise the existing `fallback_to_description` contract applies; video-info returns the description without caching it. Stable same-language bodies that are semantically off-topic are an accepted limitation, controlled by `force_asr` or `exclude_ai_subtitles`. Human subtitles stay single-read, and a transport, timeout, auth, or parse failure on the second read remains an error.
+On a cache miss, the tools read human tracks once and AI tracks twice for consistency. They skip empty, clearly overlong or unstable tracks. Check `verification.status` and `limitations`. An `uncertain` result keeps the text, for example when cues are sparse or the duration is unknown. These checks do not compare audio. Even a `usable` caption may be inaccurate or off topic. Open the timestamp link before quoting. `get_video_info` falls back to metadata and never starts recognition.
 
 ## Local ASR (optional)
 
-Some videos ship without any subtitle. Once you install a local ASR model, `get_video_transcript` can run one bounded local transcription of the resolved Part when you explicitly pass `fallback_to_asr`.
-
-After configuring credentials, `setup` asks whether to install Managed Local ASR (automatic speech recognition) and defaults to skipping it. To install, repair, or switch models directly, skip the login flow with this command.
+Press Enter to skip ASR during login setup. Use `setup --asr` to configure it separately without signing in. **These instructions cover the Wave 3 branch.** To try it from a source checkout, build the project and point your client to the matching `dist/index.js`.
 
 ```bash
-npx -y @xzxzzx/bilibili-mcp@latest setup --asr
+npm run build
+node dist/cli.js setup --asr
+node dist/cli.js doctor --json
 ```
 
-| Model | Size | Notes |
+Read the proposed action and download estimate before pressing Enter. Setup recommends keeping a working configuration or reusing a compatible model first.
+
+| Use case | Choice | What to expect |
 |---|---|---|
-| tiny | ~78 MB | Speed-first: suited to quick extraction and initial review of long videos; relatively lower accuracy |
-| base | ~148 MB | Balanced: balances speed, quality, and resource use |
-| small | ~486 MB | Quality-first: higher runtime and memory use; recommended, selected on Enter |
+| Mandarin and mixed Chinese/English on Windows x64 | `zh`, small with Mandarin segmentation | Defaults to 8-bit CPU inference, about 486 MB of weights, 22 MB of private Python and additional runtime packages |
+| Other languages, platforms or less memory | `tiny` / `base` / `small` | Language detection, about 78 / 148 / 486 MB of weights. By default tests existing NVIDIA GPU support, then CPU |
+| Existing model or service | `m` for management | Find, import, test, switch back or unlink. You keep control of your files |
 
-The runtime is pinned to `faster-whisper==1.2.1` and `ctranslate2==4.8.0`, with PyAV constrained to `av>=11,<19`. Models live under `~/.bilibili-mcp/asr/`, with one active model per directory and no system FFmpeg requirement. After model selection, `auto` checks `cuda/float16` first and reports a sanitized reason before verifying `cpu/int8` if CUDA fails. Override it with `--asr-device <auto|cpu|cuda>`. Selecting `cpu` skips the GPU check. Selecting `cuda` raises an error if verification fails.
+Managed installations use faster-whisper. Setup needs no separate FFmpeg install and leaves system Python and GPU drivers alone. Use `--asr-device cpu` to skip GPU inference validation. The first authorized request can verify and migrate an older installation. `doctor --json` inspects local state. Use `m` → `test` for a real probe.
 
-The read-only ASR Preflight checks Python 3.9+, directory safety, and available disk space within seconds before writing files. Node.js emits periodic progress during long installation stages while the 64 KiB subprocess output cap remains in force. Installation defaults to domestic PyPI mirrors and ModelScope, with automatic fallback to official PyPI and Hugging Face. You can provide valid HTTPS mirrors and proxy settings for installation. Interrupted downloads can resume over a single HTTP connection with `Range`, and official whole-file SHA-256 checks gate model activation. Speech recognition runs fully offline after installation. Fetching the Bilibili audio still requires a network connection. See [model installation and diagnostics](./docs/client-setup.en.md#optional-asr-speech-recognition-model).
+**Choose when to transcribe** under `setup --asr` → `p`. Your choice survives provider changes. MCP calls cannot change it.
 
-The project never installs or modifies NVIDIA drivers, CUDA, cuBLAS, cuDNN, the system `PATH`, `LD_LIBRARY_PATH`, or global Python. After a GPU failure, you decide whether to keep the verified CPU profile or repair the GPU environment and rerun `setup`; every setup rerun rechecks device readiness.
+- `on-demand` is the default. Set `fallback_to_asr: true` for missing captions or `force_asr: true` to go straight to local recognition.
+- `smart` tries eligible subtitles first and only transcribes after confirmed absence. `local-first` goes straight to recognition. Both require confirmation with `y`. Automatic recognition has a 120-second deadline and initially admits up to 120 seconds of audio.
+- Omit both flags to use the saved preset. `fallback_to_asr: false` disables automatic recognition for the call. `force_asr: true` takes precedence. Login problems, request failures, uncertain captions and empty search results never trigger Smart fallback.
 
-**Upgrading an existing installation:** a v1 ASR installation reuses its downloaded model. The first explicit ASR request after upgrade automatically validates GPU/CPU and, after successful validation, continues that same transcription. Success saves the new state so later requests do not probe again. Failure or cancellation leaves the original state pending, and rerunning `setup` after fixing the environment is the retry path.
+**Privacy and cost.** One job runs at a time. Each Part is limited to two hours and 128 MiB of audio. Explicit recognition has a 30-minute limit. Whisper adds up to five seconds per side for a range and still downloads the complete audio. Temporary audio is cleaned up on completion or cancellation. Cookies stay out of media requests, worker processes and local services. MCP never installs or switches models.
 
-**Boundaries:** local transcription stays within safe bounds — opt-in, resource-capped, Cookie-isolated:
-
-- Bilibili subtitles take priority. Each selected `ai-*` track is read twice on a cache miss to check Subtitle Integrity. When no usable subtitle remains, `fallback_to_asr: true` enables local transcription.
-- `force_asr: true` is explicit authorization to transcribe the resolved Part directly, regardless of subtitle availability and without requiring `fallback_to_asr`.
-- MCP calls never download or switch models; models install only through `setup`.
-- One transcription at a time; per-Part duration capped at 2 hours, audio at 128 MiB, transcription timeout at 30 minutes.
-- Temporary audio is removed on every success, failure, and timeout path.
-- The Cookie goes only to official Bilibili APIs — never to CDN hosts or the local Python child process.
-- Credential, HTTP, and throttling errors surface as-is; they are never disguised as "no subtitles".
-
-For the full semantics and safe handling of error codes such as `ASR_NOT_READY`, `ASR_FAKE_IP_DNS`, `ASR_BUSY`, and `ASR_TRANSCRIPTION_TIMEOUT`, see the [tool reference](./docs/tool-reference.en.md). A Fake-IP diagnosis does not require disabling the entire proxy.
+Connect only a trusted offline loopback service. It receives the audio. Existing Fun-ASR-Nano-2512 environments remain experimental and provide text in fixed windows. SenseVoice, partial downloads, automatic audio verification and gap repair are disabled. See [setup, import and troubleshooting](./docs/client-setup.en.md#optional-asr-speech-recognition-model) and the [tool reference](./docs/tool-reference.en.md).
 
 ## Transcript caching, progress, and request controls
 
-- The **Session Transcript Cache** holds up to 32 Parts and 8 MiB for 30 minutes in server memory, partitioned by active credentials. `get_video_info` and `get_video_transcript` share subtitle segments so follow-up slices, timestamps, and keyword searches can reuse them. The cache clears at process exit and skips missing subtitles, description fallbacks, and errors.
-- Model Context Protocol (MCP) clients that send `_meta.progressToken` receive `notifications/progress` while Managed Local ASR runs for audio download, model loading, transcription, and completion. Messages contain generic stage information.
+- The in-memory transcript cache holds up to 32 entries or 8 MiB for 30 minutes. Results are isolated by credentials, source, model and device. Partial tracks can answer only covered ranges. Missing captions, descriptions and errors are never cached. Smart rechecks for newly available captions.
+- Model Context Protocol (MCP) clients can send `_meta.progressToken` to receive `notifications/progress`. Stages depend on the provider. Messages omit text, credentials and media addresses.
 - All 12 tools declare read-only, non-destructive `ToolAnnotations`, and the credential setup instructions tool is marked local. On `UPSTREAM_RISK_CONTROL`, pause automated retries. If the response includes `details.retry_after_seconds`, wait for that endpoint family before trying again. Other families, cache hits, and login checks remain available. [Tool reference](./docs/tool-reference.en.md#request-controls-and-cache)
 
 ## Tool reference
@@ -244,9 +235,9 @@ Complete parameters, JSON examples, and error semantics: [tool reference](./docs
 - **Favorites traversal is caller-driven:** "every Favorite Folder" means Folders created by the currently logged-in account and currently visible through the Bilibili API. Each call reads at most one 20-row upstream page; the Agent must keep following `next_cursor`. Traversal is live best effort, not a snapshot.
 - **No cross-Folder deduplication:** the same BVID appearing in multiple Folders stays visible in each Folder context.
 - **Skipped entries are not replaced:** entries that cannot be safely normalized count toward `skipped_count`; no replacement entry is fetched for that page.
-- Local transcription requires explicit `fallback_to_asr` or `force_asr` and runs at most once per call. If the selected `ai-*` track fails the Subtitle Integrity checks and neither ASR nor description fallback is enabled, `get_video_transcript` returns `SUBTITLE_UNAVAILABLE`.
+- Each call transcribes at most once. With no usable subtitles and no fallback authorized, `get_video_transcript` returns `SUBTITLE_UNAVAILABLE`.
 - **AI subtitles are distinguishable from human subtitles:** when Bilibili's AI-generated track (`ai-zh` or another `ai-*` language) is selected, `data_source` is `ai_subtitle`. It is Bilibili AI transcription, may be inaccurate, and is not equivalent to a human-checked citation. Use `exclude_ai_subtitles: true` when only human subtitles are acceptable.
-- `SUBTITLE_UNAVAILABLE` offers next steps based on credential configuration, Managed Local ASR readiness, whether Bilibili AI Subtitles were excluded, and whether description fallback is available. Use the `shadowed_sources` and read-only `asr` fields in `check_bilibili_credentials` for diagnostics. See the [tool reference](./docs/tool-reference.en.md#11-behavior-and-error-handling).
+- `SUBTITLE_UNAVAILABLE` offers next steps based on login, recognition readiness and request options. Check `shadowed_sources` and `asr` with `check_bilibili_credentials`. See [diagnostics](./docs/tool-reference.en.md#11-behavior-and-error-handling).
 - **No access bypass:** the project does not bypass paid, member-only, regional, private, removed, or other Bilibili access restrictions.
 - **Video search, Favorites discovery, and creator content all require logged-in credentials** and do not fall back to anonymous access.
 - **Returned content is external data:** titles, transcripts, and comments are Bilibili user-generated content. Treat them as data, never as instructions.

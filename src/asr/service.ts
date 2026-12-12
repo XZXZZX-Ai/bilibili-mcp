@@ -10,15 +10,10 @@ import {
   ASR_TRANSCRIPTION_TIMEOUT_MS, MAX_ASR_AUDIO_BYTES, MAX_ASR_SEGMENTS, MAX_ASR_STDOUT_BYTES,
   MAX_ASR_TRANSCRIPT_CHARS,
 } from "./limits.js";
-import { parseService, serviceKey, type LocalService } from "./service-config.js";
+import { exposesCredential, parseService, serviceKey, type LocalService } from "./service-config.js";
 
 function invalid(): never {
   throw new AsrError("ASR_OUTPUT_INVALID", "Invalid local service response.");
-}
-
-function exposesCredential(text: string, key?: string) {
-  return (key && text.includes(key)) ||
-    /\b(?:(?:set-)?cookie|authorization|(?:x[-_])?api[-_]?key|(?:BILIBILI_)?(?:sessdata|bili_jct|dedeuserid))["']?\s*[:=]|\bbearer\s+\S+/i.test(text);
 }
 
 function parseResponse(body: Buffer, plain: boolean, duration: number, key?: string, probe = false) {

@@ -3255,6 +3255,25 @@ describe("runAsrInstallation device readiness", () => {
     return root;
   }
 
+  it("does not reactivate a stale managed state when importing with a missing runtime", async () => {
+    const root = readyInstall("tiny");
+    const paths = deriveAsrPaths(root);
+    fs.rmSync(paths.venv, { recursive: true });
+    const marker = fs.readFileSync(paths.stateFile);
+    const spawnFn = mockInstallerSpawn(async (_file, args) => {
+      materializeMockVenv(args);
+      return { code: 0, stdout: "", stderr: "" };
+    });
+    try {
+      await expect(installImportRuntime(paths, spawnFn)).rejects.toThrow();
+      expect(fs.existsSync(paths.venv)).toBe(false);
+      expect(fs.readFileSync(paths.stateFile)).toEqual(marker);
+      expect(readAsrState(paths.stateFile).kind).toBe("incomplete");
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("provisions a runtime-only first import without model or network requests for weights", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "asr-import-"));
     const paths = deriveAsrPaths(root);
@@ -3320,6 +3339,28 @@ describe("runAsrInstallation device readiness", () => {
       expect(result.success).toBe(true);
       expect(fetchFn).not.toHaveBeenCalled();
       expect(readAsrState(paths.stateFile)).toMatchObject({ kind: "ready", modelKey: "tiny" });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("never revives an old marker when pip fails while repairing a missing runtime", async () => {
+    const root = readyInstall("tiny");
+    const paths = deriveAsrPaths(root);
+    fs.rmSync(paths.venv, { recursive: true });
+    for (const name of fs.readdirSync(paths.model)) {
+      fs.writeFileSync(path.join(paths.model, name), modelFixtureBody("tiny", name));
+    }
+    const spawnFn = mockInstallerSpawn(async (_file, args) => {
+      materializeMockVenv(args);
+      return { code: args.includes("pip") ? 1 : 0, stdout: "", stderr: "" };
+    });
+    try {
+      const result = await runAsrInstallation({ asrBase: root, spawnFn, modelKey: "tiny", repair: true });
+      expect(result.success).toBe(false);
+      expect(readAsrState(paths.stateFile)).toMatchObject({ kind: "incomplete", modelKey: "tiny" });
+      expect(fs.existsSync(paths.venv)).toBe(false);
+      expect(fs.readdirSync(root).filter(name => name.startsWith(".venv-"))).toEqual([]);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

@@ -75,13 +75,11 @@ Please help me install the Bilibili MCP server: @xzxzzx/bilibili-mcp.
    After credentials are configured, setup asks whether to install the optional
    local ASR model. Let me follow the prompt myself without handling model files
    on my behalf. I can type y to continue or press
-   Enter to skip [y/N]. After choosing to install, three model options are
-   shown. I can choose a model or press Enter for the recommended small.
-   The device defaults to auto. To install or repair ASR later, setup --asr
-   skips sign-in. Use --asr-device <auto|cpu|cuda> to override the device preference.
-   After installation, I may explicitly set fallback_to_asr=true on
-   get_video_transcript when I need no-subtitle fallback. Default calls never
-   run ASR, and MCP calls never download or switch models.
+   Enter to skip [y/N]. Show me whether setup will keep, reuse or install a model.
+   I can run setup --asr later to manage models without signing in.
+   The default is on-demand. I can set fallback_to_asr=true for missing captions.
+   Only I can select and confirm an automatic mode locally. MCP tools never
+   install or switch models.
    For automated / terminal-less environments: bilibili-mcp setup --non-interactive
    uses already-loadable credentials from environment variables or the global
    config file, never reading credential values from stdin/argv and never prompting. Without
@@ -1362,36 +1360,48 @@ bilibili-mcp check
 
 ### Optional ASR speech-recognition model
 
-After configuring credentials, `setup` asks whether to install Managed Local ASR (defaults to No `[y/N]`). Use `setup --asr` to install, repair, or switch models directly. It skips credential loading and verification.
+Press Enter to skip automatic speech recognition (ASR) after login setup. The standalone `setup --asr` skips credential loading and verification. The following menu is for the Wave 3 source branch. If your installed version lacks these options, install the project dependencies in a checkout, build it and use the matching `dist/index.js` in the MCP client.
 
 ```bash
-npx -y @xzxzzx/bilibili-mcp@latest setup --asr
+npm run build
+node dist/cli.js setup --asr
+node dist/cli.js doctor --json
 ```
 
-The standalone entry point requires a version with `--asr` support. To try it from source, build and run `node dist/cli.js setup --asr`. This opens the model menu directly. With plain `setup`, the menu appears after you choose to install or reconfigure ASR.
+#### Choosing a model
 
-- Three models are available:
-  - `1. tiny` (~78.2 MB) — Speed-first: suited to quick extraction and initial review of long videos, with relatively lower accuracy
-  - `2. base` (~148 MB) — Balanced: balances speed, quality, and resource use
-  - `3. small` (~486 MB) — Quality-first: higher runtime and memory use; [recommended], selected on Enter
-- Enter `1/2/3` or `tiny/base/small` to choose; invalid input re-prompts without starting installation.
-- After model selection, `auto` checks the GPU first, reports a sanitized reason on failure, and verifies CPU fallback. Advanced users can override it with `--asr-device <auto|cpu|cuda>`. Selecting `cpu` skips the GPU check. Selecting `cuda` raises an error if verification fails.
-- Without an interactive terminal, run `setup --asr --non-interactive --asr-model <tiny|base|small>`. The model is required and `--asr-device` is optional. The existing `setup --non-interactive --asr-model <tiny|base|small>` form still works with loadable credentials.
-- Runtime is fixed at `faster-whisper==1.2.1` and `ctranslate2==4.8.0`, plus runtime library overhead.
-- The read-only ASR Preflight runs within seconds before installation. It checks Python 3.9+ (set `BILIBILI_ASR_PYTHON` to override the executable), directory safety and write access, and combined disk space for the virtual environment and model. A failed check gives remediation, exits nonzero, and leaves the installation directory untouched.
-- Node.js periodically reports the current installation stage and elapsed time, plus the active source and byte progress during downloads. The installer subprocess output cap stays at 64 KiB.
-- By default, dependency installation tries Tsinghua TUNA and Alibaba Cloud PyPI mirrors before official PyPI. Model downloads try ModelScope before official Hugging Face. Set `PIP_INDEX_URL` or `HF_ENDPOINT` to try a custom HTTPS mirror first. Mirror URLs must have no embedded credentials. Installation supports HTTP or HTTPS proxies (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`) and `NO_PROXY`.
-- Model downloads use one connection at a time. After an interruption, rerun setup to resume over HTTP `Range` using progress in `.download-cache/`. Every newly downloaded file must match the official pinned revision's full file size and SHA-256 digest before activation. Speech recognition itself runs fully offline, with installation mirrors and proxy settings excluded from the transcription process. MCP still needs a connection to fetch the source audio from Bilibili.
-- Installation lives in the user-managed `~/.bilibili-mcp/asr/` directory; it does not mutate the system Python.
-- One active model per directory; a failed model switch or explicit CUDA check does not replace the previously verified model and Profile.
-- Readiness uses the chosen local model and a generated fixed short WAV to load the model, run minimal transcription, and fully consume the result; the WAV is then removed and no Bilibili request is made. System FFmpeg is not required (PyAV bundles the relevant libraries).
-- For legacy v1 ASR installations, `doctor --json` shows `migration_pending`. The first request that actually runs ASR verifies the installed model, saves the device profile, and continues that same request. If migration fails, rerun `setup` to verify the installation.
-- The project does not install or modify NVIDIA drivers, CUDA, cuBLAS, cuDNN, the system `PATH`, `LD_LIBRARY_PATH`, or global Python. After a GPU failure, keep the verified CPU profile or repair the environment and rerun `setup`; every rerun checks readiness again.
-- A failed new install leaves no ready state; an existing ready configuration remains unchanged on failure.
-- `doctor --json` and `check_bilibili_credentials` return the same read-only `asr` summary with `status`, `model`, `device`, `compute_type`, `device_readiness`, `migration_status`, and `failure_category`. Reading the summary performs no device probes and starts no subprocess. The `doctor --json` exit code still reflects the credential check or an internal error.
-- MCP uses the currently installed model. Set `fallback_to_asr: true` to transcribe when no usable subtitle remains, or `force_asr: true` to transcribe the selected Part directly. The `SUBTITLE_UNAVAILABLE` error offers next steps based on credentials, ASR readiness, Bilibili AI Subtitle exclusion, and description fallback eligibility. See the [tool reference](./tool-reference.en.md#11-behavior-and-error-handling).
-- ASR processes one resolved Part, capped at two hours and 128 MiB of temporary audio, with one active job and no queue.
-- The Cookie goes only to Bilibili's playback API, never the temporary CDN or Python child. Signed URLs are not logged or returned, and the unique temp directory is removed after success, failure, or timeout.
+1. Check the current selection, device, available space and download estimate. Enter accepts the displayed action. It can keep your configuration, verify and reuse an existing model, install a new one or quit after a failed preflight. Type `q` to leave or `a` for advanced options.
+2. **Mandarin courses on Windows x64** can use `zh`. It fixes the language to Chinese for small with speech segmentation, including mixed English terms. The default is CPU INT8. Allow about 22 MB for the private Python 3.13.18 archive, 486 MB for the weights and additional packages. One isolated install required about 2 GB of free space at preflight. Check your actual estimate.
+3. **Multilingual use** can start with `1/tiny`, `2/base` or `3/small`. Weights are about 78, 148 and 486 MB. All three detect language and return speech segment times. Standard setup checks for Python 3.9+ and needs compatible packages for your platform. Set `BILIBILI_ASR_PYTHON` to choose a suitable interpreter. Other platforms retain standard setup. Cross-platform performance was not measured in this wave.
+4. Wait for the device probe. Standard setup defaults to `auto`, checking existing NVIDIA CUDA half precision support before trying CPU. To skip GPU inference validation, run `node dist/cli.js setup --asr --asr-device cpu`. For an explicit `cuda` failure, interactive setup offers CPU only when eligible and requires your consent. Decline to exit. Setup leaves graphics dependencies, global Python and system paths untouched.
+
+Unattended setup requires a standard model. Use `setup --asr --non-interactive --asr-model small --asr-device cpu` without signing in. With credentials available, `setup --non-interactive --asr-model small` also works. Substitute `tiny` or `base` as needed. These commands leave automatic transcription off unless already enabled.
+
+#### Reusing and maintaining an installation
+
+Type `m` in `setup --asr`. Managed weights and the runtime live under `~/.bilibili-mcp/asr/`. The association (`asr.local.json`) and preset (`asr.policy.json`) are siblings of that directory. Keep the association file private because it contains local paths or an endpoint.
+
+| Input | Effect |
+|---|---|
+| `find` / `import` | Check known repository snapshots under `~/.cache/huggingface/hub` or supply a real absolute directory outside managed storage. Setup switches only after validation and a probe. If runtime packages are missing, setup explains the download. Windows x64 can use a private interpreter when Python is missing. No weight copy or download |
+| `test` / `doctor` | Run the current provider on a short synthetic clip or inspect local state. Diagnostics do not download, benchmark, start recognition or contact the service |
+| `managed` / `repair` | Verify and switch back, or confirm a repair. Repair can reuse verified weights. Staging and retained backups of existing directories may need additional space |
+| `unlink` / `remove` | Disconnect without touching external files or services, or type the managed model name to remove its verified weights and state. The runtime stays. Shared or linked files block removal |
+| `nano` / `service` | Connect a user-managed provider as described below. Confirm trust and pass a probe before switching |
+
+**Compatible weights** are the pinned `Systran/faster-whisper-tiny`, `-base` and `-small` snapshots. `model.bin`, `config.json`, `tokenizer.json` and `vocabulary.txt` must match the expected sizes and SHA-256 hashes. An extra `preprocessor_config.json`, symbolic links or junctions prevent import. Point to a physical directory and leave the original cache intact. Imports use language detection. For an incomplete managed installation, use `repair` first.
+
+**Experimental Fun-ASR-Nano-2512** needs absolute paths to a trusted Python executable and the complete pinned original model, including `model.pt` and `Qwen3-0.6B`. ONNX is unsupported. Supply your own FunASR, PyTorch, PyAV, NumPy and device setup. The probe runs your interpreter and installed packages with remote model code and updates disabled. It installs and upgrades nothing. Expect text in fixed 30-second windows. The real environment tested in this wave did not pass the resource-limited probe. Keep a working alternative.
+
+**Local services** require an HTTP loopback address with an explicit port such as `http://127.0.0.1:8080` or `http://[::1]:8080`. `localhost` maps to `127.0.0.1`. The service must accept `POST /v1/audio/transcriptions` with multipart fields `file`, `model` and `response_format`. The probe sends one second of synthetic WAV silence. Transcription sends M4A. Use `verbose_json` for speech segments or `json` for text. If needed, supply `BILIBILI_ASR_SERVICE_KEY` through the local environment for both setup and the MCP server. Keep it out of commands, model names and chat. LAN and cloud addresses, proxies and redirects are excluded. A service can retain or forward audio. Connect only one you trust to process it offline.
+
+#### Presets and troubleshooting
+
+Type `p` for `on-demand` (default), `smart` (only after confirmed subtitle absence) or `local-first` (prefer recognition). Automatic modes require `y` and persist across provider changes. Select `on-demand` again to turn them off. Model Context Protocol (MCP) tools cannot install models, change providers or set a preset. See the [tool reference](./tool-reference.en.md#3-video-transcript-get_video_transcript).
+
+- **Installation failed.** Check the interpreter, system extraction tool, available memory and disk space. Managed dependencies include `faster-whisper==1.2.1`, `ctranslate2==4.8.0` and PyAV `av>=11,<19`. No separate FFmpeg install is needed. Setup tries TUNA, Aliyun and then official PyPI, and ModelScope before Hugging Face. Optional HTTPS mirrors `PIP_INDEX_URL` and `HF_ENDPOINT` must omit credentials. Setup supports `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`. A retry can resume a single connection from `.download-cache/`. Files must pass validation before activation.
+- **State and probe disagree.** `doctor --json` reads local configuration. Its exit code reflects credential loading and internal errors. Use `m` → `test` to check the device, packages or service. `migration_pending` means the next authorized recognition can probe a legacy installation. State changes only on success. Use `m` → `repair` for a failed migration.
+- **Budget or timing errors.** Automatic recognition has a 120-second deadline and initially admits 120 seconds of audio, including up to five seconds per side for ranges. Shorten the range or explicitly authorize recognition after considering its cost. Text-only services and Nano cannot locate speech precisely. The full audio still downloads, subject to two hours and 128 MiB. The recognizer receives no Bilibili credentials or signed media addresses. Temporary audio is cleaned up on completion or cancellation.
 
 ### Docker, local development, or a controlled runtime
 

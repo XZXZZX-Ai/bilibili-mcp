@@ -356,6 +356,8 @@ describe("MCP tool list baseline", () => {
             type: "string",
             enum: ["subtitle", "ai_subtitle", "description", "asr"],
           },
+          verification: { type: "object", required: ["status", "limitations"] },
+          asr: { type: "object", required: ["provider", "model", "timing"] },
           language: { type: "string" },
           transcript: { type: "string" },
           title: { type: "string" },

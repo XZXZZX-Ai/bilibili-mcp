@@ -27,6 +27,7 @@ import { AsrError } from "../utils/errors.js";
 import { logger } from "../utils/logger.js";
 import {
   AsrReadinessError,
+  acquireAsrInstallLock,
   buildAsrChildEnv,
   verifyInstalledDeviceReadiness,
 } from "./installer.js";
@@ -43,7 +44,7 @@ import { readPreset, verifyNano, verifyWeights, type NanoEnvironment } from "./s
 import { AUTOMATIC_RECOGNITION_MS, RecognitionBudget } from "./policy.js";
 import { serviceKey } from "./service-config.js";
 import { transcribeService } from "./service.js";
-import { recognitionWindow, WHISPER_SAMPLE_RATE, WINDOWED_WHISPER_SCRIPT, type RecognitionRange } from "./whisper.js";
+import { CLASSIC_WHISPER_SCRIPT, recognitionWindow, WHISPER_SAMPLE_RATE, WINDOWED_WHISPER_SCRIPT, type RecognitionRange } from "./whisper.js";
 import { NANO_SCRIPT } from "./nano.js";
 import { providerIdentity, readAsrProvider, type AsrProvenance, type AsrProvider } from "./provider.js";
 import { ASR_PROGRESS_INTERVAL_MS, type AsrProgressObserver } from "./progress.js";
@@ -71,6 +72,12 @@ const ALLOWED_AUDIO_CONTENT_TYPES = new Set([
 
 const PYTHON_LIMITS = [
   "import json, os, sys",
+  "sample_budget = int(os.environ.get('ASR_INPUT_SAMPLE_BUDGET', -1))",
+  "def check_samples(count):",
+  `    if count > ${MAX_ASR_DURATION_SECONDS * WHISPER_SAMPLE_RATE}:`,
+  "        sys.exit(43)",
+  "    if 0 <= sample_budget < count:",
+  "        sys.exit(46)",
   "MEMORY_LIMIT = 4 * 1024 * 1024 * 1024",
   "CPU_LIMIT_SECONDS = 30 * 60",
   "if sys.platform == 'win32':",
@@ -113,23 +120,6 @@ const PYTHON_LIMITS = [
   "        soft, hard = resource.getrlimit(resource.RLIMIT_NPROC)",
   "        cap = 64 if hard < 0 else min(64, hard)",
   "        resource.setrlimit(resource.RLIMIT_NPROC, (cap, cap))",
-].join("\n");
-
-const PYTHON_SCRIPT = [
-  PYTHON_LIMITS,
-  "from faster_whisper import WhisperModel",
-  "model = WhisperModel(sys.argv[1], device=sys.argv[3], compute_type=sys.argv[4])",
-  "segments, info = model.transcribe(sys.argv[2], beam_size=5)",
-  "language = info.language if isinstance(info.language, str) else None",
-  "print(json.dumps({'type': 'meta', 'language': language}, ensure_ascii=True), flush=True)",
-  "count = 0",
-  "for segment in segments:",
-  "    text = segment.text.strip()",
-  "    if not text:",
-  "        continue",
-  "    print(json.dumps({'type': 'segment', 'start': segment.start, 'end': segment.end, 'text': text}, ensure_ascii=True), flush=True)",
-  "    count += 1",
-  "print(json.dumps({'type': 'done', 'count': count}, ensure_ascii=True), flush=True)",
 ].join("\n");
 
 export interface AsrTranscriptionResult {
@@ -667,6 +657,7 @@ interface RuntimeOptions {
   signal?: AbortSignal;
   durationSeconds?: number;
   window?: RecognitionWindow;
+  maxAudioSeconds?: number;
   onProgress?: AsrProgressObserver;
 }
 
@@ -683,12 +674,13 @@ export async function runManagedAsrRuntime(
   if (executionProfile === undefined) {
     throw new AsrError("ASR_NOT_READY", "The ASR execution profile is not allowlisted.");
   }
-  const window = options.range && recognitionWindow(options.range, options.durationSeconds ?? 0);
+  const window = recognitionWindow(options.range, options.durationSeconds ?? 0);
+  const script = options.profile || options.range ? WINDOWED_WHISPER_SCRIPT : CLASSIC_WHISPER_SCRIPT;
   return runPython(pythonExecutable, [
-    "-I", "-c", options.profile || window ? PYTHON_LIMITS + WINDOWED_WHISPER_SCRIPT : PYTHON_SCRIPT,
+    "-I", "-c", PYTHON_LIMITS + script,
     modelPath, audioPath, executionProfile.device, executionProfile.computeType,
-    ...(window ? [String(window.first), String(window.limit), options.profile ?? "auto"] : []),
-  ], window ? { ...options, durationSeconds: window.seconds, window } : options);
+    ...(options.range ? [String(window.first), String(window.limit), options.profile ?? "auto"] : []),
+  ], { ...options, durationSeconds: window.seconds, window });
 }
 
 export function runNano(
@@ -697,7 +689,7 @@ export function runNano(
   return runPython(config.python, [
     "-IB", "-c", PYTHON_LIMITS + NANO_SCRIPT, config.directory, audioPath,
     config.device, "30", probe ? "probe" : "transcribe",
-  ], options, path.dirname(audioPath));
+  ], { ...options, window: recognitionWindow(undefined, probe ? 1 : options.durationSeconds ?? 0) }, path.dirname(audioPath));
 }
 
 function runPython(
@@ -713,6 +705,10 @@ function runPython(
     }
     const spawnFn = options.spawnFn ?? spawn;
     const env = buildAsrRuntimeEnv(process.env);
+    if (options.maxAudioSeconds !== undefined) {
+      const seconds = Math.min(MAX_ASR_DURATION_SECONDS, options.maxAudioSeconds);
+      env.ASR_INPUT_SAMPLE_BUDGET = String(Math.floor(seconds * WHISPER_SAMPLE_RATE));
+    }
     if (scratch) Object.assign(env, {
       HOME: scratch, USERPROFILE: scratch, TEMP: scratch, TMP: scratch, TMPDIR: scratch,
       HF_HOME: scratch, HF_HUB_DISABLE_TELEMETRY: "1", XDG_CACHE_HOME: scratch, TORCH_HOME: scratch,
@@ -809,6 +805,10 @@ function runPython(
         finishReject(new AsrError("ASR_NOT_READY", "FunASR dependencies or requested device unavailable."));
         return;
       }
+      if (code === 46 && options.maxAudioSeconds !== undefined) {
+        finishReject(new AsrError("ASR_BUDGET_EXCEEDED", "Decoded audio exceeds the automatic recognition budget."));
+        return;
+      }
       if (code === 45 && options.window) {
         finishReject(new AsrError("ASR_AUDIO_UNAVAILABLE", "Cannot map audio timestamps to the requested interval."));
         return;
@@ -890,6 +890,28 @@ type LegacyMigrationResult = {
   failureCategory?: AsrFailureCategory;
 };
 
+async function migrateInstalledState(paths: AsrPaths, state: AsrState, signal?: AbortSignal) {
+  let release;
+  try {
+    release = acquireAsrInstallLock(paths.root);
+  } catch {
+    throw new AsrError("ASR_BUSY", "Cannot lock the ASR installation for migration.", true);
+  }
+  const checkSelection = () => {
+    const selected = readAsrProvider(paths);
+    if (selected.kind !== "faster-whisper" || selected.ownership ||
+        selected.state.version !== 1 || selected.state.modelKey !== state.modelKey) {
+      throw new AsrError("ASR_NOT_READY", "ASR selection changed during migration. Retry with the current provider.");
+    }
+  };
+  try {
+    checkSelection();
+    return await migrateLegacyAsrState(paths, state, { checkSelection }, signal);
+  } finally {
+    release();
+  }
+}
+
 export async function migrateLegacyAsrState(
   paths: AsrPaths,
   state: AsrState,
@@ -899,6 +921,7 @@ export async function migrateLegacyAsrState(
       signal?: AbortSignal,
     ) => Promise<LegacyMigrationResult>;
     writeState?: typeof writeAsrState;
+    checkSelection?: () => void;
     logResult?: (result: LegacyMigrationResult) => void;
   } = {},
   signal?: AbortSignal,
@@ -957,6 +980,7 @@ export async function migrateLegacyAsrState(
     );
   }
   throwIfAborted(signal);
+  dependencies.checkSelection?.();
 
   try {
     writeState(paths.stateFile, state.modelKey, result);
@@ -1016,7 +1040,7 @@ export async function transcribeVideoPart(
         onProgress,
       )
     );
-  const migrateLegacyState = dependencies.migrateLegacyState ?? migrateLegacyAsrState;
+  const migrateLegacyState = dependencies.migrateLegacyState ?? migrateInstalledState;
   let tempDir: string | undefined;
   type Recognition = AsrTranscriptionResult & { asr: AsrProvenance };
   let result: Recognition;
@@ -1036,6 +1060,7 @@ export async function transcribeVideoPart(
     const identity = providerIdentity(provider);
     const { automatic } = dependencies;
     const timeoutMs = automatic ? AUTOMATIC_RECOGNITION_MS : undefined;
+    const maxAudioSeconds = automatic ? budget.maxAudioSeconds(identity) : undefined;
     const checkPermission = (seconds = workSeconds) => {
       if (!automatic) return;
       if (readPreset() !== automatic) throw createAbortError();
@@ -1060,7 +1085,7 @@ export async function transcribeVideoPart(
         device: provider.device, timing: "fixed_window", window_seconds: 30,
       };
       recognize = async (file) => ({
-        ...await runNano(provider, file, { signal, timeoutMs, onProgress, durationSeconds: request.durationSeconds }), asr,
+        ...await runNano(provider, file, { signal, timeoutMs, maxAudioSeconds, onProgress, durationSeconds: request.durationSeconds }), asr,
       });
     } else {
       const { paths, state } = provider;
@@ -1106,15 +1131,14 @@ export async function transcribeVideoPart(
       };
       const profile = executionProfile;
       recognize = async (file) => {
-        const { processedSeconds, ...track } = await (dependencies.runRuntime
+        const track = await (dependencies.runRuntime
           ? dependencies.runRuntime(venvPythonExe(paths.venv), paths.model, file, profile, signal, range)
           : runManagedAsrRuntime(venvPythonExe(paths.venv), paths.model, file, {
-              executionProfile: profile, profile: state.profile, signal, timeoutMs, durationSeconds: request.durationSeconds, range, onProgress,
+              executionProfile: profile, profile: state.profile, signal, timeoutMs, maxAudioSeconds,
+              durationSeconds: request.durationSeconds, range, onProgress,
             }));
-        if (range) {
-          asr.coverage = range;
-          asr.processed_seconds = processedSeconds ?? workSeconds;
-        }
+        if (range) asr.coverage = range;
+        if (range || track.processedSeconds !== undefined) asr.processed_seconds = track.processedSeconds ?? workSeconds;
         return { ...track, asr };
       };
     }
@@ -1162,8 +1186,7 @@ export async function transcribeVideoPart(
     if (result.segments.length || result.text) {
       measured = {
         identity: migrated ?? identity, elapsedMs: performance.now() - started,
-        audioSeconds: result.asr.provider === "faster-whisper" && result.asr.processed_seconds !== undefined
-          ? result.asr.processed_seconds : Math.min(workSeconds, playback.durationSeconds ?? workSeconds),
+        audioSeconds: result.processedSeconds ?? Math.min(workSeconds, playback.durationSeconds ?? workSeconds),
       };
     }
   } finally {
