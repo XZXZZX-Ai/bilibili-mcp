@@ -79,10 +79,11 @@ Use [the ticket index](docs/specs/wave-3-local-asr/spec.md#delivery-order) and [
 | 09 | Opt-in Smart and local first via setup `p`. Distinct omitted vs refused flags, per-device budget with 120 s deadline, separate live jobs by permission, no cached ASR bypass in Smart. | `t09c-120614-proof.json` 1,582 passed, 2 skipped. Fake-IP 128. 15,962 bytes, 12 tools. Smart synthetic 2,000 cues, four rounds each. Range miss/hit 1,502.47/3.08 ms, search 1,492.12/3.66 ms. Requests 3/0 in both. Prior timeouts on build and three installer tests. All 236 installer and Mandarin cases passed with file timing in fresh temp, full rerun passed at original limits. Cause of the variation unconfirmed. |
 | 10 | [Whisper ranges](docs/specs/wave-3-local-asr/design.md#ticket-10--recognition-on-the-part-timeline) after full download, per-side context up to 5 s. A 300 s interval in a 7,200 s fixture reached recognition as 310 s. Two Windows CPU trials found all three synthetic starts in the requested 23 s. | `t10-122030-proof.json` 1,598 passed, 2 skipped. Fake-IP 130. Both entries 15,962 bytes, 12 tools. 286 focused tests. Reject discontinuous timestamps or missing requested audio. |
 | 11 | [Partial downloads deferred](docs/specs/wave-3-local-asr/11-range-download.md). Correct preroll matched all 275,888 samples. Direct seek differed on 1,021. Two fixture GETs used 127,025 bytes vs 1,098,265 in one. | 28 controlled failure cases. `fragment-1797049449604.json`, `costs-1797049464181.json`, `t11-122436-proof.json`. 1,598 passed, 2 skipped, Fake-IP 130. No live CDN or TLS handshake. |
+| 12 | [Defer sampling and assisted repair, reject automatic mixing](docs/specs/wave-3-local-asr/12-verification-and-repair.md). Correct translation flagged, subtle and unsampled errors missed. 610 vs 5,400 s counted with identical 25,876,002-byte copies. | `controls-1797049742796415500.json`, `gap-1797049783468.json`, `caveat-123023.json`, `t12-123046-proof.json`. 1,598 passed, 2 skipped. Fake-IP 130. No real lecture inference. |
 
 ## Next Action
 
-12 optional verification and gap repair study next. Complete the integrated acceptance in 13. Human release checks and real Nano qualification remain open.
+13 integrated acceptance, final security review, bilingual guidance and branch verification. Require human evidence per the gate below. No change to the known real Nano limitation.
 
 ## Release Gate (Always Manual)
 
