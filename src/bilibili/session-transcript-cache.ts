@@ -6,14 +6,16 @@ import {
 } from "../security/operation-context.js";
 import { credentialManager, type CredentialScope } from "../utils/credentials.js";
 import type { resolvePartCid } from "./navigation.js";
-import type { SubtitleBodyItem } from "./types.js";
+import type { SubtitleBodyItem, VideoTranscriptData } from "./types.js";
 
 export type ResolvedPart = Awaited<ReturnType<typeof resolvePartCid>>;
 export type TranscriptTrack = {
   segments: SubtitleBodyItem[];
-  dataSource: "subtitle" | "ai_subtitle" | "asr";
   language?: string;
-};
+} & (
+  | { dataSource: "subtitle" | "ai_subtitle"; asr?: never }
+  | { dataSource: "asr"; asr: NonNullable<VideoTranscriptData["asr"]> }
+);
 export type TranscriptResolution =
   | { kind: "track"; track: TranscriptTrack }
   | { kind: "absent"; reason: string };
@@ -34,7 +36,12 @@ interface Waiter {
   onProgress?: AsrProgressObserver;
 }
 
+type LoadTrack = (
+  signal: AbortSignal, report: AsrProgressObserver, rekey: (key: string) => void,
+) => Promise<TranscriptResolution>;
+
 interface Flight {
+  key: string;
   controller: AbortController;
   waiters: Set<Waiter>;
   latestProgress?: AsrProgressEvent;
@@ -110,7 +117,7 @@ export class SessionTranscriptCache {
     scope: CredentialScope,
     bvid: string,
     part: ResolvedPart,
-    load: (signal: AbortSignal, report: AsrProgressObserver) => Promise<TranscriptResolution>,
+    load: LoadTrack,
     signal?: AbortSignal,
     onProgress?: AsrProgressObserver,
   ): Promise<TranscriptResolution> {
@@ -128,8 +135,8 @@ export class SessionTranscriptCache {
       const waiter: Waiter = { settle, onProgress };
       const onAbort = () => {
         flight.waiters.delete(waiter);
-        if (flight.waiters.size === 0 && this.flights.get(key) === flight) {
-          this.flights.delete(key);
+        if (flight.waiters.size === 0 && this.flights.get(flight.key) === flight) {
+          this.flights.delete(flight.key);
           flight.controller.abort(createAbortError());
         }
         reject(createAbortError());
@@ -145,14 +152,21 @@ export class SessionTranscriptCache {
     scope: CredentialScope,
     bvid: string,
     part: ResolvedPart,
-    load: (signal: AbortSignal, report: AsrProgressObserver) => Promise<TranscriptResolution>,
+    load: LoadTrack,
   ): Flight {
-    const flight: Flight = { controller: new AbortController(), waiters: new Set() };
+    const flight: Flight = { key, controller: new AbortController(), waiters: new Set() };
     this.flights.set(key, flight);
     const { signal } = flight.controller;
+    const rekey = (next: string) => {
+      throwIfAborted(signal);
+      if (this.flights.has(next)) throw createAbortError();
+      this.flights.delete(flight.key);
+      flight.key = next;
+      this.flights.set(next, flight);
+    };
     const finish = (outcome: Outcome) => {
-      if (this.flights.get(key) !== flight) return;
-      this.flights.delete(key);
+      if (this.flights.get(flight.key) !== flight) return;
+      this.flights.delete(flight.key);
       for (const waiter of flight.waiters) waiter.settle(outcome);
       flight.waiters.clear();
     };
@@ -162,10 +176,10 @@ export class SessionTranscriptCache {
       const result = await load(signal, (event) => {
         flight.latestProgress = event;
         for (const waiter of flight.waiters) waiter.onProgress?.(event);
-      });
+      }, rekey);
       throwIfAborted(signal);
       if (credentialManager.getCredentialScope() !== scope) throw createAbortError();
-      if (result.kind === "track") this.store(key, { scope, bvid, part, track: result.track });
+      if (result.kind === "track") this.store(flight.key, { scope, bvid, part, track: result.track });
       return result;
     }).then((result) => finish({ result }), (error: unknown) => finish({ error }));
     return flight;

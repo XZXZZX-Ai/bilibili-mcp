@@ -2,6 +2,7 @@
 import { CREDENTIAL_EXPIRED_RECOVERY_EN } from "../utils/credential-guidance.js";
 import { getVideoSubtitle, getSubtitleContent, checkLoginStatus, matchPartIdentity, resolvePartCid } from "./client.js";
 import type { AsrProgressObserver } from "../asr/progress.js";
+import { providerIdentity, readAsrProvider } from "../asr/provider.js";
 import { transcribeVideoPart } from "../asr/transcription.js";
 import { extractBVId } from "../utils/bvid.js";
 import { cacheManager } from "../utils/cache.js";
@@ -10,6 +11,7 @@ import {
   sessionTranscriptCache,
   type ResolvedPart,
   type TranscriptResolution,
+  type TranscriptTrack,
 } from "./session-transcript-cache.js";
 import {
   AsrError,
@@ -395,9 +397,7 @@ export async function getVideoTranscriptData(
   const sourceUrl = buildTranscriptSourceUrl(bvid, pages, resolvedPage);
 
   const buildSegmentResult = (
-    body: SubtitleBodyItem[],
-    dataSource: "subtitle" | "ai_subtitle" | "asr",
-    language?: string,
+    { segments: body, dataSource, language, asr }: TranscriptTrack,
   ): VideoTranscriptData => {
     const filteredBody = filterSegmentsByRange(body, startSeconds, endSeconds);
 
@@ -410,6 +410,7 @@ export async function getVideoTranscriptData(
       ): VideoTranscriptData => ({
         bvid,
         data_source: dataSource,
+        ...(asr && { asr }),
         language,
         transcript,
         title,
@@ -450,6 +451,7 @@ export async function getVideoTranscriptData(
     return {
       bvid,
       data_source: dataSource,
+      ...(asr && { asr }),
       language,
       transcript: mergeSubtitleText(filteredBody, includeTimestamps),
       title,
@@ -478,15 +480,14 @@ export async function getVideoTranscriptData(
   };
 
   const key = subtitleKey(scope, bvid, cid, preferredLang, excludeAiSubtitles);
-  const asrKey = JSON.stringify([scope, bvid, cid, "asr"]);
-  const cached = (forceAsr ? undefined : sessionTranscriptCache.get(key))
-    ?? (forceAsr || fallbackToAsr ? sessionTranscriptCache.get(asrKey) : undefined);
-  if (cached) {
-    return buildSegmentResult(cached.segments, cached.dataSource, cached.language);
-  }
-
+  const recognitionKey = (identity: string) => JSON.stringify([key, "asr", identity]);
   let reason = "ASR was explicitly requested with force_asr: true";
   if (!forceAsr) {
+    if (fallbackToAsr) {
+      const cached = sessionTranscriptCache.get(key)
+        ?? sessionTranscriptCache.get(recognitionKey(providerIdentity(readAsrProvider())));
+      if (cached) return buildSegmentResult(cached);
+    }
     const resolved = await sessionTranscriptCache.resolve(
       key, scope, bvid, part,
       () => readSubtitles(bvid, part, preferredLang, excludeAiSubtitles),
@@ -494,16 +495,16 @@ export async function getVideoTranscriptData(
     );
     ensureCredentialScope(scope);
     if (resolved.kind === "track") {
-      const { segments, dataSource, language } = resolved.track;
-      return buildSegmentResult(segments, dataSource, language);
+      return buildSegmentResult(resolved.track);
     }
     reason = resolved.reason;
     if (!fallbackToAsr) return buildDescriptionFallback(reason);
   }
 
+  const provider = readAsrProvider();
   const resolved = await sessionTranscriptCache.resolve(
-    asrKey, scope, bvid, part,
-    async (sharedSignal, report) => {
+    recognitionKey(providerIdentity(provider)), scope, bvid, part,
+    async (sharedSignal, report, rekey) => {
       const durationSeconds = trustedPartDurationSeconds(cid, pages, videoData);
       if (durationSeconds === undefined || !Number.isFinite(durationSeconds) || durationSeconds <= 0) {
         throw new AsrError(
@@ -511,7 +512,11 @@ export async function getVideoTranscriptData(
           "The selected Part has no trustworthy duration metadata.",
         );
       }
-      const asr = await transcribeVideoPart({ bvid, cid, durationSeconds }, {}, sharedSignal, report);
+      const asr = await transcribeVideoPart(
+        { bvid, cid, durationSeconds },
+        { provider, onMigrated: (identity) => rekey(recognitionKey(identity)) },
+        sharedSignal, report,
+      );
       if (!asr) {
         return { kind: "absent", reason: "Bilibili returned no valid audio-only representation" };
       }
@@ -524,7 +529,7 @@ export async function getVideoTranscriptData(
   if (resolved.kind === "absent") {
     return buildDescriptionFallback(reason + "; " + resolved.reason);
   }
-  return buildSegmentResult(resolved.track.segments, resolved.track.dataSource, resolved.track.language);
+  return buildSegmentResult(resolved.track);
 }
 
 export async function getVideoInfoWithSubtitle(

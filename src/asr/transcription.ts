@@ -31,8 +31,6 @@ import {
   verifyInstalledDeviceReadiness,
 } from "./installer.js";
 import {
-  deriveAsrPaths,
-  readAsrState,
   resolveExecutionProfile,
   writeAsrState,
   type AsrPaths,
@@ -40,6 +38,7 @@ import {
   type AsrFailureCategory,
   type AsrState,
 } from "./state.js";
+import { providerIdentity, readAsrProvider, type AsrProvenance, type AsrProvider } from "./provider.js";
 import { ASR_PROGRESS_INTERVAL_MS, type AsrProgressObserver } from "./progress.js";
 
 export const MAX_ASR_AUDIO_BYTES = 128 * 1024 * 1024;
@@ -141,6 +140,8 @@ type FetchFn = (
 ) => Promise<Response>;
 
 export interface AsrTranscriptionDependencies {
+  provider?: AsrProvider;
+  onMigrated?: (identity: string) => void;
   getPlayback?: (
     bvid: string,
     cid: number,
@@ -870,7 +871,7 @@ export async function migrateLegacyAsrState(
         : { failureCategory: result.failureCategory }),
     };
     if (result.failureCategory === undefined) {
-      logger.info("Legacy ASR state migrated to the verified GPU profile.", data, { type: "asr-migration" });
+      logger.info("Legacy ASR state migrated to the verified device profile.", data, { type: "asr-migration" });
     } else {
       logger.warn("Legacy ASR state migrated to the verified CPU fallback profile.", data, { type: "asr-migration" });
     }
@@ -917,7 +918,7 @@ export async function transcribeVideoPart(
   dependencies: AsrTranscriptionDependencies = {},
   callerSignal?: AbortSignal,
   onProgress?: AsrProgressObserver,
-): Promise<AsrTranscriptionResult | null> {
+): Promise<(AsrTranscriptionResult & { asr: AsrProvenance }) | null> {
   const signal = getOperationSignal(callerSignal);
   throwIfAborted(signal);
   if (activeTranscriptions >= 1) {
@@ -929,8 +930,6 @@ export async function transcribeVideoPart(
   }
   activeTranscriptions += 1;
 
-  const getPaths = dependencies.getPaths ?? (() => deriveAsrPaths());
-  const getState = dependencies.getState ?? ((stateFile: string) => readAsrState(stateFile));
   const getPlayback = dependencies.getPlayback ??
     (
       async (bvid: string, cid: number, operationSignal?: AbortSignal) =>
@@ -977,13 +976,14 @@ export async function transcribeVideoPart(
   const migrateLegacyState = dependencies.migrateLegacyState ?? migrateLegacyAsrState;
   let tempDir: string | undefined;
   let result: AsrTranscriptionResult;
+  let asr: AsrProvenance;
 
   try {
     assertDuration(request.durationSeconds);
     throwIfAborted(signal);
-    const paths = getPaths();
-    const state = getState(paths.stateFile);
-    if (state.kind !== "ready") {
+    const provider = dependencies.provider ?? readAsrProvider(dependencies.getPaths?.(), dependencies.getState);
+    const { paths, state } = provider;
+    if (state.kind !== "ready" || !state.modelKey) {
       throw new AsrError(
         "ASR_NOT_READY",
         "Local ASR is not ready. Run `npx -y @xzxzzx/bilibili-mcp@latest setup`, then inspect `doctor --json`.",
@@ -1005,6 +1005,7 @@ export async function transcribeVideoPart(
     ) {
       executionProfile = await migrateLegacyState(paths, state, signal);
       throwIfAborted(signal);
+      dependencies.onMigrated?.(providerIdentity(provider, executionProfile));
     }
     if (executionProfile === undefined) {
       throw new AsrError(
@@ -1013,6 +1014,7 @@ export async function transcribeVideoPart(
       );
     }
 
+    asr = { provider: provider.kind, model: state.modelKey, device: executionProfile.device, timing: "speech_segment" };
     const playback = await getPlayback(request.bvid, request.cid, signal);
     throwIfAborted(signal);
     if (playback.durationSeconds !== undefined) {
@@ -1045,5 +1047,5 @@ export async function transcribeVideoPart(
     }
   }
   onProgress?.({ stage: "complete" });
-  return result;
+  return { ...result, asr };
 }

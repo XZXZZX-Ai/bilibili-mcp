@@ -28,7 +28,7 @@ Active tracker: `docs/specs/` (local Markdown per [docs/agents/issue-tracker.md]
   - Three-layer `-352`/412 anti-abuse protection (silent single-retry `buvid`/WBI refresh + existing 412 fallback; `retryable: false` dedicated `UPSTREAM_RISK_CONTROL` error on unrecovered failure; per-endpoint-family 15s→30s cap cooldown only after 2 consecutive unrecovered failures within 60s, resetting immediately on credential reload).
   - Dev-only `fast-check` property tests (bounded fast budget) covering 5 pure parsing/security boundaries: BVID/URL extraction, media URL/SSRF validation, pagination cursor tamper resistance, transcript slicing/search, and ASR NDJSON parsing/redaction.
 - [ ] **Wave 3 · Chinese-First & Open ASR Ecosystem**
-  - [Specification and ticket index](docs/specs/wave-3-local-asr/spec.md#delivery-order) registered. All 13 tickets are unstarted. Scope covers missing-subtitle fallback and explicit transcription even with subtitles. Tickets 01, 11 and 12 are evidence tasks. No new default has qualified yet.
+  - [Specification and ticket index](docs/specs/wave-3-local-asr/spec.md#delivery-order) registered. Work is in progress. See the dated evidence below. Scope covers missing-subtitle fallback and explicit transcription even with subtitles. Tickets 01, 11 and 12 are evidence tasks. No new default has qualified yet.
   - Serve beginners, CPU-only laptop users, NVIDIA users and advanced users with existing local models or inference services. Retain `faster-whisper` compatibility. Choose a balanced Chinese default per supported hardware profile. Prioritize setup without manual dependency configuration. Prefer Python-free delivery when practical and allow a managed runtime.
   - Official defaults require usable Chinese text and speech segment timing or better. Distinguish word/character alignment, speech segments, fixed windows and untimed text for imports. Report actual precision and limit navigation accordingly.
   - Compare shortlisted configurations with the existing baseline on a few permitted samples before freezing defaults. No dedicated corpus or exhaustive ranking planned. The official shortlist remains open.
@@ -61,11 +61,19 @@ Active tracker: `docs/specs/` (local Markdown per [docs/agents/issue-tracker.md]
 
 A separate CPU profile spent 2,833 of 2,976 samples idle. The fixture logged about 997 ms between the first and last miss requests, so the default admission interval dominated the observed misses. These measurements describe rapid repeated calls against the synthetic fixture on Windows and Node.js v26.12.1.
 
+## Wave 3 evidence · 2026-12-12
+
+Use [the ticket index](docs/specs/wave-3-local-asr/spec.md#delivery-order) and [design](docs/specs/wave-3-local-asr/design.md). Automated checks use a disposable home and four Vitest workers. Proof files stay under `.scratch/wave-3-20261212/`. The baseline's one 5 s paste-test timeout did not reproduce alone or with four workers. No timeout was extended.
+
+| Ticket | Verified result | Local checks |
+| --- | --- | --- |
+| 02 | Same-Part provider isolation, v1 migration with concurrent readers, device changes, process exit and cleanup. | 1,494 passed, 2 skipped. Fake-IP 128. Build, package and both stdio entries passed. 12 tools, 15,934 bytes. `t02-recheck-100742-proof.json`. |
+
 ## Next Action
 
-Wave 3 planning is complete. Implementation awaits a separate start decision. Begin with [01: qualify a Chinese laptop profile](docs/specs/wave-3-local-asr/tickets/01-qualify-chinese-default.md). Tickets 02 and 08 also have no blockers. Work sequentially. Ticket 03 requires positive qualification. The Wave 2 manual checklist remains pending before any push or release.
+01 is waiting for permission for a new weight download and sustained trials. The SenseVoice usage clarification is open. No profile has qualified. 03 requires positive evidence, 07 and 13 depend on it. Continue independently with 04, then 05, 06 and 08–12. The manual checklist remains pending.
 
 ## Release Gate (Always Manual)
 
 - Local commits on `feat/v2-polish` are authorized per verified slice.
-- `git push`, PR creation, tagging, and npm publishing require explicit user approval **after** completing the [pre-release 5-minute manual checklist](docs/agents/verify.md#4-pre-release-5-minute-manual-human-checklist-live-bilibili-boundary) (real Bilibili QR login, manual Cookie paste, and live Chinese ASR verification).
+- The Wave 3 development prompt authorizes one push to `origin/feat/v2-polish` after all tickets pass and the [manual checklist](docs/agents/verify.md#4-pre-release-5-minute-manual-human-checklist-live-bilibili-boundary) has human evidence. PRs, tags, merges and publication remain unauthorized.

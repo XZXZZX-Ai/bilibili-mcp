@@ -1,3 +1,4 @@
+import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mockGetVideoInfo = vi.fn();
@@ -7,6 +8,11 @@ const mockCheckLoginStatus = vi.fn();
 const mockResolvePartCid = vi.fn();
 const mockTranscribeVideoPart = vi.fn();
 
+const selected = vi.hoisted(() => ({ kind: "faster-whisper", model: "tiny" }));
+vi.mock("../src/asr/provider.js", async (original) => ({
+  ...await original<typeof import("../src/asr/provider.js")>(),
+  readAsrProvider: () => ({ kind: selected.kind, state: { kind: "ready", modelKey: selected.model } }),
+}));
 vi.mock("../src/asr/transcription.js", () => ({
   transcribeVideoPart: (...args: unknown[]) => mockTranscribeVideoPart(...args),
 }));
@@ -34,7 +40,11 @@ import { credentialManager } from "../src/utils/credentials.js";
 import { getOperationSignal } from "../src/security/operation-context.js";
 import { AsrError, BilibiliAPIError, NoSubtitleError } from "../src/utils/errors.js";
 
-afterEach(() => credentialManager.clearCredentials());
+afterEach(() => {
+  selected.kind = "faster-whisper";
+  selected.model = "tiny";
+  credentialManager.clearCredentials();
+});
 
 function deferred<T>() {
   let complete = (_value: T) => { throw new Error("Promise was not initialized"); };
@@ -165,6 +175,26 @@ describe("session transcript reuse", () => {
     expect((await getTranscriptWithAsr()).data_source).toBe("subtitle");
     expect((await getTranscriptWithAsr({ forceAsr: true })).data_source).toBe("asr");
     expect(mockTranscribeVideoPart).toHaveBeenCalledTimes(1);
+  });
+
+  it("partitions repeated recognition by provider and model", async () => {
+    const choice = fc.record({
+      kind: fc.constantFrom("faster-whisper", "fixture-provider"),
+      model: fc.constantFrom("tiny", "base", "small"),
+    });
+    await fc.assert(fc.asyncProperty(fc.array(choice, { minLength: 3, maxLength: 12 }), async (sequence) => {
+      sessionTranscriptCache.clear();
+      mockTranscribeVideoPart.mockClear();
+      const seen = new Set<string>();
+      for (const item of sequence) {
+        Object.assign(selected, item);
+        const content = item.kind + "/" + item.model;
+        seen.add(content);
+        mockTranscribeVideoPart.mockResolvedValue({ segments: [{ from: 0, to: 1, content }] });
+        expect((await getTranscriptWithAsr({ forceAsr: true })).transcript).toBe(content);
+      }
+      expect(mockTranscribeVideoPart).toHaveBeenCalledTimes(seen.size);
+    }), { numRuns: 20, seed: 30302 });
   });
 
   it("refreshes recency and evicts the least recently used entry at 32 Parts", async () => {
@@ -426,7 +456,7 @@ describe("getVideoTranscriptData - explicit ASR fallback", () => {
       bvid: "BV1T6PQzQErF",
       cid: 12345,
       durationSeconds: 120,
-    }, {}, expect.any(AbortSignal), expect.any(Function));
+    }, { provider: expect.objectContaining({ kind: "faster-whisper" }), onMigrated: expect.any(Function) }, expect.any(AbortSignal), expect.any(Function));
     expect(result).toMatchObject({
       data_source: "asr",
       language: "zh",
@@ -449,7 +479,7 @@ describe("getVideoTranscriptData - explicit ASR fallback", () => {
         cid: 12345,
         durationSeconds: 120,
       },
-      {},
+      { provider: expect.objectContaining({ kind: "faster-whisper" }), onMigrated: expect.any(Function) },
       expect.any(AbortSignal),
       expect.any(Function),
     );

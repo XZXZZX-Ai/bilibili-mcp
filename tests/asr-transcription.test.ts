@@ -45,6 +45,7 @@ function readyDependencies() {
     }),
     getState: () => ({
       kind: "ready" as const,
+      modelKey: "small" as const,
       executionProfile: CPU_PROFILE,
       deviceReadiness: "ready" as const,
       migrationStatus: "completed" as const,
@@ -718,7 +719,10 @@ describe("ASR orchestration", () => {
         runRuntime,
         migrateLegacyState,
       },
-    )).resolves.toEqual({ language: "zh", segments: [] });
+    )).resolves.toEqual({
+      language: "zh", segments: [],
+      asr: { provider: "faster-whisper", model: "small", device: "cuda", timing: "speech_segment" },
+    });
 
     expect(migrateLegacyState).toHaveBeenCalledOnce();
     expect(writeState).toHaveBeenCalledWith(path.join("managed-root", "state.json"), "small", {
@@ -764,6 +768,7 @@ describe("ASR orchestration", () => {
         ...readyDependencies(),
         getState: () => ({
           kind: "ready",
+          modelKey: "small",
           executionProfile: { device: "cpu", computeType: "float16" },
           deviceReadiness: "ready",
           migrationStatus: "completed",
@@ -785,6 +790,7 @@ describe("ASR orchestration", () => {
         ...readyDependencies(),
         getState: () => ({
           kind: "ready",
+          modelKey: "small",
           executionProfile: CPU_PROFILE,
           deviceReadiness: "migration_pending",
           migrationStatus: "pending",
@@ -805,6 +811,7 @@ describe("ASR orchestration", () => {
         ...readyDependencies(),
         getState: () => ({
           kind: "ready",
+          modelKey: "small",
           executionProfile: CUDA_PROFILE,
           deviceReadiness: "ready",
           migrationStatus: "completed",

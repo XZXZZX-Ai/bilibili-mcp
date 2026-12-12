@@ -1,3 +1,5 @@
+import type { AsrProvenance } from "../asr/provider.js";
+
 /**
  * Bilibili API 相关类型定义
  */
@@ -181,6 +183,7 @@ export interface TranscriptMatch {
 
 // 视频转录数据类型
 export interface VideoTranscriptData {
+  asr?: AsrProvenance;
   bvid: string;
   data_source: "subtitle" | "ai_subtitle" | "description" | "asr";
   language?: string;

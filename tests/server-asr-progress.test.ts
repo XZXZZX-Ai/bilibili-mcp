@@ -2,6 +2,10 @@ import type { ProgressNotification } from "@modelcontextprotocol/sdk/types.js";
 import { afterEach, expect, it, vi } from "vitest";
 
 const { transcribe } = vi.hoisted(() => ({ transcribe: vi.fn() }));
+vi.mock("../src/asr/provider.js", async (original) => ({
+  ...await original<typeof import("../src/asr/provider.js")>(),
+  readAsrProvider: () => ({ kind: "faster-whisper", state: { kind: "ready", modelKey: "tiny" } }),
+}));
 vi.mock("../src/asr/transcription.js", () => ({ transcribeVideoPart: transcribe }));
 vi.mock("../src/bilibili/client.js", () => ({
   resolvePartCid: async () => ({
