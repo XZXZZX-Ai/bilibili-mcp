@@ -17,6 +17,7 @@ import {
   downloadModel,
   createVenv,
   installRuntime,
+  installImportRuntime,
   validateModelInstallTree,
   verifyInstalledDeviceReadiness,
   type PythonCommand,
@@ -1948,8 +1949,10 @@ describe("runAsrInstallation", () => {
     const outputs = [
       "Python 3.12.0\n", "", "", "VERIFIED\n",
     ];
-    const spawnFn = vi.fn((_file: string, _args: string[]) =>
-      Promise.resolve({ code: 0, stdout: outputs[step++] ?? "", stderr: "" }));
+    const spawnFn = vi.fn(async (_file: string, args: string[]) => {
+      materializeMockVenv(args);
+      return { code: 0, stdout: outputs[step++] ?? "", stderr: "" };
+    });
     const tmpBase = path.join(os.tmpdir(), "bilibili-mcp-asr-int-" + Date.now());
     fs.mkdirSync(tmpBase, { recursive: true });
     // Create expected artifact directories so readAsrState finds them
@@ -2226,11 +2229,10 @@ describe("runAsrInstallation", () => {
     const unlockFn = vi.fn();
     let step = 0;
     const outputs = ["Python 3.12.0\n", "", "", "VERIFIED\n"];
-    const spawnFn = vi.fn(() => Promise.resolve({
-      code: 0,
-      stdout: outputs[step++] ?? "",
-      stderr: "",
-    }));
+    const spawnFn = vi.fn(async (_file: string, args: string[]) => {
+      materializeMockVenv(args);
+      return { code: 0, stdout: outputs[step++] ?? "", stderr: "" };
+    });
 
     const result = await runAsrInstallation({
       spawnFn,
@@ -2664,7 +2666,10 @@ describe("runAsrInstallation with modelKey", () => {
   it("installs tiny model when modelKey is 'tiny'", async () => {
     let step = 0;
     const outputs = ["Python 3.12.0\n", "", "", "VERIFIED\n"];
-    const spawnFn = vi.fn(() => Promise.resolve({ code: 0, stdout: outputs[step++] ?? "", stderr: "" }));
+    const spawnFn = vi.fn(async (_file: string, args: string[]) => {
+      materializeMockVenv(args);
+      return { code: 0, stdout: outputs[step++] ?? "", stderr: "" };
+    });
     const tmpBase = path.join(os.tmpdir(), "bilibili-mcp-asr-p2-tiny-" + Date.now());
     fs.mkdirSync(tmpBase, { recursive: true });
     const binDir = path.join(tmpBase, "venv", os.platform() === "win32" ? "Scripts" : "bin");
@@ -2690,7 +2695,10 @@ describe("runAsrInstallation with modelKey", () => {
   it("defaults to small when no modelKey is provided", async () => {
     let step = 0;
     const outputs = ["Python 3.12.0\n", "", "", "VERIFIED\n"];
-    const spawnFn = vi.fn(() => Promise.resolve({ code: 0, stdout: outputs[step++] ?? "", stderr: "" }));
+    const spawnFn = vi.fn(async (_file: string, args: string[]) => {
+      materializeMockVenv(args);
+      return { code: 0, stdout: outputs[step++] ?? "", stderr: "" };
+    });
     const tmpBase = path.join(os.tmpdir(), "bilibili-mcp-asr-p2-def-" + Date.now());
     fs.mkdirSync(tmpBase, { recursive: true });
     const binDir = path.join(tmpBase, "venv", os.platform() === "win32" ? "Scripts" : "bin");
@@ -3247,6 +3255,119 @@ describe("runAsrInstallation device readiness", () => {
     return root;
   }
 
+  it("provisions a runtime-only first import without model or network requests for weights", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "asr-import-"));
+    const paths = deriveAsrPaths(root);
+    const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("no network"));
+    const spawnFn = mockInstallerSpawn(async (_file, args) => {
+      materializeMockVenv(args);
+      if (!args.includes("venv") && !args.includes("pip")) throw new Error("unexpected process");
+      return { code: 0, stdout: "", stderr: "" };
+    });
+    try {
+      await installImportRuntime(paths, spawnFn);
+      expect(fs.readdirSync(root)).toEqual(["venv"]);
+      expect(fetch).not.toHaveBeenCalled();
+      await expect(installImportRuntime(paths, spawnFn)).rejects.toThrow();
+      expect(spawnFn.mock.calls.filter(([, args]) => args.includes("pip"))).toHaveLength(1);
+    } finally {
+      fetch.mockRestore();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("retains an unclaimed runtime and same-name foreign files after a successful install", async () => {
+    const root = readyInstall("tiny");
+    const paths = deriveAsrPaths(root);
+    const extra = "unowned.txt";
+    fs.writeFileSync(path.join(paths.venv, extra), "keep");
+    fs.unlinkSync(paths.stateFile);
+    const spawnFn = mockInstallerSpawn(async (_file, args) => {
+      materializeMockVenv(args);
+      return { code: 0, stdout: "VERIFIED\n", stderr: "" };
+    });
+    try {
+      expect((await runAsrInstallation({ asrBase: root, spawnFn })).success).toBe(true);
+      const backup = fs.readdirSync(root).find(name => name.startsWith(".venv-backup-"));
+      expect(backup).toBeDefined();
+      expect(fs.readFileSync(path.join(root, backup!, extra), "utf8")).toBe("keep");
+      expect((await runAsrInstallation({ asrBase: root, modelKey: "tiny", spawnFn })).success).toBe(true);
+      fs.writeFileSync(path.join(paths.model, "model.bin"), "not owned");
+      expect((await runAsrInstallation({ asrBase: root, spawnFn })).success).toBe(true);
+      const previous = fs.readdirSync(root).filter(name => name.startsWith(".models-backup-"));
+      expect(previous.map(dir => fs.readFileSync(path.join(root, dir, "model.bin"), "utf8"))).toContain("not owned");
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("repairs a missing runtime without changing a valid tiny model or downloading it", async () => {
+    const root = readyInstall("tiny");
+    const paths = deriveAsrPaths(root);
+    fs.rmSync(paths.venv, { recursive: true });
+    for (const name of fs.readdirSync(paths.model)) {
+      fs.writeFileSync(path.join(paths.model, name), modelFixtureBody("tiny", name));
+    }
+    const fetchFn = vi.fn(fetchModelFixture);
+    const spawnFn = mockInstallerSpawn(async (_file, args) => {
+      materializeMockVenv(args);
+      return { code: 0, stdout: "VERIFIED\n", stderr: "" };
+    });
+    try {
+      const state = readAsrState(paths.stateFile);
+      expect(state).toMatchObject({ kind: "incomplete", modelKey: "tiny" });
+      const result = await runAsrInstallation({ asrBase: root, spawnFn, modelKey: state.modelKey, repair: true, fetchFn });
+      expect(result.success).toBe(true);
+      expect(fetchFn).not.toHaveBeenCalled();
+      expect(readAsrState(paths.stateFile)).toMatchObject({ kind: "ready", modelKey: "tiny" });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("stages repairs even for an import-only runtime and keeps it on failure", async () => {
+    const root = readyInstall();
+    const paths = deriveAsrPaths(root);
+    fs.unlinkSync(paths.stateFile);
+    const previous = path.join(paths.venv, process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
+    fs.writeFileSync(previous, "working");
+    const spawnFn = mockInstallerSpawn(async (_file, args) => {
+      materializeMockVenv(args);
+      return { code: args.includes("pip") ? 1 : 0, stdout: "", stderr: "" };
+    });
+    try {
+      expect((await runAsrInstallation({ asrBase: root, spawnFn })).success).toBe(false);
+      expect(fs.readFileSync(previous, "utf8")).toBe("working");
+      expect(fs.readdirSync(root).filter(name => name.startsWith(".venv-"))).toEqual([]);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("repairs corrupt managed weights once and preserves unowned files on replacement", async () => {
+    const root = readyInstall();
+    const model = path.join(root, "models");
+    const userFile = path.join(model, "keep.me");
+    fs.writeFileSync(userFile, "external");
+    const spawnFn = mockInstallerSpawn(async (_file, args) => {
+      materializeMockVenv(args);
+      return { code: 0, stdout: "VERIFIED\n", stderr: "" };
+    });
+    const fetchFn = vi.fn(fetchModelFixture);
+    try {
+      const options = { asrBase: root, spawnFn, fetchFn, repair: true };
+      expect((await runAsrInstallation(options)).success).toBe(true);
+      expect(fs.readFileSync(path.join(model, "model.bin"), "utf8")).toBe(modelFixtureBody("small", "model.bin"));
+      expect(fetchFn).toHaveBeenCalledTimes(4);
+      const backup = fs.readdirSync(root).find(name => name.startsWith(".models-backup-"));
+      expect(fs.readFileSync(path.join(root, backup!, "keep.me"), "utf8")).toBe("external");
+      expect((await runAsrInstallation(options)).success).toBe(true);
+      expect(fetchFn).toHaveBeenCalledTimes(4);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("explicit CPU reruns only CPU readiness and saves cpu/int8", async () => {
     const root = readyInstall();
     const profiles: string[] = [];
@@ -3396,8 +3517,29 @@ describe("runAsrInstallation device readiness", () => {
     }
   });
 
-  it("reports success when post-publication runtime backup cleanup fails", async () => {
+  it("keeps user additions inside a previously ready managed runtime", async () => {
     const root = readyInstall();
+    fs.writeFileSync(path.join(root, "venv", "keep.me"), "external");
+    const spawnFn = mockInstallerSpawn(async (_file, args) => {
+      materializeMockVenv(args);
+      return { code: 0, stdout: "VERIFIED\n", stderr: "" };
+    });
+    try {
+      expect((await runAsrInstallation({ asrBase: root, spawnFn })).success).toBe(true);
+      const previous = fs.readdirSync(root).find(name => name.startsWith(".venv-backup-"));
+      expect(previous).toBeDefined();
+      expect(fs.readFileSync(path.join(root, previous!, "keep.me"), "utf8")).toBe("external");
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("reports success when post-publication model backup cleanup fails", async () => {
+    const root = readyInstall("tiny");
+    const directory = path.join(root, "models");
+    for (const name of fs.readdirSync(directory)) {
+      fs.writeFileSync(path.join(directory, name), modelFixtureBody("tiny", name));
+    }
     const spawnFn = mockInstallerSpawn((_file: string, args: string[]) => {
       materializeMockVenv(args);
       if (args.includes("venv") || args.includes("pip")) {
@@ -3407,7 +3549,7 @@ describe("runAsrInstallation device readiness", () => {
     });
     const originalRmSync = fs.rmSync.bind(fs);
     const rmSpy = vi.spyOn(fs, "rmSync").mockImplementation((candidate, options) => {
-      if (String(candidate).includes(".venv-backup-")) {
+      if (String(candidate).includes(".models-backup-")) {
         throw new Error("cleanup denied");
       }
       return originalRmSync(candidate, options);

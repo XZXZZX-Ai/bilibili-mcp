@@ -104,6 +104,7 @@ export interface AsrState {
 }
 
 export interface LocalAsrSummary {
+  ownership?: "imported";
   status: AsrStateKind;
   model: AsrModelKey | null;
   device: AsrExecutionProfile["device"] | null;
@@ -146,7 +147,7 @@ export function deriveAsrPaths(
   };
 }
 
-function venvPythonExe(venvPath: string): string {
+export function venvPythonExe(venvPath: string): string {
   return path.join(
     venvPath,
     process.platform === "win32" ? "Scripts" : "bin",
@@ -329,16 +330,12 @@ export function readAsrState(
     ),
   ];
 
+  const derivedKey = modelKeyForRepo(parsed.model, parsed.revision) ?? undefined;
   for (const [candidate, kind] of managedPaths) {
-    if (!existsSync(candidate)) return { kind: "incomplete" };
-    if (!isRealPath(lstatSync, candidate, kind)) return { kind: "incomplete" };
+    if (!existsSync(candidate) || !isRealPath(lstatSync, candidate, kind)) {
+      return { kind: "incomplete", modelKey: derivedKey };
+    }
   }
-
-  // Derived key (not persisted, computed from exact repository+revision match)
-  const derivedKey = modelKeyForRepo(
-    parsed.model as string,
-    parsed.revision as string,
-  );
 
   return {
     kind: "ready",
@@ -346,7 +343,7 @@ export function readAsrState(
     runtime: parsed.runtime as string,
     model: parsed.model as string,
     revision: parsed.revision as string,
-    modelKey: derivedKey ?? undefined,
+    modelKey: derivedKey,
     executionProfile,
     deviceReadiness,
     migrationStatus,

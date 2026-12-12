@@ -109,7 +109,7 @@ export function modelDownloadBudget(root: string, model: AsrModelSpec): { modelB
   return { modelBytes, cachedBytes };
 }
 
-async function matchesManifest(filename: string, file: AsrModelFile, signal?: AbortSignal): Promise<boolean> {
+export async function matchesManifest(filename: string, file: AsrModelFile, signal?: AbortSignal): Promise<boolean> {
   if (cachedFileSize(filename) !== file.size) return false;
   const hash = createHash("sha256");
   for await (const chunk of fs.createReadStream(filename, { signal })) hash.update(chunk);

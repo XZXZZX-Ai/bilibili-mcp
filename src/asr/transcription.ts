@@ -32,12 +32,14 @@ import {
 } from "./installer.js";
 import {
   resolveExecutionProfile,
+  venvPythonExe,
   writeAsrState,
   type AsrPaths,
   type AsrExecutionProfile,
   type AsrFailureCategory,
   type AsrState,
 } from "./state.js";
+import { verifyWeights } from "./selection.js";
 import { providerIdentity, readAsrProvider, type AsrProvenance, type AsrProvider } from "./provider.js";
 import { ASR_PROGRESS_INTERVAL_MS, type AsrProgressObserver } from "./progress.js";
 
@@ -171,14 +173,6 @@ export interface AsrTranscriptionDependencies {
 }
 
 let activeTranscriptions = 0;
-
-function managedPythonExecutable(venvPath: string): string {
-  return path.join(
-    venvPath,
-    process.platform === "win32" ? "Scripts" : "bin",
-    process.platform === "win32" ? "python.exe" : "python",
-  );
-}
 
 export function buildAsrRuntimeEnv(
   source: Record<string, string | undefined>,
@@ -1014,7 +1008,14 @@ export async function transcribeVideoPart(
       );
     }
 
-    asr = { provider: provider.kind, model: state.modelKey, device: executionProfile.device, timing: "speech_segment" };
+    if (provider.ownership && !await verifyWeights(paths.model, state.modelKey, signal).catch(() => false)) {
+      throwIfAborted(signal);
+      throw new AsrError("ASR_NOT_READY", "Imported weights have changed. Recheck with setup --asr.");
+    }
+    asr = {
+      provider: provider.kind, model: state.modelKey, device: executionProfile.device, timing: "speech_segment",
+      ...(provider.ownership && { ownership: provider.ownership }),
+    };
     const playback = await getPlayback(request.bvid, request.cid, signal);
     throwIfAborted(signal);
     if (playback.durationSeconds !== undefined) {
@@ -1031,7 +1032,7 @@ export async function transcribeVideoPart(
     await downloadAudio(playback.candidates, audioPath, signal);
     throwIfAborted(signal);
     result = await runRuntime(
-      managedPythonExecutable(paths.venv),
+      venvPythonExe(paths.venv),
       paths.model,
       audioPath,
       executionProfile,

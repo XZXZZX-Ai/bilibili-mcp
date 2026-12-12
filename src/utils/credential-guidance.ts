@@ -1,4 +1,5 @@
-import { buildLocalAsrSummary, type LocalAsrSummary } from "../asr/state.js";
+import type { LocalAsrSummary } from "../asr/state.js";
+import { activeAsrSummary } from "../asr/provider.js";
 import { credentialManager, type CredentialSource } from "./credentials.js";
 
 export type { CredentialSource };
@@ -105,7 +106,7 @@ export function hasSecretLikeValue(value: string): boolean {
 
 export async function buildCredentialStatus(
   checkLoginStatus: () => Promise<{ isLogin: boolean }>,
-  readLocalAsrSummary: () => LocalAsrSummary = buildLocalAsrSummary,
+  readLocalAsrSummary: () => LocalAsrSummary = activeAsrSummary,
 ): Promise<CredentialStatus> {
   const source = credentialManager.getCredentialSource();
   const configured = source !== "none";

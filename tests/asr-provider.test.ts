@@ -1,7 +1,14 @@
+import fc from "fast-check";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
+
+import { modelFixtureBody, modelFixtureManifest } from "./fixtures/asr-model.js";
+
+vi.mock("../src/asr/model-manifest.js", async () => ({
+  modelFileManifest: (await import("./fixtures/asr-model.js")).modelFixtureManifest,
+}));
 
 const { child, playback, media } = vi.hoisted(() => ({
   child: vi.fn(),
@@ -240,4 +247,192 @@ it("uses the current provider when subtitle lookup completes after a switch", as
     return { subtitle: { subtitles: [] } };
   });
   expect(await transcript({ fallback_to_asr: true })).toMatchObject({ asr: { model: "base" } });
+});
+
+function fixtureModel(dir: string, model: "tiny" | "base" | "small") {
+  fs.mkdirSync(dir, { recursive: true });
+  for (const { name } of modelFixtureManifest(model)) {
+    fs.writeFileSync(path.join(dir, name), modelFixtureBody(model, name));
+  }
+  return dir;
+}
+
+it("discovers a pinned snapshot, verifies it, switches without downloading, then unlinks only", async () => {
+  const { deriveAsrPaths, writeAsrState, resolveModelSpec } = await import("../src/asr/state.js");
+  const { discoverModels, importModel, unlinkProvider } = await import("../src/asr/management.js");
+  const { buildDoctorStatus } = await import("../src/cli.js");
+  const { verifyInstalledDeviceReadiness } = await import("../src/asr/installer.js");
+  const paths = deriveAsrPaths();
+  writeAsrState(paths.stateFile, "tiny");
+  const directory = fixtureModel(path.join(home, ".cache", "huggingface", "hub",
+    "models--Systran--faster-whisper-base", "snapshots", resolveModelSpec("base").revision), "base");
+  const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("no downloads"));
+  try {
+    expect(await discoverModels()).toEqual([{ model: "base", directory }]);
+    expect(verifyInstalledDeviceReadiness).not.toHaveBeenCalled();
+    await importModel(directory, "cpu");
+    expect(verifyInstalledDeviceReadiness).toHaveBeenCalledOnce();
+    expect(buildDoctorStatus().asr).toMatchObject({ ownership: "imported", status: "ready", model: "base" });
+    expect((await transcript({ force_asr: true })).asr).toMatchObject({ model: "base", ownership: "imported" });
+    expect(child.mock.calls[0][1][3]).toBe(directory);
+    expect(fetch).not.toHaveBeenCalled();
+    unlinkProvider();
+    expect((await transcript({ force_asr: true })).asr.model).toBe("tiny");
+    for (const { name } of modelFixtureManifest("base")) {
+      expect(fs.readFileSync(path.join(directory, name), "utf8")).toBe(modelFixtureBody("base", name));
+    }
+  } finally {
+    fetch.mockRestore();
+  }
+});
+
+it("keeps the last usable selection on corrupt files, link escapes and a failed probe", async () => {
+  const { importModel, unlinkProvider } = await import("../src/asr/management.js");
+  const { verifyInstalledDeviceReadiness } = await import("../src/asr/installer.js");
+  const { buildDoctorStatus } = await import("../src/cli.js");
+  const good = fixtureModel(path.join(home, "good"), "base");
+  await importModel(good, "cpu");
+  const bad = fixtureModel(path.join(home, "bad"), "tiny");
+  const bin = path.join(bad, "model.bin");
+  fs.writeFileSync(bin, "x".repeat(fs.statSync(bin).size));
+  await expect(importModel(bad, "cpu")).rejects.toThrow();
+  fs.renameSync(bin, path.join(bad, "model.pt"));
+  await expect(importModel(bad, "cpu")).rejects.toThrow();
+  const link = path.join(home, "alias");
+  fs.symlinkSync(good, link, "junction");
+  await expect(importModel(link, "cpu")).rejects.toThrow();
+  expect(verifyInstalledDeviceReadiness).toHaveBeenCalledOnce();
+  vi.mocked(verifyInstalledDeviceReadiness).mockRejectedValueOnce(new Error("probe failed"));
+  await expect(importModel(fixtureModel(path.join(home, "other"), "tiny"), "cpu")).rejects.toThrow();
+  expect(buildDoctorStatus().asr).toMatchObject({ model: "base", ownership: "imported" });
+  unlinkProvider();
+  expect(fs.readFileSync(path.join(good, "model.bin"), "utf8")).toBe(modelFixtureBody("base", "model.bin"));
+});
+
+it("removes only confirmed, verified managed weights and refuses shared paths or links", async () => {
+  const { deriveAsrPaths, writeAsrState } = await import("../src/asr/state.js");
+  const { removeManagedModel } = await import("../src/asr/management.js");
+  const paths = deriveAsrPaths();
+  const model = fixtureModel(paths.model, "tiny");
+  writeAsrState(paths.stateFile, "tiny");
+  const bin = path.join(model, "model.bin");
+  const shared = path.join(home, "shared.bin");
+  fs.linkSync(bin, shared);
+  await expect(removeManagedModel("tiny")).rejects.toThrow();
+  expect(fs.existsSync(bin)).toBe(true);
+  fs.unlinkSync(bin);
+  fs.copyFileSync(shared, bin);
+  await expect(removeManagedModel("base")).rejects.toThrow();
+  fs.renameSync(model, model + "-original");
+  fs.symlinkSync(model + "-original", model, "junction");
+  await expect(removeManagedModel("tiny")).rejects.toThrow();
+  fs.unlinkSync(model);
+  fs.renameSync(model + "-original", model);
+  fs.writeFileSync(path.join(model, "unowned"), "private");
+  await removeManagedModel("tiny");
+  expect(fs.readdirSync(model)).toEqual(["unowned"]);
+  expect(fs.readFileSync(shared, "utf8")).toBe(modelFixtureBody("tiny", "model.bin"));
+  expect(fs.existsSync(paths.venv)).toBe(true);
+  fixtureModel(paths.model, "tiny");
+});
+
+it("installs just the runtime after consent for the first import and leaves prior files on failure", async () => {
+  const { importModel, unlinkProvider } = await import("../src/asr/management.js");
+  const { deriveAsrPaths } = await import("../src/asr/state.js");
+  const installer = await import("../src/asr/installer.js");
+  const paths = deriveAsrPaths();
+  const moved = paths.venv + "-test";
+  fs.renameSync(paths.venv, moved);
+  const dir = fixtureModel(path.join(home, "first"), "tiny");
+  const install = vi.spyOn(installer, "installImportRuntime").mockImplementation(async () => {
+    fs.renameSync(moved, paths.venv);
+  });
+  try {
+    await expect(importModel(dir, "cpu")).rejects.toThrow();
+    expect(install).not.toHaveBeenCalled();
+    await importModel(dir, "cpu", true);
+    expect(install).toHaveBeenCalledOnce();
+    expect((await transcript({ force_asr: true })).asr.ownership).toBe("imported");
+  } finally {
+    install.mockRestore();
+    if (fs.existsSync(moved)) fs.renameSync(moved, paths.venv);
+    unlinkProvider();
+  }
+});
+
+it("manages import, diagnostics, test and return to managed from setup --asr", async () => {
+  const { setupCredentials } = await import("../src/cli.js");
+  const { deriveAsrPaths, writeAsrState } = await import("../src/asr/state.js");
+  const paths = deriveAsrPaths();
+  fixtureModel(paths.model, "small");
+  writeAsrState(paths.stateFile, "small");
+  const directory = fixtureModel(path.join(home, "menu-model"), "base");
+  const install = vi.fn(async () => ({ success: true }));
+  const tty = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+  Object.defineProperty(process.stdin, "isTTY", { configurable: true, value: true });
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  try {
+    const run = async (...values: string[]) => {
+      const ask = vi.fn(async () => {
+        if (!values.length) throw new Error("unexpected setup question");
+        return values.shift() ?? "";
+      });
+      await setupCredentials(undefined, install, ask, { asr: true, asrDevice: "cpu" });
+      expect(values).toHaveLength(0);
+    };
+    await run("m", "import", directory);
+    await run("m", "doctor");
+    await run("m", "test");
+    expect((await transcript({ force_asr: true })).asr.model).toBe("base");
+    await run("m", "managed");
+    expect((await transcript({ force_asr: true })).asr.model).toBe("small");
+    expect(install).not.toHaveBeenCalled();
+    await run("m", "repair", "n");
+    expect(install).not.toHaveBeenCalled();
+    await run("m", "repair", "y");
+    expect(install).toHaveBeenCalledWith("small", "cpu", true);
+    expect(log.mock.calls.flat().join(" ")).toContain("解除关联");
+    expect(log.mock.calls.flat().join(" ")).not.toContain(directory);
+  } finally {
+    if (tty) Object.defineProperty(process.stdin, "isTTY", tty);
+    else Reflect.deleteProperty(process.stdin, "isTTY");
+    log.mockRestore();
+  }
+});
+
+it("rejects directory escapes and invalid local associations without running discovered code", async () => {
+  const { readSelection, localPath } = await import("../src/asr/selection.js");
+  const { deriveAsrPaths } = await import("../src/asr/state.js");
+  const { discoverModels } = await import("../src/asr/management.js");
+  const paths = deriveAsrPaths();
+  const file = paths.root + ".local.json";
+  const model = fixtureModel(path.join(home, "scan"), "base");
+  fs.writeFileSync(path.join(model, "preprocessor_config.json"), "{}");
+  expect(await discoverModels(model)).toEqual([]);
+  expect(child).not.toHaveBeenCalled();
+  try {
+    fc.assert(fc.property(fc.string({ maxLength: 40 }), (name) => {
+      for (const directory of ["//share/" + name, home + "/../" + name, home + "/\0" + name]) {
+        expect(localPath(directory)).toBe(false);
+        fs.writeFileSync(file, JSON.stringify({ kind: "import", model: "base", device: "cpu", directory }));
+        expect(readSelection(paths)?.kind).toBe("invalid");
+      }
+    }), { numRuns: 15 });
+  } finally {
+    fs.rmSync(file, { force: true });
+  }
+});
+
+it("rejects same-size imported weight changes before playback", async () => {
+  const { importModel, unlinkProvider } = await import("../src/asr/management.js");
+  const dir = fixtureModel(path.join(home, "changed"), "base");
+  await importModel(dir, "cpu");
+  try {
+    const file = path.join(dir, "model.bin");
+    fs.writeFileSync(file, "x".repeat(fs.statSync(file).size));
+    expect(await transcript({ force_asr: true })).toMatchObject({ error: true, code: "ASR_NOT_READY" });
+    expect(playback).not.toHaveBeenCalled();
+  } finally {
+    unlinkProvider();
+  }
 });

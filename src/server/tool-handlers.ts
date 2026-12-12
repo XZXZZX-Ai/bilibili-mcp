@@ -1,5 +1,5 @@
 import type { AsrProgressObserver } from "../asr/progress.js";
-import { buildLocalAsrSummary } from "../asr/state.js";
+import { activeAsrSummary } from "../asr/provider.js";
 import { getVideoChaptersData } from "../bilibili/chapters.js";
 import { getVideoCommentsData } from "../bilibili/comments.js";
 import { getBilibiliCreatorContent } from "../bilibili/creator-content.js";
@@ -209,7 +209,7 @@ export async function handleToolCall(
         );
       } catch (error) {
         if (error instanceof NoSubtitleError) {
-          const asr = buildLocalAsrSummary();
+          const asr = activeAsrSummary();
           return toErrorTextContent(
             buildStructuredErrorPayload(error, {
               credentialsConfigured: credentialManager.getCredentialSource() !== "none",

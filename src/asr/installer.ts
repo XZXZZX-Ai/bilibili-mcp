@@ -10,6 +10,7 @@ import {
   nearestSafeDirectory,
   parseNoProxySubnets,
 } from "./model-download.js";
+import { regularFile, verifyWeights } from "./selection.js";
 import { modelFileManifest } from "./model-manifest.js";
 import {
   ASR_CUDA_EXECUTION_PROFILE,
@@ -53,7 +54,7 @@ const VENV_RUNTIME_BUDGET_BYTES = 512 * 1024 * 1024;
 const PYTHON_PREFLIGHT_TIMEOUT_MS = 5_000;
 const INSTALL_OWNER = /^\.setup-owner-([1-9]\d{0,9})$/;
 
-function acquireAsrInstallLock(root: string): () => void {
+export function acquireAsrInstallLock(root: string): () => void {
   if (nearestSafeDirectory(root) === null) throw new Error("ASR installation path is unsafe");
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
   const busy = "另一个 ASR 安装正在使用此目录，请等它结束后重试。";
@@ -770,6 +771,8 @@ interface AsrPreflightOptions {
   asrBase?: string;
   modelKey?: AsrModelKey;
   pythonOverride?: string;
+  runtimeOnly?: boolean;
+  repair?: boolean;
   fsLstatSync?: typeof fs.lstatSync;
   spawnFn?: typeof execFile;
   signal?: AbortSignal;
@@ -814,11 +817,12 @@ export async function runAsrPreflight(options: AsrPreflightOptions = {}): Promis
   }
   const existingState = readAsrState(paths.stateFile);
   const hasReadyInstallation = existingState.kind === "ready";
-  const sameModel = hasReadyInstallation && existingState.model === modelSpec.repository &&
-    existingState.revision === modelSpec.revision;
-  const modelBudgetBytes = sameModel ? 0 : modelInstallBudgetBytes(modelSpec);
+  const reusable = existingState.modelKey === modelSpec.key && (options.repair
+    ? await verifyWeights(paths.model, modelSpec.key, options.signal).catch(() => false)
+    : hasReadyInstallation);
+  const modelBudgetBytes = reusable || options.runtimeOnly ? 0 : modelInstallBudgetBytes(modelSpec);
   let requiredBytes = VENV_RUNTIME_BUDGET_BYTES + modelBudgetBytes;
-  if (!sameModel) {
+  if (modelBudgetBytes > 0) {
     try {
       const { modelBytes, cachedBytes } = modelDownloadBudget(paths.root, modelSpec);
       requiredBytes += modelBytes - cachedBytes;
@@ -875,6 +879,29 @@ export async function runAsrPreflight(options: AsrPreflightOptions = {}): Promis
     };
   }
   return { ok: true, python, modelSpec, hasReadyInstallation, modelBudgetBytes, requiredBytes, availableBytes };
+}
+
+export async function installImportRuntime(paths: AsrPaths, spawnFn: typeof execFile = execFile) {
+  const check = await runAsrPreflight({ asrBase: paths.root, runtimeOnly: true, spawnFn });
+  if (!check.ok) throw new Error(check.reason);
+  const release = acquireAsrInstallLock(paths.root);
+  let staging: string | undefined;
+  try {
+    if (fs.lstatSync(paths.venv, { throwIfNoEntry: false })) {
+      throw new Error("已有运行目录，请先诊断或修复。");
+    }
+    staging = prepareRuntimeStaging(paths);
+    const python = await createVenv(check.python, staging, spawnFn);
+    await installRuntime(python, spawnFn);
+    fs.renameSync(staging, paths.venv);
+    staging = undefined;
+  } finally {
+    try {
+      if (staging) cleanupRuntimeStaging(paths, staging);
+    } finally {
+      release();
+    }
+  }
 }
 
 interface AsrInstallationOptions extends AsrPreflightOptions {
@@ -957,11 +984,16 @@ export async function runAsrInstallation(options: AsrInstallationOptions = {}): 
     releaseInstallLock = acquireAsrInstallLock(asrPaths.root);
     const current = readAsrState(asrPaths.stateFile);
     const ready = current.kind === "ready";
-    const reusesModel = ready && current.model === modelSpec.repository && current.revision === modelSpec.revision;
-    if (ready !== hasReadyInstallation || reusesModel !== (modelBudgetBytes === 0)) {
+    const reusable = current.modelKey === modelSpec.key && (options.repair
+      ? await verifyWeights(asrPaths.model, modelSpec.key, options.signal)
+      : ready);
+    if (ready !== hasReadyInstallation || reusable !== (modelBudgetBytes === 0)) {
       throw new Error("ASR 安装状态在预检期间发生变化，请重新运行 setup --asr。");
     }
-    if (hasReadyInstallation) {
+    const existingVenv = fs.lstatSync(asrPaths.venv, { throwIfNoEntry: false });
+    if (existingVenv) {
+      if (!existingVenv.isDirectory() || existingVenv.isSymbolicLink()) throw new Error("Unsafe ASR runtime");
+      logStage("重建后将保留旧环境和其中的用户文件（安装目录的 .venv-backup-*），需要额外磁盘空间。");
       venvStaging = prepareRuntimeStaging(asrPaths);
     }
     const venvPython = await withHeartbeat("正在创建虚拟环境...", () =>
@@ -1009,7 +1041,9 @@ export async function runAsrInstallation(options: AsrInstallationOptions = {}): 
       );
       fs.renameSync(asrPaths.stateFile, candidateStateBackup);
       stateBackup = candidateStateBackup;
+    }
 
+    if (venvStaging) {
       const venvStat = fs.lstatSync(asrPaths.venv);
       if (!venvStat.isDirectory() || venvStat.isSymbolicLink()) {
         throw new Error("Existing ASR runtime path is unsafe");
@@ -1017,7 +1051,7 @@ export async function runAsrInstallation(options: AsrInstallationOptions = {}): 
       const candidateVenvBackup = path.join(asrPaths.root, `.venv-backup-${randomUUID()}`);
       fs.renameSync(asrPaths.venv, candidateVenvBackup);
       venvBackup = candidateVenvBackup;
-      fs.renameSync(venvStaging!, asrPaths.venv);
+      fs.renameSync(venvStaging, asrPaths.venv);
       venvStaging = undefined;
     }
 
@@ -1052,13 +1086,17 @@ export async function runAsrInstallation(options: AsrInstallationOptions = {}): 
     // Publication is complete. Backup deletion is best-effort and cannot turn
     // an already-active verified Profile into a reported failure.
     if (modelBackup !== undefined) {
-      try { fs.rmSync(modelBackup, { recursive: true, force: true }); } catch { /* best-effort */ }
+      try {
+        const old = modelBackup;
+        const owned = current.modelKey && await verifyWeights(old, current.modelKey) &&
+          fs.readdirSync(old).length === modelFileManifest(current.modelKey).length &&
+          modelFileManifest(current.modelKey).every(({ name }) => regularFile(path.join(old, name))?.nlink === 1);
+        if (owned) fs.rmSync(old, { recursive: true, force: true });
+        else logStage("无法确认旧模型完整归属，已在安装目录保留 .models-backup-*。");
+      } catch {}
       modelBackup = undefined;
     }
-    if (venvBackup !== undefined) {
-      try { fs.rmSync(venvBackup, { recursive: true, force: true }); } catch { /* best-effort */ }
-      venvBackup = undefined;
-    }
+    venvBackup = undefined;
     if (stateBackup !== undefined) {
       try { unlinkSyncFn(stateBackup); } catch { /* best-effort */ }
       stateBackup = undefined;

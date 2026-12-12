@@ -27,7 +27,6 @@ import { buildPackageUpdateInfo } from "./utils/update-check.js";
 import { BoundedStdioServerTransport } from "./server/bounded-stdio-transport.js";
 
 import {
-  buildLocalAsrSummary,
   readAsrState,
   deriveAsrPaths,
   resolveDevicePreference,
@@ -40,6 +39,9 @@ import {
   type AsrModelKey,
   type AsrModelSpec,
 } from "./asr/state.js";
+import { manageAsr } from "./cli-asr.js";
+import { unlinkProvider } from "./asr/management.js";
+import { activeAsrSummary, readAsrProvider } from "./asr/provider.js";
 import { runAsrInstallation, runAsrPreflight, type InstallResult } from "./asr/installer.js";
 
 const ASR_MODEL_TIER_DESCRIPTIONS: Record<AsrModelKey, string> = {
@@ -384,7 +386,7 @@ export function buildDoctorStatus(
       loadable,
       shadowed_sources: shadowedSources,
     },
-    asr: buildLocalAsrSummary(readAsrStateFn, asrPaths),
+    asr: activeAsrSummary(readAsrStateFn, asrPaths),
     status: isReady ? "locally_ready" : "needs_credentials",
     next_steps: isReady
       ? []
@@ -563,7 +565,7 @@ export async function setupAuthentication(
 
 export async function setupCredentials(
   configure?: () => Promise<boolean | void>,
-  runAsr: (modelKey: AsrModelKey, devicePreference: AsrDevicePreference) => Promise<AsrSetupResult> = async () => ({ success: false, error: "installer not injected" }),
+  runAsr: (modelKey: AsrModelKey, devicePreference: AsrDevicePreference, repair?: boolean) => Promise<AsrSetupResult> = async () => ({ success: false, error: "installer not injected" }),
   askMenu: (question: string) => Promise<string> = askVisible,
   options: SetupCredentialsOptions = {},
 ) {
@@ -639,7 +641,7 @@ export async function setupCredentials(
   }
 
   // Read local readiness without installing or probing devices again.
-  const asrState = readAsrState(deriveAsrPaths().stateFile);
+  const { state: asrState } = readAsrProvider();
   const profile = asrState.executionProfile && resolveExecutionProfile(
     asrState.executionProfile.device, asrState.executionProfile.computeType,
   );
@@ -679,9 +681,25 @@ export async function setupCredentials(
     );
   }
 
+  console.log("  m. 管理模型、导入或测试 · q. 退出");
+  let repair = false;
   let modelKey: AsrModelKey | null = null;
   while (modelKey === null) {
     const choice = await askMenu("> ");
+    if (choice.trim().toLowerCase() === "q") return;
+    if (choice.trim().toLowerCase() === "m") {
+      try {
+        const requested = await manageAsr(askMenu, devicePreference);
+        if (!requested) return;
+        modelKey = requested;
+        repair = true;
+        break;
+      } catch {
+        console.error("操作未完成。请检查目录、模型格式和设备，再运行 setup --asr 管理或修复。");
+        process.exitCode = 1;
+        return;
+      }
+    }
     modelKey = parseModelChoice(choice);
     if (modelKey === null) {
       console.log(`无效选择，请输入 1/2/3 或 tiny/base/small，或直接按 Enter 选择 small。`);
@@ -690,7 +708,7 @@ export async function setupCredentials(
 
   const spec = resolveModelSpec(modelKey);
   console.log(`已选择：${spec.key}（约 ${spec.approximateMB} MB）`);
-  const result = await runAsr(modelKey, devicePreference);
+  const result = repair ? await runAsr(modelKey, devicePreference, true) : await runAsr(modelKey, devicePreference);
 
   if (!reportAsrSetupResult(result, devicePreference)) {
     process.exitCode = 1;
@@ -701,6 +719,7 @@ async function runAsrSetup(
   modelKey: AsrModelKey,
   devicePreference: AsrDevicePreference,
   interactive: boolean,
+  repair = false,
 ): Promise<AsrSetupResult> {
   const controller = new AbortController();
   const cancel = () => controller.abort();
@@ -710,10 +729,12 @@ async function runAsrSetup(
       const preflight = await runAsrPreflight({ modelKey, signal: controller.signal });
       if (!preflight.ok) return { success: false, error: `${preflight.reason} ${preflight.suggestion}` };
     }
-    return await runAsrInstallation({
-      modelKey, devicePreference, signal: controller.signal,
+    const result = await runAsrInstallation({
+      modelKey, devicePreference, repair, signal: controller.signal,
       onStage: (stage) => console.log(`  ${stage}`),
     });
+    if (result.success) unlinkProvider();
+    return result;
   } finally {
     process.removeListener("SIGINT", cancel);
   }
@@ -783,7 +804,7 @@ export function createCli() {
       }
       await setupCredentials(
         undefined,
-        (modelKey, devicePreference) => runAsrSetup(modelKey, devicePreference, !options.nonInteractive),
+        (modelKey, devicePreference, repair) => runAsrSetup(modelKey, devicePreference, !options.nonInteractive, repair),
         askVisible,
         options,
       );
