@@ -88,3 +88,28 @@ Audio goes through PyAV into at most 30 s of samples per window.
 A window is coarse evidence. Declare its source and width, reject
 precise navigation before playback and on cache hits, and recommend
 a speech-timed provider for those requests.
+
+## Trusted loopback service
+
+Use the [transcriptions request shape](https://developers.openai.com/api/reference/resources/audio/subresources/transcriptions/methods/create)
+with a fixed route and local model label. Allow only HTTP with an
+explicit port on 127.0.0.1 or [::1]. Treat localhost as the literal
+IPv4 loopback address. Never resolve DNS or share the global proxy
+agent. Use a dedicated [Node HTTP agent](https://nodejs.org/api/http.html#class-httpagent)
+with no proxy settings. Reject all redirects. This protects the first
+hop. Setup requires confirmation that the service itself stays local.
+
+The association holds a validated address, model, response preference
+and an opt-in for a single dedicated environment variable. Never store
+its value. Readiness checks configuration without IO to the service.
+Explicit setup/test uses a generated silent WAV before committing a
+change. A real request streams only audio with a generic filename,
+the model, response format and optional service bearer token. The
+overall timer, AbortSignal and byte limits cover upload and response.
+Errors never relay response bodies. Include configuration and key
+identity only in a one-way cache digest.
+
+Validate timestamps in order within the Part. Preserve text-only
+results as text with zero segments and no precise navigation. Refuse
+partial requests before upload when the adapter cannot crop. Do not
+retry with wider permissions, a different service or another model.

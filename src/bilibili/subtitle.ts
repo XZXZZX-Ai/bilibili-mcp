@@ -400,9 +400,9 @@ export async function getVideoTranscriptData(
     if (wantsTimedOutput || wantsSearch) throw new AsrError("ASR_TIMING_UNSUPPORTED", "Speech timing required.");
   };
   const buildSegmentResult = (
-    { segments: body, dataSource, language, asr }: TranscriptTrack,
+    { segments: body, dataSource, language, asr, text }: TranscriptTrack,
   ): VideoTranscriptData => {
-    if (asr?.timing === "fixed_window") requireSpeechTiming();
+    if (asr?.timing === "fixed_window" || asr?.timing === "untimed") requireSpeechTiming();
     const filteredBody = filterSegmentsByRange(body, startSeconds, endSeconds);
 
     if (searchOptions) {
@@ -457,7 +457,7 @@ export async function getVideoTranscriptData(
       data_source: dataSource,
       ...(asr && { asr }),
       language,
-      transcript: mergeSubtitleText(filteredBody, includeTimestamps),
+      transcript: text ?? mergeSubtitleText(filteredBody, includeTimestamps),
       title,
       source_url: sourceUrl,
       page: resolvedPage,
@@ -506,9 +506,15 @@ export async function getVideoTranscriptData(
   }
 
   const provider = readAsrProvider();
-  if (provider.kind === "funasr") requireSpeechTiming();
+  const asrKey = recognitionKey(providerIdentity(provider));
+  const full = sessionTranscriptCache.get(asrKey);
+  if (full) return buildSegmentResult(full);
+  if (provider.kind === "funasr" ||
+      (provider.kind === "service" && (provider.format === "json" || startSeconds !== undefined || endSeconds !== undefined))) {
+    requireSpeechTiming();
+  }
   const resolved = await sessionTranscriptCache.resolve(
-    recognitionKey(providerIdentity(provider)), scope, bvid, part,
+    asrKey, scope, bvid, part,
     async (sharedSignal, report, rekey) => {
       const durationSeconds = trustedPartDurationSeconds(cid, pages, videoData);
       if (durationSeconds === undefined || !Number.isFinite(durationSeconds) || durationSeconds <= 0) {

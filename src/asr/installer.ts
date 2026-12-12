@@ -503,20 +503,7 @@ export async function downloadModel(
   }
 }
 
-export async function verifyModel(
-  venvPython: PythonCommand,
-  modelPath: string,
-  executionProfile: AsrExecutionProfile = ASR_CPU_EXECUTION_PROFILE,
-  spawnFn: typeof execFile = execFile,
-): Promise<void> {
-  const profile = resolveExecutionProfile(
-    executionProfile.device,
-    executionProfile.computeType,
-  );
-  if (profile === undefined) {
-    throw new AsrReadinessError("model_probe_failed");
-  }
-  const probePath = path.join(os.tmpdir(), `.bilibili-mcp-asr-probe-${randomUUID()}.wav`);
+export function probeAudio() {
   const sampleRate = 16_000;
   const sampleCount = sampleRate;
   const wav = Buffer.alloc(44 + sampleCount * 2);
@@ -532,6 +519,24 @@ export async function verifyModel(
   wav.writeUInt16LE(16, 34);
   wav.write("data", 36, "ascii");
   wav.writeUInt32LE(sampleCount * 2, 40);
+  return wav;
+}
+
+export async function verifyModel(
+  venvPython: PythonCommand,
+  modelPath: string,
+  executionProfile: AsrExecutionProfile = ASR_CPU_EXECUTION_PROFILE,
+  spawnFn: typeof execFile = execFile,
+): Promise<void> {
+  const profile = resolveExecutionProfile(
+    executionProfile.device,
+    executionProfile.computeType,
+  );
+  if (profile === undefined) {
+    throw new AsrReadinessError("model_probe_failed");
+  }
+  const probePath = path.join(os.tmpdir(), `.bilibili-mcp-asr-probe-${randomUUID()}.wav`);
+  const wav = probeAudio();
   const script = [
     "import ctypes, importlib.metadata, re, sys",
     "def fail(category, code):",

@@ -1,0 +1,7 @@
+export const MAX_ASR_AUDIO_BYTES = 128 * 1024 * 1024;
+export const MAX_ASR_REDIRECTS = 3;
+export const ASR_DOWNLOAD_TIMEOUT_MS = 120_000;
+export const ASR_TRANSCRIPTION_TIMEOUT_MS = 30 * 60 * 1_000;
+export const MAX_ASR_STDOUT_BYTES = 2 * 1024 * 1024;
+export const MAX_ASR_SEGMENTS = 10_000;
+export const MAX_ASR_TRANSCRIPT_CHARS = 500_000;

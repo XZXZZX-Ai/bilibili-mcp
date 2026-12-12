@@ -70,10 +70,11 @@ Use [the ticket index](docs/specs/wave-3-local-asr/spec.md#delivery-order) and [
 | 02 | Same-Part provider isolation, v1 migration with concurrent readers, device changes, process exit and cleanup. | 1,494 passed, 2 skipped. Fake-IP 128. Build, package and both stdio entries passed. 12 tools, 15,934 bytes. `t02-recheck-100742-proof.json`. |
 | 04 | Management, verified imports and switches, repair rollback and asset protection. Real small snapshot verified in its physical directory, zero fetches. | 1,507 passed, 2 skipped. Fake-IP 128. Build, package, 12 tools on both entries, 15,934 bytes. `t04c-102959-proof.json`. |
 | 05 | Explicit trust, pinned Nano originals, fixed windows, no exact navigation. Real interpreter with offline package doubles. Local 10-file set matched the upstream snapshot. | 1,512 passed, 2 skipped. Fake-IP 128. Both entry points 15,934 bytes. `t05b-103854-proof.json`. |
+| 06 | Explicit local-only service setup, loopback HTTP doubles for IPv4/IPv6 and pinned localhost, streamed multipart, redirect rejection, redaction, cache partition and untimed text. | 1,518 passed, 2 skipped. Fake-IP 128. Both entries 15,934 bytes. `t06b-104637-proof.json`. |
 
 ## Next Action
 
-01 has approval for isolated trials. Run the bounded Nano check after the serial Whisper comparison before final compatibility claims. 03 still needs positive evidence. Continue with 06 and 08–12. No remote delivery until final manual checks.
+01 has 25 matched short trials. Finish long input and warm controls, then validate the existing Nano environment within limits. 03 requires positive qualification. Continue with 08 while measuring. Manual pre-push checklist remains open.
 
 ## Release Gate (Always Manual)
 

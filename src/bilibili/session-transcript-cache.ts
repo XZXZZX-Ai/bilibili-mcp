@@ -12,6 +12,7 @@ export type ResolvedPart = Awaited<ReturnType<typeof resolvePartCid>>;
 export type TranscriptTrack = {
   segments: SubtitleBodyItem[];
   language?: string;
+  text?: string;
 } & (
   | { dataSource: "subtitle" | "ai_subtitle"; asr?: never }
   | { dataSource: "asr"; asr: NonNullable<VideoTranscriptData["asr"]> }
@@ -100,7 +101,7 @@ export class SessionTranscriptCache {
     entry: Omit<Entry, "bytes" | "expiresAt">,
   ): void {
     const bytes = Buffer.byteLength(JSON.stringify([key, entry]));
-    if (bytes > MAX_BYTES || entry.track.segments.length === 0) return;
+    if (bytes > MAX_BYTES || (entry.track.segments.length === 0 && !entry.track.text)) return;
     this.pruneExpired();
     const previous = this.entries.get(key);
     if (previous) this.delete(key, previous);

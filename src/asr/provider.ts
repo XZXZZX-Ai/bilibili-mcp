@@ -6,7 +6,9 @@ import {
 } from "./state.js";
 import { hasLayout, hasNanoLayout, hasRuntime, readSelection, type ImportedModel, type NanoEnvironment } from "./selection.js";
 
-export type AsrProvider = WhisperProvider | NanoEnvironment;
+import { serviceKey, type LocalService } from "./service-config.js";
+
+export type AsrProvider = WhisperProvider | NanoEnvironment | LocalService;
 
 export interface WhisperProvider {
   kind: "faster-whisper";
@@ -16,6 +18,11 @@ export interface WhisperProvider {
 }
 
 export type AsrProvenance = {
+  provider: "local_service";
+  ownership: "user";
+  model: string;
+  timing: "speech_segment" | "untimed";
+} | {
   provider: "funasr";
   ownership: "user";
   model: "Fun-ASR-Nano-2512";
@@ -50,7 +57,7 @@ export function readAsrProvider(
 ): AsrProvider {
   const selected = readSelection(paths);
   if (!selected) return { kind: "faster-whisper", paths, state: readState(paths.stateFile) };
-  if (selected.kind === "funasr") return selected;
+  if (selected.kind === "funasr" || selected.kind === "service") return selected;
   if (selected.kind === "invalid") {
     return { kind: "faster-whisper", paths, state: { kind: "incomplete" } };
   }
@@ -62,6 +69,14 @@ export function readAsrProvider(
 
 export function activeAsrSummary(readState = readAsrState, paths = deriveAsrPaths()): LocalAsrSummary {
   const provider = readAsrProvider(paths, readState);
+  if (provider.kind === "service") {
+    const ready = !provider.useKey || !!configuredKey(provider);
+    return {
+      provider: "local_service", model: "local-service", ownership: "user",
+      status: ready ? "ready" : "incomplete", device: null, compute_type: null,
+      device_readiness: ready ? "ready" : "not_ready", migration_status: null, failure_category: null,
+    };
+  }
   if (provider.kind === "funasr") {
     const ready = hasNanoLayout(provider);
     return {
@@ -75,10 +90,21 @@ export function activeAsrSummary(readState = readAsrState, paths = deriveAsrPath
   return ownership ? { ...summary, ownership } : summary;
 }
 
+function configuredKey(service: LocalService) {
+  try {
+    return serviceKey(service);
+  } catch {
+    return undefined;
+  }
+}
+
 export function providerIdentity(
   provider: AsrProvider,
   profile?: AsrExecutionProfile,
 ): string {
+  if (provider.kind === "service") {
+    return createHash("sha256").update(JSON.stringify([provider, configuredKey(provider)])).digest("hex");
+  }
   if (provider.kind === "funasr") {
     return createHash("sha256").update(JSON.stringify([provider, hasNanoLayout(provider)])).digest("hex");
   }

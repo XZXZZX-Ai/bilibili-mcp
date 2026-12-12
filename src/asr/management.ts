@@ -4,7 +4,9 @@ import path from "node:path";
 import { ASR_TEMP_PREFIX, cleanupAsrTempDir, createAsrTempDir, runNano } from "./transcription.js";
 import { readAsrProvider } from "./provider.js";
 import { modelFileManifest } from "./model-manifest.js";
-import { acquireAsrInstallLock, installImportRuntime, verifyInstalledDeviceReadiness } from "./installer.js";
+import { transcribeService } from "./service.js";
+import { parseService, type LocalService } from "./service-config.js";
+import { probeAudio, acquireAsrInstallLock, installImportRuntime, verifyInstalledDeviceReadiness } from "./installer.js";
 import {
   ASR_MODEL_SPECS, deriveAsrPaths, readAsrState, type AsrDevicePreference, type AsrModelKey,
 } from "./state.js";
@@ -85,11 +87,23 @@ export async function connectNano(config: NanoEnvironment) {
   saveSelection(config);
 }
 
+async function probeService(service: LocalService) {
+  await transcribeService(service, probeAudio(), 1, { timeoutMs: 60_000 });
+}
+
+export async function connectService(config: LocalService) {
+  const service = parseService(config);
+  if (!service) throw new Error("请输入支持的本机回环地址和模型标识。");
+  await probeService(service);
+  saveSelection(service);
+}
+
 export async function testProvider(managed = false) {
   const paths = deriveAsrPaths();
   const provider = managed
     ? { kind: "faster-whisper" as const, paths, state: readAsrState(paths.stateFile) }
     : readAsrProvider(paths);
+  if (provider.kind === "service") return probeService(provider);
   if (provider.kind === "funasr") return probeNano(provider);
   const { state } = provider;
   if (state.kind !== "ready" || !state.modelKey || !state.executionProfile ||

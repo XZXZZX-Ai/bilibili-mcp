@@ -4,11 +4,11 @@
 
 **Blocked by:** 02
 
-**Status:** ready-for-agent
+**Status:** done
 
 [Wave 3 specification](../spec.md) · User stories 7, 15, 17
 
-- [ ] Local setup explains trust and onward forwarding. No MCP endpoint or key overrides. A read-only local readiness check never probes the network.
-- [ ] Accept only explicitly configured loopback destinations. Test IPv4, IPv6, localhost resolution, off-host redirects, proxy escape, userinfo, LAN and cloud rejection. Never forward Bilibili credentials or media URLs.
-- [ ] Use a service double to cover /v1/audio/transcriptions success, text-only output, malformed times, oversize data, timeout and cancellation. Verify no sensitive diagnostics or hidden external fallback.
-- [ ] Disconnect without changing the service. Verify changed endpoint identity partitions cached evidence and untrusted response text cannot change local settings.
+- [x] Local setup explains trust and onward forwarding. No MCP endpoint or key overrides. A read-only local readiness check never probes the network.
+- [x] Accept only explicitly configured loopback destinations. Test IPv4, IPv6, localhost resolution, off-host redirects, proxy escape, userinfo, LAN and cloud rejection. Never forward Bilibili credentials or media URLs.
+- [x] Use a service double to cover /v1/audio/transcriptions success, text-only output, malformed times, oversize data, timeout and cancellation. Verify no sensitive diagnostics or hidden external fallback.
+- [x] Disconnect without changing the service. Verify changed endpoint identity partitions cached evidence and untrusted response text cannot change local settings.

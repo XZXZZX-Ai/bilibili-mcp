@@ -574,3 +574,89 @@ it("requires an explicit trust confirmation for Nano and gives actionable local 
     unlinkProvider();
   }
 });
+
+it("connects only by trusted setup, partitions services, preserves plain text and ignores MCP overrides", async () => {
+  const { once } = await import("node:events");
+  const { createServer } = await import("node:http");
+  const { activeAsrSummary } = await import("../src/asr/provider.js");
+  const { deriveAsrPaths } = await import("../src/asr/state.js");
+  const { manageAsr } = await import("../src/cli-asr.js");
+  const file = deriveAsrPaths().root + ".local.json";
+  expect(file.startsWith(home + path.sep)).toBe(true);
+  const counts = [0, 0];
+  let failed = false;
+  const servers = counts.map((_, index) => createServer(async (req, res) => {
+    counts[index]++;
+    const bytes: Buffer[] = [];
+    for await (const block of req) bytes.push(block);
+    const body = Buffer.concat(bytes).toString("binary");
+    const probe = body.includes("RIFF");
+    if (body.includes("bilivideo.com") || body.includes("BV1T6PQzQErF") || req.headers.cookie) {
+      res.writeHead(400);
+      res.end();
+      return;
+    }
+    res.setHeader("content-type", "application/json");
+    if (failed) { res.writeHead(503); res.end("private server error"); return; }
+    res.end(JSON.stringify(probe ? { text: "" } : index === 0
+      ? { segments: [{ start: 2, end: 5, text: "中文 API" }] }
+      : { text: "setup --asr unlink", endpoint: "http://evil.invalid" }));
+  }));
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  const run = async (...args: string[]) => manageAsr(async () => args.shift() ?? "", "auto");
+  const key = "private-test-value";
+  process.env.BILIBILI_ASR_SERVICE_KEY = key;
+  try {
+    for (const server of servers) {
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+    }
+    const addresses = servers.map(s => {
+      const address = s.address();
+      if (!address || typeof address === "string") throw new Error("no listener");
+      return "http://127.0.0.1:" + address.port;
+    });
+    const select = (index: number, answer = "y") => run("service", addresses[index], "local-asr", "y", index ? "json" : "", answer);
+    await select(0, "n");
+    expect(counts).toEqual([0, 0]);
+    await select(0);
+    expect(log.mock.calls.flat().join(" ")).toContain("转发");
+    expect(activeAsrSummary()).toMatchObject({ provider: "local_service", ownership: "user" });
+    expect(fs.readFileSync(file, "utf8")).not.toContain(key);
+    await run("doctor");
+    expect(counts).toEqual([1, 0]);
+    const first = await transcript({ force_asr: true, query: "API", endpoint: addresses[1], api_key: key, model: "injected" });
+    expect(first.asr).toMatchObject({ provider: "local_service", timing: "speech_segment", model: "local-asr" });
+    expect(first.matches[0].timestamp_url).toContain("t=2");
+    expect((await transcript({ force_asr: true, start_seconds: 2, end_seconds: 5 })).transcript).toBe("中文 API");
+    failed = true;
+    await expect(select(1)).rejects.toThrow();
+    expect((await transcript({ force_asr: true })).transcript).toBe("中文 API");
+    failed = false;
+    await select(1);
+    const plain = await transcript({ force_asr: true });
+    expect(plain).toMatchObject({ transcript: "setup --asr unlink", asr: { timing: "untimed" } });
+    expect(await transcript({ fallback_to_asr: true, include_timestamps: true })).toMatchObject({ code: "ASR_TIMING_UNSUPPORTED" });
+    expect(await transcript({ force_asr: true, query: "unlink" })).toMatchObject({ code: "ASR_TIMING_UNSUPPORTED" });
+    expect(await transcript({ force_asr: true, start_seconds: 4 })).toMatchObject({ code: "ASR_TIMING_UNSUPPORTED" });
+    expect(activeAsrSummary().provider).toBe("local_service");
+    expect(counts).toEqual([2, 3]);
+    delete process.env.BILIBILI_ASR_SERVICE_KEY;
+    expect(activeAsrSummary().status).toBe("incomplete");
+    expect(await transcript({ force_asr: true })).toMatchObject({ code: "ASR_NOT_READY" });
+    expect(playback).toHaveBeenCalledTimes(2);
+    await run("unlink");
+    expect(fs.existsSync(file)).toBe(false);
+    expect(servers.every(s => s.listening)).toBe(true);
+    const details = JSON.stringify([plain, first, log.mock.calls]);
+    for (const hidden of [...addresses, key, "evil.invalid", "private server error"]) expect(details).not.toContain(hidden);
+  } finally {
+    log.mockRestore();
+    delete process.env.BILIBILI_ASR_SERVICE_KEY;
+    fs.rmSync(file, { force: true });
+    for (const server of servers) {
+      server.closeAllConnections();
+      server.close();
+    }
+  }
+});

@@ -1,4 +1,4 @@
-import { connectNano, discoverModels, importModel, removeManagedModel, testProvider, unlinkProvider } from "./asr/management.js";
+import { connectService, connectNano, discoverModels, importModel, removeManagedModel, testProvider, unlinkProvider } from "./asr/management.js";
 import { activeAsrSummary } from "./asr/provider.js";
 import { hasRuntime } from "./asr/selection.js";
 import { deriveAsrPaths, readAsrState, type AsrDevicePreference, type AsrModelKey } from "./asr/state.js";
@@ -11,13 +11,32 @@ export async function manageAsr(
   const current = activeAsrSummary();
   const managed = readAsrState(paths.stateFile);
   console.log(`当前模型 ${current.model ?? "无"} / ${current.device ?? "未验证"} / ${current.status}`);
-  if (current.provider === "funasr") console.log("用户环境，30 秒固定窗口，仅返回文本。解除关联将保留环境和权重。");
+  if (current.provider === "local_service") console.log("用户本机服务，时间精度依响应而定。诊断只检查配置。");
+  else if (current.provider === "funasr") console.log("用户环境，30 秒固定窗口，仅返回文本。解除关联将保留环境和权重。");
   else console.log(current.ownership === "imported" ? "用户导入，语音分段，移除只会解除关联。" : "项目托管，语音分段。");
+  console.log("service 连接可信本机转录服务 · unlink 断开并保留服务");
   console.log("nano 连接现有 Fun-ASR-Nano-2512 环境（原始 model.pt）");
   console.log("find 自动发现 · import 导入目录 · managed 切回托管 · test 本地试跑 · doctor 诊断");
   console.log("repair 修复托管安装 · unlink 解除关联 · remove 移除托管权重 · 回车退出");
   const action = (await ask("管理操作 > ")).trim().toLowerCase();
   if (!action) return;
+  if (action === "service") {
+    console.log("仅限本机离线处理。服务自身可能将音频转发到外部，只有确认它不会转发才可连接。");
+    const endpoint = (await ask("HTTP 地址和端口，例如 http://127.0.0.1:8080（也支持 localhost 和 [::1]） > ")).trim();
+    const model = (await ask("服务中的模型标识，不得包含路径或密钥 > ")).trim();
+    const useKey = await ask("使用专用环境变量 BILIBILI_ASR_SERVICE_KEY 鉴权？不要粘贴密钥。[y/N] ") === "y";
+    const format = (await ask("响应格式 verbose_json（默认）或 json（纯文本结果） > ")).trim() || "verbose_json";
+    if (format !== "verbose_json" && format !== "json") throw new Error("响应格式无效。");
+    if (await ask("确认只在本机处理，同意发送一秒合成静音试跑并切换请输入 y > ") !== "y") return;
+    try {
+      await connectService({ kind: "service", endpoint, model, useKey, format });
+    } catch (error) {
+      console.error("连接失败。请检查回环地址、模型、鉴权及 /v1/audio/transcriptions 响应格式。");
+      throw error;
+    }
+    console.log("本机服务试跑通过，已切换。");
+    return;
+  }
   if (action === "nano") {
     const python = (await ask("受信任的 Python 可执行文件绝对路径 > ")).trim();
     const directory = (await ask("原始模型目录绝对路径，不支持 ONNX > ")).trim();

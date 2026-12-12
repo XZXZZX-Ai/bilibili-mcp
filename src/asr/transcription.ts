@@ -40,17 +40,17 @@ import {
   type AsrState,
 } from "./state.js";
 import { verifyNano, verifyWeights, type NanoEnvironment } from "./selection.js";
+import { serviceKey } from "./service-config.js";
+import { transcribeService } from "./service.js";
 import { NANO_SCRIPT } from "./nano.js";
 import { providerIdentity, readAsrProvider, type AsrProvenance, type AsrProvider } from "./provider.js";
 import { ASR_PROGRESS_INTERVAL_MS, type AsrProgressObserver } from "./progress.js";
 
-export const MAX_ASR_AUDIO_BYTES = 128 * 1024 * 1024;
-export const MAX_ASR_REDIRECTS = 3;
-export const ASR_DOWNLOAD_TIMEOUT_MS = 120_000;
-export const ASR_TRANSCRIPTION_TIMEOUT_MS = 30 * 60 * 1_000;
-export const MAX_ASR_STDOUT_BYTES = 2 * 1024 * 1024;
-export const MAX_ASR_SEGMENTS = 10_000;
-export const MAX_ASR_TRANSCRIPT_CHARS = 500_000;
+import {
+  MAX_ASR_AUDIO_BYTES, MAX_ASR_REDIRECTS, ASR_DOWNLOAD_TIMEOUT_MS,
+  ASR_TRANSCRIPTION_TIMEOUT_MS, MAX_ASR_STDOUT_BYTES, MAX_ASR_SEGMENTS, MAX_ASR_TRANSCRIPT_CHARS,
+} from "./limits.js";
+export * from "./limits.js";
 export const ASR_TEMP_PREFIX = "bilibili-mcp-asr-";
 const createdAsrTempDirs = new Set<string>();
 
@@ -131,6 +131,7 @@ const PYTHON_SCRIPT = [
 ].join("\n");
 
 export interface AsrTranscriptionResult {
+  text?: string;
   language?: string;
   segments: SubtitleBodyItem[];
 }
@@ -998,24 +999,33 @@ export async function transcribeVideoPart(
     );
   const migrateLegacyState = dependencies.migrateLegacyState ?? migrateLegacyAsrState;
   let tempDir: string | undefined;
-  let result: AsrTranscriptionResult;
-  let asr: AsrProvenance;
+  type Recognition = AsrTranscriptionResult & { asr: AsrProvenance };
+  let result: Recognition;
 
   try {
     assertDuration(request.durationSeconds);
     throwIfAborted(signal);
     const provider = dependencies.provider ?? readAsrProvider(dependencies.getPaths?.(), dependencies.getState);
-    let recognize: (file: string) => Promise<AsrTranscriptionResult>;
-    if (provider.kind === "funasr") {
+    let recognize: (file: string) => Promise<Recognition>;
+    if (provider.kind === "service") {
+      const key = serviceKey(provider);
+      recognize = async (file) => {
+        if (serviceKey(provider) !== key) throw new AsrError("ASR_NOT_READY", "Service credential changed.");
+        onProgress?.({ stage: "transcribing", segmentCount: 0, endSeconds: 0, durationSeconds: request.durationSeconds });
+        return transcribeService(provider, file, request.durationSeconds, { signal });
+      };
+    } else if (provider.kind === "funasr") {
       if (!await verifyNano(provider, signal).catch(() => false)) {
         throwIfAborted(signal);
         throw new AsrError("ASR_NOT_READY", "Verify the selected FunASR environment with setup --asr.");
       }
-      asr = {
+      const asr: AsrProvenance = {
         provider: "funasr", ownership: "user", model: "Fun-ASR-Nano-2512",
         device: provider.device, timing: "fixed_window", window_seconds: 30,
       };
-      recognize = (file) => runNano(provider, file, { signal, onProgress, durationSeconds: request.durationSeconds });
+      recognize = async (file) => ({
+        ...await runNano(provider, file, { signal, onProgress, durationSeconds: request.durationSeconds }), asr,
+      });
     } else {
       const { paths, state } = provider;
       if (state.kind !== "ready" || !state.modelKey) {
@@ -1053,12 +1063,14 @@ export async function transcribeVideoPart(
         throwIfAborted(signal);
         throw new AsrError("ASR_NOT_READY", "Imported weights have changed. Recheck with setup --asr.");
       }
-      asr = {
+      const asr: AsrProvenance = {
         provider: provider.kind, model: state.modelKey, device: executionProfile.device, timing: "speech_segment",
         ...(provider.ownership && { ownership: provider.ownership }),
       };
       const profile = executionProfile;
-      recognize = (file) => runRuntime(venvPythonExe(paths.venv), paths.model, file, profile, signal);
+      recognize = async (file) => ({
+        ...await runRuntime(venvPythonExe(paths.venv), paths.model, file, profile, signal), asr,
+      });
     }
     const playback = await getPlayback(request.bvid, request.cid, signal);
     throwIfAborted(signal);
@@ -1086,5 +1098,5 @@ export async function transcribeVideoPart(
     }
   }
   onProgress?.({ stage: "complete" });
-  return { ...result, asr };
+  return result;
 }

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { nearestSafeDirectory, matchesManifest } from "./model-download.js";
+import { parseService, type LocalService } from "./service-config.js";
 import { nanoFiles } from "./nano-manifest.js";
 import { modelFileManifest } from "./model-manifest.js";
 import {
@@ -109,11 +110,13 @@ function selectionFile(paths: AsrPaths) {
   return file;
 }
 
-export function readSelection(paths: AsrPaths): ImportedModel | NanoEnvironment | { kind: "invalid" } | undefined {
+export function readSelection(paths: AsrPaths): ImportedModel | NanoEnvironment | LocalService | { kind: "invalid" } | undefined {
   try {
     const file = selectionFile(paths);
     if (!fs.existsSync(file)) return undefined;
     const item: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
+    const service = parseService(item);
+    if (service) return service;
     if (item && typeof item === "object" && "kind" in item && item.kind === "funasr" &&
         "directory" in item && externalDirectory(item.directory, paths.root) &&
         "python" in item && pythonPath(item.python, paths.root) &&
@@ -134,7 +137,7 @@ export function readSelection(paths: AsrPaths): ImportedModel | NanoEnvironment 
   return { kind: "invalid" };
 }
 
-export function saveSelection(selection: ImportedModel | NanoEnvironment | undefined, paths = deriveAsrPaths()): void {
+export function saveSelection(selection: ImportedModel | NanoEnvironment | LocalService | undefined, paths = deriveAsrPaths()): void {
   const file = selectionFile(paths);
   if (!selection) {
     fs.rmSync(file, { force: true });
