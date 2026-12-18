@@ -54,7 +54,7 @@ export function validateBVInput(input: unknown): void {
   });
   
   // 基本格式验证
-  if (!input.includes('BV') && !input.includes('bilibili.com') && !input.includes('b23.tv')) {
+  if (!input.includes('BV') && !input.includes('bilibili.com') && !input.toLowerCase().includes('b23.tv')) {
     throw new ValidationError('Input must contain BV ID or Bilibili URL');
   }
 }
