@@ -424,7 +424,7 @@ export const toolSchemas: Tool[] = [
       properties: {
         bvid_or_url: {
           type: "string",
-          description: "Bilibili 视频 BV 号或完整 URL",
+          description: "Bilibili 视频 BV 号、完整 URL 或 HTTPS b23.tv 视频分享短链",
         },
         preferred_lang: {
           type: "string",
@@ -456,7 +456,7 @@ export const toolSchemas: Tool[] = [
       properties: {
         bvid_or_url: {
           type: "string",
-          description: "Bilibili 视频 BV 号或完整 URL",
+          description: "Bilibili 视频 BV 号、完整 URL 或 HTTPS b23.tv 视频分享短链",
         },
         detail_level: {
           type: "string",
@@ -495,7 +495,7 @@ export const toolSchemas: Tool[] = [
       properties: {
         bvid_or_url: {
           type: "string",
-          description: "Bilibili 视频 BV 号或完整 URL",
+          description: "Bilibili 视频 BV 号、完整 URL 或 HTTPS b23.tv 视频分享短链",
         },
         preferred_lang: {
           type: "string",
@@ -617,7 +617,7 @@ export const toolSchemas: Tool[] = [
       properties: {
         bvid_or_url: {
           type: "string",
-          description: "Bilibili 视频 BV 号或完整 URL",
+          description: "Bilibili 视频 BV 号、完整 URL 或 HTTPS b23.tv 视频分享短链",
         },
       },
       required: ["bvid_or_url"],
@@ -632,7 +632,7 @@ export const toolSchemas: Tool[] = [
       properties: {
         bvid_or_url: {
           type: "string",
-          description: "Bilibili 视频 BV 号或完整 URL",
+          description: "Bilibili 视频 BV 号、完整 URL 或 HTTPS b23.tv 视频分享短链",
         },
         page: {
           type: "integer",
