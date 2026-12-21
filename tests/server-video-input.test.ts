@@ -4,13 +4,15 @@ import https from "node:https";
 import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { getVideoInfo, getPlayerData } from "../src/bilibili/video-api.js";
+import { getVideoInfo, getPlayerData, getVideoSubtitle, getSubtitleContent } from "../src/bilibili/video-api.js";
 import { getMcpHandler } from "./helpers/mcp.js";
 
 vi.mock("../src/bilibili/video-api.js", async (importOriginal) => ({
   ...await importOriginal<typeof import("../src/bilibili/video-api.js")>(),
   getVideoInfo: vi.fn(),
   getPlayerData: vi.fn(),
+  getVideoSubtitle: vi.fn(),
+  getSubtitleContent: vi.fn(),
 }));
 
 const BVID = "BV1dkmozoEai";
@@ -45,14 +47,14 @@ function mockShortLinkResponse(statusCode: number, location?: string) {
     const request = new EventEmitter();
     return Object.assign(request, {
       destroy: vi.fn(),
-      end: () => {
+      end: () => queueMicrotask(() => {
         const response = Object.assign(new PassThrough(), {
           statusCode,
           headers: location === undefined ? {} : { location },
         });
         onResponse(response);
         response.end();
-      },
+      }),
     });
   }) as typeof https.request;
 }
@@ -110,6 +112,43 @@ describe("MCP video share link input", () => {
     expect(getPlayerData).toHaveBeenCalledExactlyOnceWith(BVID, 200);
   });
 
+  it.each([`?from=BV1aaaaaaaaa`, `#BV1aaaaaaaaa`])("resolves the short link before considering a BV in %s", async (suffix) => {
+    vi.mocked(https.request).mockImplementationOnce(mockShortLinkResponse(302, VIDEO_URL));
+    const result = await callVideoTool(SHORT_URL + suffix);
+    expect(result.isError).toBeUndefined();
+    expect(JSON.parse(result.content[0].text)).toMatchObject({ bvid: BVID });
+    expect(getVideoInfo).toHaveBeenCalledExactlyOnceWith(BVID);
+    expect(https.request).toHaveBeenCalledTimes(1);
+  });
+
+  it("reads the requested Part transcript through a short link", async () => {
+    vi.mocked(https.request).mockImplementationOnce(mockShortLinkResponse(302, VIDEO_URL));
+    vi.mocked(getVideoSubtitle).mockResolvedValue({ subtitle: { subtitles: [
+      { id: 1, lan: "zh-Hans", lan_doc: "Chinese", subtitle_url: "https://example.test/subtitle.json" },
+    ] } });
+    vi.mocked(getSubtitleContent).mockResolvedValue({ body: [{ from: 1, to: 2, location: 2, content: "Synthetic subtitle" }] });
+    const result = await callVideoTool(SHORT_URL, "get_video_transcript", { page: 2, include_timestamps: true });
+    expect(result.isError).toBeUndefined();
+    expect(JSON.parse(result.content[0].text)).toMatchObject({ bvid: BVID, page: 2, data_source: "subtitle", transcript: expect.stringContaining("Synthetic subtitle") });
+    expect(getVideoSubtitle).toHaveBeenCalledExactlyOnceWith(BVID, 200);
+  });
+
+  it("paces each redirect within the same five-second deadline", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.now() + 1_000);
+    const starts: number[] = [];
+    vi.mocked(https.request).mockImplementation((...args) => {
+      starts.push(Date.now());
+      return mockShortLinkResponse(302, starts.length === 3 ? VIDEO_URL : "/next")(...args);
+    });
+    const pending = callVideoTool(SHORT_URL);
+    await vi.advanceTimersByTimeAsync(5_000);
+    const result = await pending;
+    expect(result.isError).toBeUndefined();
+    expect(starts).toHaveLength(3);
+    expect(starts.slice(1).map((start, index) => start - starts[index])).toEqual([500, 500]);
+  });
+
   it.each([BVID, VIDEO_URL])("keeps %s on the local parsing path", async (input) => {
     const result = await callVideoTool(input);
 
@@ -142,6 +181,7 @@ describe("MCP video share link input", () => {
     [302, `https://www.bilibili.com/video/av123?id=${BVID}`, /BV ID in its path/],
     [302, `https://www.bilibili.com/opus/${BVID}`, /BV ID in its path/],
     [404, undefined, /may have expired/],
+    [205, undefined, /may have expired/],
   ] as const)("returns a structured error for HTTP %s and target %s", async (status, location, message) => {
     vi.mocked(https.request).mockImplementationOnce(mockShortLinkResponse(status, location));
 
@@ -167,6 +207,15 @@ describe("MCP video share link input", () => {
       message: expect.stringContaining("redirect limit"),
     });
     expect(https.request).toHaveBeenCalledTimes(3);
+    expect(getVideoInfo).not.toHaveBeenCalled();
+  });
+
+  it("reports a blocked short-link request as a network failure", async () => {
+    vi.mocked(https.request).mockImplementationOnce(mockShortLinkResponse(412));
+    const result = await callVideoTool(SHORT_URL);
+    expect(result.isError).toBe(true);
+    expect(JSON.parse(result.content[0].text)).toMatchObject({ code: "NETWORK_ERROR", details: { status_code: 412 } });
+    expect(https.request).toHaveBeenCalledTimes(1);
     expect(getVideoInfo).not.toHaveBeenCalled();
   });
 
@@ -205,6 +254,33 @@ describe("MCP video share link input", () => {
     finishLookup!([PUBLIC_ADDRESS]);
     await vi.advanceTimersByTimeAsync(0);
     expect(https.request).not.toHaveBeenCalled();
+    expect(getVideoInfo).not.toHaveBeenCalled();
+  });
+
+  it("uses the remaining deadline when the next hop is still resolving DNS", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.now() + 1_000);
+    let finishFirstLookup!: (addresses: Array<typeof PUBLIC_ADDRESS>) => void;
+    let finishSecondLookup!: (addresses: Array<typeof PUBLIC_ADDRESS>) => void;
+    vi.mocked(dns.lookup)
+      .mockReturnValueOnce(new Promise((resolve) => { finishFirstLookup = resolve; }))
+      .mockReturnValueOnce(new Promise((resolve) => { finishSecondLookup = resolve; }));
+    vi.mocked(https.request).mockImplementationOnce(mockShortLinkResponse(302, "/next"));
+
+    const pending = callVideoTool(SHORT_URL);
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(dns.lookup).toHaveBeenCalledTimes(1);
+    finishFirstLookup([PUBLIC_ADDRESS]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(dns.lookup).toHaveBeenCalledTimes(2);
+    expect(https.request).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1_000);
+    const result = await pending;
+    expect(result.isError).toBe(true);
+    expect(JSON.parse(result.content[0].text)).toMatchObject({ code: "NETWORK_TIMEOUT", details: { timeout_ms: 5_000 } });
+    finishSecondLookup([PUBLIC_ADDRESS]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(https.request).toHaveBeenCalledTimes(1);
     expect(getVideoInfo).not.toHaveBeenCalled();
   });
 });

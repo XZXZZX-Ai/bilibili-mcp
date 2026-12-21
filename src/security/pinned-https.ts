@@ -270,27 +270,31 @@ async function pinnedGet(
           return;
         }
         settled = true;
-        const responseHeaders = new Headers();
-        for (const [key, value] of Object.entries(incoming.headers)) {
-          if (Array.isArray(value)) {
-            for (const item of value) responseHeaders.append(key, item);
-          } else if (value !== undefined) {
-            responseHeaders.set(key, value);
+        try {
+          const responseHeaders = new Headers();
+          for (const [key, value] of Object.entries(incoming.headers)) {
+            if (Array.isArray(value)) {
+              for (const item of value) responseHeaders.append(key, item);
+            } else if (value !== undefined) {
+              responseHeaders.set(key, value);
+            }
           }
-        }
-        const status = incoming.statusCode ?? 502;
-        const body =
-          status === 204 || status === 304
-            ? null
-            : (Readable.toWeb(incoming) as ReadableStream<Uint8Array>);
-        incoming.once("close", removeAbortListener);
-        resolve(
-          new Response(body, {
+          const status = incoming.statusCode ?? 502;
+          const noBody = status === 204 || status === 205 || status === 304;
+          const body = noBody ? null : (Readable.toWeb(incoming) as ReadableStream<Uint8Array>);
+          incoming.once("close", removeAbortListener);
+          const response = new Response(body, {
             status,
             statusText: incoming.statusMessage ?? "",
             headers: responseHeaders,
-          }),
-        );
+          });
+          if (noBody) incoming.resume();
+          resolve(response);
+        } catch {
+          removeAbortListener();
+          incoming.destroy();
+          reject(new Error("Pinned HTTPS returned an invalid response"));
+        }
       },
     );
     signal?.addEventListener("abort", onAbort, { once: true });

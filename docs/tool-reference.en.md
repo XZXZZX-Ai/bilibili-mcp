@@ -4,6 +4,8 @@
 
 This page preserves detailed behavior, parameters, examples, error contracts, and runtime request controls for all twelve MCP tools. Start with the project README for installation and the first successful call.
 
+All five video tools that accept `bvid_or_url` support BV IDs, full video URLs, and HTTPS `b23.tv` video share links. Short-link resolution makes at most three requests within a five-second deadline without login credentials. Use the explicit `page` argument to select a Part.
+
 ## Quick selection
 
 | Goal | Recommended tool | What you get |

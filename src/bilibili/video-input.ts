@@ -17,20 +17,15 @@ function isCredentialFreeHttps(url: URL): boolean {
   return url.protocol === "https:" && !url.port && !url.username && !url.password;
 }
 
-async function followShortLink(url: URL, signal: AbortSignal): Promise<string> {
+async function followShortLink(url: URL, signal: AbortSignal | undefined, deadlineAt: number): Promise<string> {
   for (let hop = 0; hop < MAX_SHORT_LINK_REQUESTS; hop += 1) {
     // The path identifies the short link. Drop query and fragment before each request.
     url.search = "";
     url.hash = "";
-    const response = await pinnedB23Fetch(url, signal).catch(() => {
-      if (signal.aborted) throw createAbortError();
-      throw new NetworkError("Bilibili short-link request failed");
-    });
-    const location = response.headers.get("location");
-    await response.body?.cancel();
-    if (!REDIRECT_STATUSES.has(response.status)) {
-      if (response.status === 429 || response.status >= 500) {
-        throw new NetworkError("Bilibili short-link request failed", undefined, undefined, response.status);
+    const { status, location } = await readRedirect(url, signal, deadlineAt);
+    if (!REDIRECT_STATUSES.has(status)) {
+      if (status === 412 || status === 429 || status >= 500) {
+        throw new NetworkError("Bilibili short-link request failed", undefined, undefined, status);
       }
       throw new ValidationError("The b23.tv link did not redirect to a video. It may have expired.");
     }
@@ -58,16 +53,16 @@ export function withResolvedVideoInput<T>(
   signal: AbortSignal | undefined,
   useInput: (videoInput: string) => Promise<T>,
 ): Promise<T> {
-  if (containsBVId(input) || !/b23\.tv/i.test(input)) {
+  const text = input.trim();
+  const url = URL.canParse(text) ? new URL(text) : undefined;
+  if (url?.hostname !== SHORT_HOST && (containsBVId(input) || !/b23\.tv/i.test(input))) {
     return useInput(sanitizeBVInput(input));
   }
 
-  const text = input.trim();
   const invalidLink = "Expected an HTTPS b23.tv video share link or a Bilibili BV ID.";
-  if (!/^https:\/\//i.test(text) || /[\s\\\x00-\x1f\x7f]/.test(text) || !URL.canParse(text)) {
+  if (!/^https:\/\//i.test(text) || /[\s\\\x00-\x1f\x7f]/.test(text) || !url) {
     throw new ValidationError(invalidLink);
   }
-  const url = new URL(text);
   if (url.hostname !== SHORT_HOST || !isCredentialFreeHttps(url) || !SHORT_PATH.test(url.pathname)) {
     throw new ValidationError(invalidLink);
   }
@@ -76,24 +71,36 @@ export function withResolvedVideoInput<T>(
 
 async function resolveShortLink(url: URL, signal?: AbortSignal): Promise<string> {
   try {
-    return await throttledFetch(async (controller) => {
-      // DNS lookup itself may continue after abort. The pinned transport checks
-      // the signal again before opening a connection.
-      let onAbort: () => void;
-      const aborted = new Promise<never>((_, reject) => {
-        onAbort = () => reject(createAbortError());
-        controller.signal.addEventListener("abort", onAbort, { once: true });
-      });
-      try {
-        return await Promise.race([followShortLink(url, controller.signal), aborted]);
-      } finally {
-        controller.signal.removeEventListener("abort", onAbort!);
-      }
-    }, { signal, deadlineAt: Date.now() + TIMEOUT_MS });
+    return await followShortLink(url, signal, Date.now() + TIMEOUT_MS);
   } catch (error) {
     if (error instanceof TimeoutError) {
       throw new TimeoutError("Bilibili short-link resolution timed out", TIMEOUT_MS);
     }
     throw error;
   }
+}
+
+function readRedirect(url: URL, signal: AbortSignal | undefined, deadlineAt: number) {
+  return throttledFetch(async (controller) => {
+    // DNS lookup may outlive cancellation; the pinned transport prevents a late connection.
+    let onAbort: () => void;
+    const aborted = new Promise<never>((_, reject) => {
+      onAbort = () => reject(createAbortError());
+      controller.signal.addEventListener("abort", onAbort, { once: true });
+    });
+    const read = async () => {
+      const response = await pinnedB23Fetch(url, controller.signal).catch(() => {
+        if (controller.signal.aborted) throw createAbortError();
+        throw new NetworkError("Bilibili short-link request failed");
+      });
+      const result = { status: response.status, location: response.headers.get("location") };
+      await response.body?.cancel();
+      return result;
+    };
+    try {
+      return await Promise.race([read(), aborted]);
+    } finally {
+      controller.signal.removeEventListener("abort", onAbort!);
+    }
+  }, { signal, deadlineAt });
 }
