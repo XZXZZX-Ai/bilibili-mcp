@@ -201,13 +201,6 @@ export async function pinnedHttpsFetch(
   }
   const signal =
     init.signal ?? (input instanceof Request ? input.signal : undefined);
-  throwIfAborted(signal ?? undefined);
-  const pinned = await resolvePinnedAddress(
-    url.hostname,
-    options.resolver,
-  );
-  throwIfAborted(signal ?? undefined);
-
   const headers = new Headers(
     input instanceof Request ? input.headers : undefined,
   );
@@ -219,6 +212,27 @@ export async function pinnedHttpsFetch(
   headers.delete("cookie");
   headers.delete("authorization");
   headers.delete("proxy-authorization");
+  return pinnedGet(url, headers, signal ?? undefined, options);
+}
+
+export async function pinnedB23Fetch(url: URL, signal: AbortSignal): Promise<Response> {
+  if (url.origin !== "https://b23.tv" || url.username || url.password) {
+    throw new Error("Pinned short-link requests require an HTTPS b23.tv URL");
+  }
+  // Use a fresh direct connection so the short link always uses the pinned lookup.
+  return pinnedGet(url, new Headers(), signal, { agent: false });
+}
+
+async function pinnedGet(
+  url: URL,
+  headers: Headers,
+  signal: AbortSignal | undefined,
+  options: PinnedHttpsFetchOptions & { agent?: false },
+): Promise<Response> {
+  throwIfAborted(signal);
+  const pinned = await resolvePinnedAddress(url.hostname, options.resolver);
+  throwIfAborted(signal);
+
   const requestImpl = options.request ?? https.request;
   const lookup: LookupFunction = (_hostname, lookupOptions, callback) => {
     if (lookupOptions.all) {
@@ -246,6 +260,7 @@ export async function pinnedHttpsFetch(
       {
         method: "GET",
         headers: Object.fromEntries(headers.entries()),
+        agent: options.agent,
         lookup,
         servername: url.hostname,
       },

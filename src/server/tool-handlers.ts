@@ -12,6 +12,7 @@ import {
   getVideoInfoWithSubtitle,
   getVideoTranscriptData,
 } from "../bilibili/subtitle.js";
+import { withResolvedVideoInput } from "../bilibili/video-input.js";
 import { getPreferredLanguage } from "../config.js";
 import {
   buildCredentialSetupInstructions,
@@ -23,7 +24,6 @@ import {
   NoSubtitleError,
   ValidationError,
 } from "../utils/errors.js";
-import { sanitizeBVInput } from "../utils/sanitization.js";
 import { buildPackageUpdateInfo } from "../utils/update-check.js";
 import {
   validateBoolean,
@@ -93,19 +93,19 @@ export async function handleToolCall(
       const page = args?.page as number | undefined;
       const excludeAiSubtitles = (args?.exclude_ai_subtitles as boolean) || false;
 
-      let sanitizedBvidOrUrl: string;
       try {
         validateBVInput(bvidOrUrl);
         validateLanguage(preferredLang);
         validatePage(page);
         validateBoolean(args?.exclude_ai_subtitles, "exclude_ai_subtitles");
-        sanitizedBvidOrUrl = sanitizeBVInput(bvidOrUrl);
       } catch (error) {
         return toErrorTextContent(buildValidationErrorPayload(error));
       }
 
       const normalizedLang = getPreferredLanguage(preferredLang);
-      const result = await getVideoInfoWithSubtitle(sanitizedBvidOrUrl, normalizedLang, page, excludeAiSubtitles);
+      const result = await withResolvedVideoInput(bvidOrUrl, signal, (videoInput) =>
+        getVideoInfoWithSubtitle(videoInput, normalizedLang, page, excludeAiSubtitles),
+      );
 
       return toTextContent(result);
     }
@@ -117,7 +117,6 @@ export async function handleToolCall(
       const sort = args?.sort as "hot" | "time" | undefined;
       const includeReplies = args?.include_replies as boolean | undefined;
 
-      let sanitizedBvidOrUrl: string;
       try {
         validateBVInput(bvidOrUrl);
         validateDetailLevel(detailLevel);
@@ -126,17 +125,13 @@ export async function handleToolCall(
         if (includeReplies !== undefined && typeof includeReplies !== "boolean") {
           throw new ValidationError("include_replies must be a boolean");
         }
-        sanitizedBvidOrUrl = sanitizeBVInput(bvidOrUrl);
       } catch (error) {
         return toErrorTextContent(buildValidationErrorPayload(error));
       }
 
-      const result = await getVideoCommentsData(sanitizedBvidOrUrl, {
-        detailLevel,
-        limit,
-        sort,
-        includeReplies,
-      });
+      const result = await withResolvedVideoInput(bvidOrUrl, signal, (videoInput) =>
+        getVideoCommentsData(videoInput, { detailLevel, limit, sort, includeReplies }),
+      );
 
       return toTextContent(result);
     }
@@ -156,7 +151,6 @@ export async function handleToolCall(
       const maxMatches = args?.max_matches as number | undefined;
       const contextSegments = args?.context_segments as number | undefined;
 
-      let sanitizedBvidOrUrl: string;
       try {
         validateBVInput(bvidOrUrl);
         validateLanguage(preferredLang);
@@ -170,7 +164,6 @@ export async function handleToolCall(
         validateQuery(query);
         validateMaxMatches(maxMatches);
         validateContextSegments(contextSegments);
-        sanitizedBvidOrUrl = sanitizeBVInput(bvidOrUrl);
       } catch (error) {
         return toErrorTextContent(buildValidationErrorPayload(error));
       }
@@ -186,22 +179,24 @@ export async function handleToolCall(
         : undefined;
 
       try {
-        const transcriptArgs = [
-          sanitizedBvidOrUrl,
-          normalizedLang,
-          fallbackToDescription,
-          page,
-          includeTimestamps,
-          startSeconds,
-          endSeconds,
-          searchOptions,
-          fallbackToAsr,
-          excludeAiSubtitles,
-          forceAsr,
-        ] as const;
-        const result = signal === undefined
-          ? await getVideoTranscriptData(...transcriptArgs)
-          : await getVideoTranscriptData(...transcriptArgs, signal);
+        const result = await withResolvedVideoInput(bvidOrUrl, signal, (videoInput) => {
+          const transcriptArgs = [
+            videoInput,
+            normalizedLang,
+            fallbackToDescription,
+            page,
+            includeTimestamps,
+            startSeconds,
+            endSeconds,
+            searchOptions,
+            fallbackToAsr,
+            excludeAiSubtitles,
+            forceAsr,
+          ] as const;
+          return signal === undefined
+            ? getVideoTranscriptData(...transcriptArgs)
+            : getVideoTranscriptData(...transcriptArgs, signal);
+        });
         return toStructuredContent(
           result as unknown as Record<string, unknown>,
         );
@@ -220,15 +215,13 @@ export async function handleToolCall(
     case "get_video_metadata": {
       const bvidOrUrl = args?.bvid_or_url as string;
 
-      let sanitizedBvidOrUrl: string;
       try {
         validateBVInput(bvidOrUrl);
-        sanitizedBvidOrUrl = sanitizeBVInput(bvidOrUrl);
       } catch (error) {
         return toErrorTextContent(buildValidationErrorPayload(error));
       }
 
-      const result = await getVideoMetadataData(sanitizedBvidOrUrl);
+      const result = await withResolvedVideoInput(bvidOrUrl, signal, getVideoMetadataData);
 
       return toTextContent(result);
     }
@@ -237,16 +230,16 @@ export async function handleToolCall(
       const bvidOrUrl = args?.bvid_or_url as string;
       const page = args?.page as number | undefined;
 
-      let sanitizedBvidOrUrl: string;
       try {
         validateBVInput(bvidOrUrl);
         validatePage(page);
-        sanitizedBvidOrUrl = sanitizeBVInput(bvidOrUrl);
       } catch (error) {
         return toErrorTextContent(buildValidationErrorPayload(error));
       }
 
-      const result = await getVideoChaptersData(sanitizedBvidOrUrl, page);
+      const result = await withResolvedVideoInput(bvidOrUrl, signal, (videoInput) =>
+        getVideoChaptersData(videoInput, page),
+      );
 
       return toTextContent(result);
     }
