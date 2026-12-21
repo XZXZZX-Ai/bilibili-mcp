@@ -105,9 +105,9 @@ describe("pinned playback HTTPS", () => {
     ).rejects.toThrow("resolution failed");
   });
 
-  it("pins the approved address, preserves TLS hostname, and strips credentials", async () => {
+  it.each(["8.8.8.8", "198.18.0.1", "198.19.255.254"])("pins approved address %s, preserves TLS hostname, and strips credentials", async (address) => {
     const resolver: AddressResolver = vi.fn(async () => [
-      { address: "8.8.8.8", family: 4 },
+      { address, family: 4 },
     ]);
     let capturedOptions: https.RequestOptions | undefined;
     const request = ((
@@ -160,6 +160,8 @@ describe("pinned playback HTTPS", () => {
     expect(await response.text()).toBe("audio");
     expect(resolver).toHaveBeenCalledOnce();
     expect(capturedOptions?.servername).toBe("cdn.bilivideo.com");
+    expect(capturedOptions?.rejectUnauthorized).toBe(true);
+    if (address.startsWith("198.")) expect(capturedOptions?.agent).toBe(false);
     expect(capturedOptions?.headers).toMatchObject({
       "x-test": "overridden",
     });
@@ -175,10 +177,10 @@ describe("pinned playback HTTPS", () => {
       lookup!(
         "cdn.bilivideo.com",
         {},
-        (error, address, family) => {
+        (error, actualAddress, family) => {
           try {
             expect(error).toBeNull();
-            expect(address).toBe("8.8.8.8");
+            expect(actualAddress).toBe(address);
             expect(family).toBe(4);
             resolve();
           } catch (assertionError) {
@@ -198,7 +200,7 @@ describe("pinned playback HTTPS", () => {
           try {
             expect(error).toBeNull();
             expect(addresses).toEqual([
-              { address: "8.8.8.8", family: 4 },
+              { address, family: 4 },
             ]);
             resolve();
           } catch (assertionError) {
@@ -207,6 +209,37 @@ describe("pinned playback HTTPS", () => {
         },
       );
     });
+  });
+
+  it.each([
+    [{ address: "198.18.0.1", family: 4 }, { address: "8.8.8.8", family: 4 }],
+    [{ address: "198.18.0.1", family: 4 }, { address: "127.0.0.1", family: 4 }],
+    [{ address: "10.0.0.1", family: 4 }],
+    [{ address: "fdfe:dcba:9876::1", family: 6 }],
+  ] as const)("rejects mixed or unsupported address answers %j before connecting", async (...answers) => {
+    const request = vi.fn();
+    await expect(pinnedHttpsFetch("https://cdn.bilivideo.com/audio.m4a", {}, {
+      resolver: async () => [...answers], request: request as unknown as typeof https.request,
+    })).rejects.toThrow("public addresses");
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it("keeps a failed TLS connection over standard Fake-IP actionable", async () => {
+    let attempts = 0;
+    const request = ((_url: URL, options: https.RequestOptions) => {
+      attempts += 1;
+      expect(options.rejectUnauthorized).toBe(true);
+      expect(options.servername).toBe("cdn.bilivideo.com");
+      const emitter = new EventEmitter();
+      return Object.assign(emitter, {
+        end: () => queueMicrotask(() => emitter.emit("error", new Error("fixture TLS failure"))),
+        destroy: vi.fn(),
+      });
+    }) as typeof https.request;
+    await expect(pinnedHttpsFetch("https://cdn.bilivideo.com/audio.m4a", {}, {
+      resolver: async () => [{ address: "198.18.0.1", family: 4 }], request,
+    })).rejects.toMatchObject({ name: "FakeIpDnsError" });
+    expect(attempts).toBe(1);
   });
 
   it("rejects non-media hosts before DNS or network dispatch", async () => {

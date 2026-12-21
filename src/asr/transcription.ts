@@ -313,24 +313,16 @@ async function fetchAudioResponse(
 ): Promise<Response> {
   let currentUrl = validatePlaybackMediaUrl(initialUrl);
   for (let redirects = 0; redirects <= MAX_ASR_REDIRECTS; redirects += 1) {
-    let response: Response;
-    try {
-      response = await fetchFn(currentUrl, {
-        method: "GET",
-        headers: {
-          "User-Agent": config.userAgent,
-          Referer: config.referer,
-          Accept: "audio/mp4,audio/*;q=0.9,application/octet-stream;q=0.5",
-        },
-        redirect: "manual",
-        signal,
-      });
-    } catch (error) {
-      if (redirects > 0 && error instanceof FakeIpDnsError) {
-        throw new Error("Media redirect resolution failed");
-      }
-      throw error;
-    }
+    const response = await fetchFn(currentUrl, {
+      method: "GET",
+      headers: {
+        "User-Agent": config.userAgent,
+        Referer: config.referer,
+        Accept: "audio/mp4,audio/*;q=0.9,application/octet-stream;q=0.5",
+      },
+      redirect: "manual",
+      signal,
+    });
 
     if (response.status >= 300 && response.status < 400) {
       if (redirects === MAX_ASR_REDIRECTS) {
@@ -460,7 +452,7 @@ export async function downloadPlaybackAudio(
   if (attemptedCandidates > 0 && fakeIpDnsFailures === attemptedCandidates) {
     throw new AsrError(
       "ASR_FAKE_IP_DNS",
-      "All temporary audio candidates resolved only to the standard Fake-IP range.",
+      "All attempted temporary audio paths failed to connect through standard Fake-IP.",
     );
   }
   if (lastError instanceof AsrError) throw lastError;

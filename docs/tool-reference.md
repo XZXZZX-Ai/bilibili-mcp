@@ -206,7 +206,8 @@
 | `SUBTITLE_UNAVAILABLE` | 视频无可用的字幕 | 对 `get_video_transcript` 可重试并设置 `fallback_to_description: true` |
 | `ASR_NOT_READY` | 本地 ASR 未就绪 | 在本地运行 `setup`，并用 `doctor --json` 确认 ready |
 | `ASR_AUDIO_UNAVAILABLE` | 无法安全获取临时纯音频 | 稍后重试；Bilibili 播放地址是临时的 |
-| `ASR_FAKE_IP_DNS` | 代理 DNS 为 Bilibili 音频媒体域名返回标准 Fake-IP | 向用户解释三个安全方案，并等待用户明确选择；不要自动重试 |
+| `ASR_FAKE_IP_DNS` | 音频媒体通过标准 Fake-IP 的自动 HTTPS 连接失败 | 向用户解释三个安全方案，并等待用户明确选择；不要自动重试 |
+| `SHORT_LINK_FAKE_IP_DNS` | `b23.tv` 通过标准 Fake-IP 的自动 HTTPS 连接失败 | 向用户说明 `+.b23.tv` 例外规则、使用 BV 号或完整视频链接的选项 |
 | `ASR_LIMIT_EXCEEDED` | 分集、音频或输出超过安全限制 | 选择更短的 Part 或使用原生字幕 |
 | `ASR_BUSY` | 已有一个本地 ASR 任务 | 当前任务完成后重试；不会排队 |
 | `ASR_TRANSCRIPTION_TIMEOUT` | 本地转录超过 30 分钟 | 稍后重试或选择更短的 Part |
@@ -223,7 +224,9 @@
 
 ### ASR Fake-IP DNS 诊断
 
-出现 `ASR_FAKE_IP_DNS` 时，代理 DNS 返回的是 `198.18.0.0/15` 标准 Fake-IP 占位地址，不是真实的 Bilibili 音频 CDN 公网地址；具体公网地址会因用户、域名、缓存和时间不同而变化。服务会停止下载，以避免连接本地、私有或特殊用途地址。这通常不是 Cookie、ASR 模型、BVID 或普通的临时播放故障。
+MCP 默认兼容 `198.18.0.0/15` 标准 IPv4 Fake-IP。仅当已校验的 `b23.tv` 短链或 Bilibili 音频 CDN 域名的全部 DNS 应答都是标准 Fake-IP 时，才使用本机代理映射，并强制校验证书和主机名。代理负责转发，MCP 无法独立确定最终的真实公网 IP。私有地址、混合应答及其他特殊用途地址仍被拒绝。
+
+`ASR_FAKE_IP_DNS` 表示通过上述自动兼容方式建立 HTTPS 连接失败，导致所有尝试的音频路径均无法完成连接。这通常不是 Cookie、ASR 模型、BVID 或普通的临时播放故障。
 
 AI Agent 应先解释原因，列出以下选择，然后等待用户明确选择：
 
@@ -231,7 +234,9 @@ AI Agent 应先解释原因，列出以下选择，然后等待用户明确选�
 2. **改用真实公网 IP DNS 模式。** 切换到 `redir-host` 或等效模式。这会改变代理客户端的 DNS 行为；应用并重新加载设置后，再重试 ASR。
 3. **不改变网络。** 改用 Human Subtitle（人工字幕）、Bilibili AI 字幕或视频简介；此时无法获得 Local ASR Transcript（本地 ASR 转录）。
 
-Agent 不得自动关闭 TUN、修改代理配置、使用公共 DoH 绕过用户的 DNS 策略，或在设置未改变时盲目重试。不要在 MCP 服务中放行 `198.18.0.0/15`。
+遇到 `SHORT_LINK_FAKE_IP_DNS` 时，将上述域名例外改为精确规则 `+.b23.tv`；也可以直接使用 BV 号或完整视频链接。
+
+Agent 不得自动关闭 TUN、修改代理配置、使用公共 DoH 绕过用户的 DNS 策略、关闭 TLS 证书校验，或在设置未改变时盲目重试。不要对任意目标放行 `198.18.0.0/15`。
 
 </details>
 

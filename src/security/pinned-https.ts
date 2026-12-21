@@ -136,6 +136,7 @@ const defaultResolver: AddressResolver = async (hostname) => {
 export async function resolvePinnedAddress(
   hostname: string,
   resolver: AddressResolver = defaultResolver,
+  acceptProxyMapping = false,
 ): Promise<ResolvedAddress> {
   let answers: ResolvedAddress[];
   try {
@@ -150,6 +151,7 @@ export async function resolvePinnedAddress(
       (answer) => answer.family === 4 && isStandardFakeIpv4(answer.address),
     )
   ) {
+    if (acceptProxyMapping) return answers[0];
     throw new FakeIpDnsError();
   }
   if (
@@ -230,7 +232,9 @@ async function pinnedGet(
   options: PinnedHttpsFetchOptions & { agent?: false },
 ): Promise<Response> {
   throwIfAborted(signal);
-  const pinned = await resolvePinnedAddress(url.hostname, options.resolver);
+  // Only the allowlisted HTTPS entry points reach this transport; standard Fake-IP delegates routing to the local proxy.
+  const pinned = await resolvePinnedAddress(url.hostname, options.resolver, true);
+  const proxyMapped = isStandardFakeIpv4(pinned.address);
   throwIfAborted(signal);
 
   const requestImpl = options.request ?? https.request;
@@ -260,9 +264,10 @@ async function pinnedGet(
       {
         method: "GET",
         headers: Object.fromEntries(headers.entries()),
-        agent: options.agent,
+        agent: proxyMapped ? false : options.agent,
         lookup,
         servername: url.hostname,
+        rejectUnauthorized: true,
       },
       (incoming) => {
         if (settled) {
@@ -302,7 +307,7 @@ async function pinnedGet(
       removeAbortListener();
       if (settled) return;
       settled = true;
-      reject(new Error("Pinned HTTPS request failed"));
+      reject(proxyMapped ? new FakeIpDnsError() : new Error("Pinned HTTPS request failed"));
     });
     request.end();
   });

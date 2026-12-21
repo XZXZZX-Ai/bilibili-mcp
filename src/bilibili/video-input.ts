@@ -1,7 +1,7 @@
 import { createAbortError } from "../security/operation-context.js";
-import { pinnedB23Fetch } from "../security/pinned-https.js";
+import { FakeIpDnsError, pinnedB23Fetch } from "../security/pinned-https.js";
 import { containsBVId } from "../utils/bvid.js";
-import { NetworkError, TimeoutError, ValidationError } from "../utils/errors.js";
+import { NetworkError, ShortLinkFakeIpDnsError, TimeoutError, ValidationError } from "../utils/errors.js";
 import { sanitizeBVInput } from "../utils/sanitization.js";
 import { throttledFetch } from "./http.js";
 
@@ -89,8 +89,9 @@ function readRedirect(url: URL, signal: AbortSignal | undefined, deadlineAt: num
       controller.signal.addEventListener("abort", onAbort, { once: true });
     });
     const read = async () => {
-      const response = await pinnedB23Fetch(url, controller.signal).catch(() => {
+      const response = await pinnedB23Fetch(url, controller.signal).catch((error: unknown) => {
         if (controller.signal.aborted) throw createAbortError();
+        if (error instanceof FakeIpDnsError) throw new ShortLinkFakeIpDnsError();
         throw new NetworkError("Bilibili short-link request failed");
       });
       const result = { status: response.status, location: response.headers.get("location") };

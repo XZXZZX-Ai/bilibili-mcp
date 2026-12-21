@@ -50,6 +50,13 @@ export class TimeoutError extends Error {
   }
 }
 
+export class ShortLinkFakeIpDnsError extends Error {
+  constructor() {
+    super("Bilibili short-link connection through standard Fake-IP failed");
+    this.name = "ShortLinkFakeIpDnsError";
+  }
+}
+
 export class ResourceLimitError extends Error {
   constructor(
     message: string,

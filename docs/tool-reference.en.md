@@ -204,7 +204,8 @@ Supported error codes:
 | `SUBTITLE_UNAVAILABLE` | No subtitles available for this video | For `get_video_transcript`, retry with `fallback_to_description: true` |
 | `ASR_NOT_READY` | Local ASR is not ready | Run local `setup`, then confirm ready with `doctor --json` |
 | `ASR_AUDIO_UNAVAILABLE` | Safe temporary audio is unavailable | Retry later; Bilibili playback URLs are temporary |
-| `ASR_FAKE_IP_DNS` | Proxy DNS returned standard Fake-IP for Bilibili audio media domains | Explain the three safe choices and wait for the user's explicit choice; do not retry automatically |
+| `ASR_FAKE_IP_DNS` | Automatic HTTPS connection to audio media through standard Fake-IP failed | Explain the three safe choices and wait for the user's explicit choice; do not retry automatically |
+| `SHORT_LINK_FAKE_IP_DNS` | Automatic HTTPS connection to `b23.tv` through standard Fake-IP failed | Explain the `+.b23.tv` exception or use a BV ID or full video URL |
 | `ASR_LIMIT_EXCEEDED` | Part, audio, or output exceeds a safety bound | Choose a shorter Part or use native subtitles |
 | `ASR_BUSY` | One local ASR job is already active | Retry after it finishes; requests are not queued |
 | `ASR_TRANSCRIPTION_TIMEOUT` | Local transcription exceeded 30 minutes | Retry later or choose a shorter Part |
@@ -221,7 +222,9 @@ Supported error codes:
 
 ### ASR Fake-IP DNS troubleshooting
 
-`ASR_FAKE_IP_DNS` means the proxy DNS returned standard `198.18.0.0/15` Fake-IP placeholders, not the real public Bilibili audio CDN addresses. Exact public addresses vary by user, domain, cache, and time. The server stops the download to avoid connecting to local, private, or special-use addresses. This is normally not a Cookie, ASR model, BVID, or ordinary temporary playback failure.
+MCP supports standard IPv4 Fake-IP (`198.18.0.0/15`) by default. For approved `b23.tv` share links or Bilibili audio CDN hosts, an exclusively standard Fake-IP DNS answer set can be used through the local proxy with mandatory certificate and hostname verification. The proxy controls routing; MCP cannot independently establish the final public IP. Private addresses, mixed answers and other special-use addresses remain blocked.
+
+`ASR_FAKE_IP_DNS` means automatic authenticated HTTPS connection through this mapping failed on every attempted audio path. This is normally not a Cookie, ASR model, BVID, or ordinary temporary playback failure.
 
 The AI agent should explain the cause, list these choices, and wait for the user's explicit choice:
 
@@ -229,7 +232,9 @@ The AI agent should explain the cause, list these choices, and wait for the user
 2. **Use real-public-IP DNS mode.** Switch to `redir-host` or an equivalent mode. This changes the proxy client's DNS behavior; apply and reload the setting, then retry ASR.
 3. **Leave the network unchanged.** Use Human Subtitle, Bilibili AI Subtitle, or the video description. Local ASR Transcript will be unavailable.
 
-The agent must not automatically close TUN, edit the proxy config, use public DoH to bypass the user's DNS policy, or blindly retry without a settings change. Never allowlist `198.18.0.0/15` in the MCP server.
+For `SHORT_LINK_FAKE_IP_DNS`, use the exact `+.b23.tv` exception instead, or use a BV ID or full video URL.
+
+The agent must not automatically close TUN, edit the proxy config, use public DoH to bypass the user's DNS policy, disable TLS certificate verification, or blindly retry without a settings change. Never allowlist `198.18.0.0/15` for arbitrary destinations.
 
 ## Call examples
 

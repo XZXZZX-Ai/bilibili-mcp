@@ -122,8 +122,12 @@ ASR runtime. It is distinct from every Bilibili-provided subtitle track.
 _Avoid_: Bilibili AI Subtitle, fallback subtitle
 
 **ASR Fake-IP DNS Diagnosis**:
-A user-actionable network diagnosis produced only when every attempted Bilibili media candidate resolves exclusively to the standard `198.18.0.0/15` Fake-IP placeholder range. It does not authorize connecting to that range.
+A user-actionable network diagnosis produced when every attempted Bilibili media path fails to establish an authenticated HTTPS connection through the standard `198.18.0.0/15` Fake-IP placeholder range.
 _Avoid_: Generic DNS failure, proxy failure, CDN IP allowlist
+
+**Bilibili Fake-IP Compatibility**:
+The automatic use of the system's standard IPv4 Fake-IP mapping for approved Bilibili HTTPS short-link and audio media hosts, with certificate and hostname verification. The local proxy is trusted to route the connection behind that mapping; the MCP cannot establish the final public IP independently. A failed short-link connection has its own user-actionable diagnosis.
+_Avoid_: Global private IP allowlist, DNS bypass
 
 **Subtitle Integrity**:
 Whether a selected subtitle is usable as transcript evidence. Mere presence of

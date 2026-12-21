@@ -219,6 +219,32 @@ describe("MCP video share link input", () => {
     expect(getVideoInfo).not.toHaveBeenCalled();
   });
 
+  it("resolves an approved short link through standard Fake-IP with certificate validation", async () => {
+    vi.mocked(dns.lookup).mockResolvedValue([{ address: "198.18.2.3", family: 4 }]);
+    vi.mocked(https.request).mockImplementationOnce(mockShortLinkResponse(302, VIDEO_URL));
+    const result = await callVideoTool(SHORT_URL);
+    expect(result.isError).toBeUndefined();
+    expect(JSON.parse(result.content[0].text)).toMatchObject({ bvid: BVID });
+    expect(https.request).toHaveBeenCalledExactlyOnceWith(expect.any(URL), expect.objectContaining({
+      agent: false, headers: {}, servername: "b23.tv", rejectUnauthorized: true,
+    }), expect.any(Function));
+  });
+
+  it("explains how to recover if a standard Fake-IP short-link connection fails", async () => {
+    vi.mocked(dns.lookup).mockResolvedValue([{ address: "198.18.2.3", family: 4 }]);
+    vi.mocked(https.request).mockImplementationOnce(() => {
+      const request = new EventEmitter();
+      return Object.assign(request, { end: () => queueMicrotask(() => request.emit("error", new Error("fixture TLS failure"))), destroy: vi.fn() }) as unknown as ReturnType<typeof https.request>;
+    });
+    const result = await callVideoTool(SHORT_URL);
+    expect(result.isError).toBe(true);
+    const error = JSON.parse(result.content[0].text);
+    expect(error).toMatchObject({ code: "SHORT_LINK_FAKE_IP_DNS", retryable: false, user_action_required: true });
+    expect(error.next_steps_zh.join(" ")).toContain("+.b23.tv");
+    expect(https.request).toHaveBeenCalledTimes(1);
+    expect(getVideoInfo).not.toHaveBeenCalled();
+  });
+
   it("rejects a non-public address on a subsequent hop", async () => {
     vi.mocked(dns.lookup).mockResolvedValueOnce([PUBLIC_ADDRESS])
       .mockResolvedValueOnce([{ address: "127.0.0.1", family: 4 }]);

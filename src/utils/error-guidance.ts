@@ -6,6 +6,7 @@ import {
   NoSubtitleError,
   PaidVideoError,
   ResourceLimitError,
+  ShortLinkFakeIpDnsError,
   TimeoutError,
   UpstreamResponseError,
   ValidationError,
@@ -24,6 +25,7 @@ export type StructuredErrorCode =
   | "SUBTITLE_UNAVAILABLE"
   | "NETWORK_ERROR"
   | "NETWORK_TIMEOUT"
+  | "SHORT_LINK_FAKE_IP_DNS"
   | "API_RATE_LIMITED"
   | "ACCESS_DENIED"
   | "PAID_VIDEO"
@@ -178,23 +180,23 @@ export function buildStructuredErrorPayload(
         zh: "检测到 Bilibili 音频媒体域名使用了标准 Fake-IP DNS。",
         stepsEn: [
           "Your proxy DNS returned 198.18.0.0/15 Fake-IP placeholders, not the real public Bilibili audio CDN addresses. Exact addresses can vary by user, domain, cache, and time.",
-          "The server stopped the download to prevent access to local, private, or special-use addresses. This is normally not a Cookie, ASR model, BVID, or ordinary temporary playback failure.",
+          "The server stopped the download after the automatic HTTPS connection through your proxy failed. Local, private, and other special-use addresses remain blocked. This is normally not a Cookie, ASR model, BVID, or ordinary temporary playback failure.",
           "Option 1 (recommended): keep TUN and rule mode. In the current active config, add exactly `+.bilivideo.com` and `+.bilivideo.cn` to `fake-ip-filter`, save and reload the config or restart the proxy kernel, then retry ASR.",
           "Option 1 affects only those domains: they return a real IP while other TUN behavior and routing rules remain unchanged.",
           "Option 2: switch to `redir-host` or an equivalent real public IP DNS mode. This changes the proxy client's DNS behavior; apply and reload the change, then retry ASR.",
           "Option 3: leave the network unchanged and use Human Subtitle, Bilibili AI Subtitle, or the video description. Local ASR Transcript will be unavailable.",
           "The AI agent must list these choices and wait for the user's explicit choice. Do not automatically close TUN, edit the proxy config, use public DoH to bypass the user's DNS policy, or blindly retry with unchanged settings.",
-          "Do not allowlist 198.18.0.0/15 in the MCP server.",
+          "Do not allowlist 198.18.0.0/15 for arbitrary destinations; automatic compatibility is limited to approved Bilibili HTTPS hosts.",
         ],
         stepsZh: [
           "你的代理 DNS 返回了 198.18.0.0/15 Fake-IP 占位地址，而不是真实的 Bilibili 音频 CDN 公网地址。具体地址会因用户、域名、缓存和时间不同而变化。",
-          "服务已停止下载，以避免访问本地、私有或特殊用途地址。这通常不是 Cookie、ASR 模型、BVID 或普通的临时播放故障。",
+          "通过本机代理自动建立 HTTPS 连接失败，服务已停止下载。本地、私有和其他特殊用途地址仍被拒绝。这通常不是 Cookie、ASR 模型、BVID 或普通的临时播放故障。",
           "方案一（推荐）：保留 TUN 和规则模式。在当前生效的配置中，把精确规则 `+.bilivideo.com` 和 `+.bilivideo.cn` 加入 `fake-ip-filter`，保存并重新加载配置或重启代理内核，然后重试 ASR。",
           "方案一仅让这些域名返回真实 IP，其他 TUN 行为和路由规则保持不变。",
           "方案二：切换到 `redir-host` 或等效的真实公网 IP DNS 模式。这会改变代理客户端的 DNS 行为；应用并重新加载设置后，再重试 ASR。",
           "方案三：不改变网络，改用人工字幕、Bilibili AI 字幕或视频简介；但无法获得本地 ASR 转录。",
           "AI Agent 必须列出这些方案并等待用户明确选择。不要自动关闭 TUN、修改代理配置、使用公共 DoH 绕过用户的 DNS 策略，或在设置不变时盲目重试。",
-          "不要在 MCP 服务中放行 198.18.0.0/15。",
+          "不要对任意目标放行 198.18.0.0/15；自动兼容仅限经过校验的 Bilibili HTTPS 域名。",
         ],
       },
       ASR_LIMIT_EXCEEDED: {
@@ -241,6 +243,29 @@ export function buildStructuredErrorPayload(
       user_action_required: fakeIpDns || error.code === "ASR_NOT_READY" || error.code === "ASR_LIMIT_EXCEEDED",
       next_steps_en: selected.stepsEn,
       next_steps_zh: selected.stepsZh,
+    });
+  }
+
+  if (error instanceof ShortLinkFakeIpDnsError) {
+    return withCompatibilityNextSteps({
+      error: true,
+      message: "The automatic HTTPS connection to b23.tv through standard Fake-IP failed.",
+      message_en: "The automatic HTTPS connection to b23.tv through standard Fake-IP failed.",
+      message_zh: "通过标准 Fake-IP 自动连接 b23.tv 失败。",
+      code: "SHORT_LINK_FAKE_IP_DNS",
+      category: "network",
+      retryable: false,
+      user_action_required: true,
+      next_steps_en: [
+        "Keep TUN and rule mode. Add `+.b23.tv` to the active proxy config's `fake-ip-filter`, then reload it and retry the short link.",
+        "Alternatively, use the video's BV ID or full video URL, or switch your proxy to real-IP DNS mode.",
+        "Wait for the user's explicit choice. Do not change proxy settings, bypass DNS policy, disable TLS verification, or retry unchanged settings automatically.",
+      ],
+      next_steps_zh: [
+        "保留 TUN 和规则模式，在当前生效的代理配置的 `fake-ip-filter` 中添加 `+.b23.tv`，重新加载后重试短链。",
+        "也可直接使用 BV 号或完整视频链接，或切换代理至真实 IP DNS 模式。",
+        "等待用户明确选择；不要自动修改代理设置、绕过 DNS 策略、关闭 TLS 证书校验或在配置不变时盲目重试。",
+      ],
     });
   }
 
