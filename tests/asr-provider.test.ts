@@ -119,9 +119,10 @@ afterEach(async () => {
   command = "";
   cues = standard;
   delay = 0;
-  expect(launched.filter((file) => fs.existsSync(path.dirname(file)))).toEqual([]);
+  const remaining = launched.filter((file) => fs.existsSync(path.dirname(file)));
   launched.length = 0;
   vi.clearAllMocks();
+  expect(remaining).toEqual([]);
 });
 
 afterAll(() => {
@@ -252,11 +253,11 @@ it("keeps the child until the last reader cancels and cleans the download", asyn
   await vi.waitFor(() => expect(child).toHaveBeenCalledOnce());
   a.abort();
   await first;
-  expect(child.mock.results[0].value.killed).toBe(false);
+  expect(child.mock.results[0].value).toMatchObject({ exitCode: null, signalCode: null });
   b.abort();
   await second;
   await vi.waitFor(() => expect(fs.existsSync(launched[0])).toBe(false));
-  expect(child.mock.results[0].value.killed).toBe(true);
+  expect(child.mock.results[0].value.signalCode).toBe("SIGKILL");
   expect(child).toHaveBeenCalledOnce();
 });
 
@@ -269,7 +270,7 @@ it("waits for a timed out process to close and discards its output", async () =>
   await expect(runManagedAsrRuntime("fixture", "tiny", audio, {
     executionProfile: ASR_CPU_EXECUTION_PROFILE, timeoutMs: 50,
   })).rejects.toMatchObject({ code: "ASR_TRANSCRIPTION_TIMEOUT" });
-  expect(child.mock.results[0].value.killed).toBe(true);
+  expect(child.mock.results[0].value.signalCode).toBe("SIGKILL");
   expect(launched.splice(0)).toEqual([audio]);
 });
 
@@ -1144,7 +1145,7 @@ it("never lets an automatic waiter keep an uncapped explicit job alive", async (
   await explicit;
   expect(await automatic).toMatchObject({ code: "ASR_BUSY" });
   await vi.waitFor(() => expect(fs.existsSync(launched[0])).toBe(false));
-  expect(child.mock.results[0].value.killed).toBe(true);
+  expect(child.mock.results[0].value.signalCode).toBe("SIGKILL");
   expect(child).toHaveBeenCalledOnce();
 });
 
@@ -1242,11 +1243,11 @@ it("detaches cancelled readers of identical partial work and removes audio on fi
   await vi.waitFor(() => expect(child).toHaveBeenCalledOnce());
   one.abort();
   await first;
-  expect(child.mock.results[0].value.killed).toBe(false);
+  expect(child.mock.results[0].value).toMatchObject({ exitCode: null, signalCode: null });
   two.abort();
   await second;
   await vi.waitFor(() => expect(fs.existsSync(launched[0])).toBe(false));
-  expect(child.mock.results[0].value.killed).toBe(true);
+  expect(child.mock.results[0].value.signalCode).toBe("SIGKILL");
   command = "";
   expect(await transcript(request)).toMatchObject({ transcript: "中文 API", asr: { processed_seconds: 9 } });
   expect(child).toHaveBeenCalledTimes(2);

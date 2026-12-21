@@ -55,7 +55,7 @@ with tempfile.TemporaryDirectory() as home:
         os.write(master, b'2')
         echoed = read_until(b'2')
         os.write(master, b'\n')
-        read_until(b'SESSDATA: ')
+        read_until('粘贴 Cookie、cURL、JSON 或单独的 SESSDATA：'.encode())
         os.write(master, b'SYNTHETIC_SECRET_ABC')
         time.sleep(0.2)
         hidden = b''
