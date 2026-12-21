@@ -22,6 +22,19 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+it("keeps a short-link cooldown independent of the video endpoint family", async () => {
+  const { runWithUpstreamRisk } = await import("../src/bilibili/upstream-risk.js");
+  const { UpstreamRiskControlError } = await import("../src/utils/errors.js");
+  const blocked = vi.fn(async () => { throw new UpstreamRiskControlError("short_link", { kind: "http_412" }); });
+  await expect(runWithUpstreamRisk("short_link", blocked)).rejects.toMatchObject({ statusCode: 412 });
+  await expect(runWithUpstreamRisk("short_link", blocked)).rejects.toMatchObject({ statusCode: 412 });
+  await expect(runWithUpstreamRisk("short_link", blocked)).rejects.toMatchObject({ causeKind: "cooldown", endpointFamily: "short_link" });
+  expect(blocked).toHaveBeenCalledTimes(2);
+  await expect(runWithUpstreamRisk("video", async () => "direct video")).resolves.toBe("direct video");
+  await vi.advanceTimersByTimeAsync(15_000);
+  await expect(runWithUpstreamRisk("short_link", async () => "recovered")).resolves.toBe("recovered");
+});
+
 async function settle<T>(promise: Promise<T>) {
   const outcome = promise.catch((error: unknown) => error);
   await vi.advanceTimersByTimeAsync(10);

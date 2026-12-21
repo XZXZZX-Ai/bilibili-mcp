@@ -4,6 +4,15 @@ All notable changes to the **Bilibili MCP Server** will be documented in this fi
 
 ---
 
+## [1.14.8] - 2026-12-21
+
+### Fixed
+- All five video reading tools support HTTPS `b23.tv` video share links while preserving explicit Part selection and local BV ID parsing. Each hop validates public addresses and observes request pacing, a three-request limit, and a shared five-second deadline without login credentials. Thanks to @zhangzhongjun for raising #93 and contributing the implementation and tests in #94.
+- Added regression coverage for short-link query parameters, fragments, transcript entry points, redirect pacing, and unexpected HTTP responses to prevent wrong-video reads and process exits on HTTP 205.
+- Short-link resolution and ASR audio downloads support standard IPv4 Fake-IP through the local proxy by default, limited to validated Bilibili HTTPS hosts with mandatory certificate and hostname checks. Connection failures provide domain-specific recovery guidance.
+
+---
+
 ## [1.14.7] - 2026-12-02
 
 ### Fixed

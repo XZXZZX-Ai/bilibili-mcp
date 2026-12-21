@@ -260,7 +260,7 @@ export const toolSchemas: Tool[] = [
       properties: {
         bvid_or_url: {
           type: "string",
-          description: "BVID or Video URL.",
+          description: "BVID, Video URL, HTTPS b23.tv.",
         },
         preferred_lang: {
           type: "string",
@@ -289,7 +289,7 @@ export const toolSchemas: Tool[] = [
       properties: {
         bvid_or_url: {
           type: "string",
-          description: "BVID or Video URL.",
+          description: "BVID, Video URL, HTTPS b23.tv.",
         },
         detail_level: {
           type: "string",
@@ -324,7 +324,7 @@ export const toolSchemas: Tool[] = [
       properties: {
         bvid_or_url: {
           type: "string",
-          description: "BVID or Video URL.",
+          description: "BVID, Video URL, HTTPS b23.tv.",
         },
         preferred_lang: {
           type: "string",
@@ -436,7 +436,7 @@ export const toolSchemas: Tool[] = [
       properties: {
         bvid_or_url: {
           type: "string",
-          description: "BVID or Video URL.",
+          description: "BVID, Video URL, HTTPS b23.tv.",
         },
       },
       required: ["bvid_or_url"],
@@ -451,7 +451,7 @@ export const toolSchemas: Tool[] = [
       properties: {
         bvid_or_url: {
           type: "string",
-          description: "BVID or Video URL.",
+          description: "BVID, Video URL, HTTPS b23.tv.",
         },
         page: {
           type: "integer",

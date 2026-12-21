@@ -10,9 +10,9 @@ const verifyWorkflow = fs.readFileSync(
 );
 
 describe("Fake-IP Node compatibility gate", () => {
-  it("defines the focused DNS, download aggregation, and MCP error suite", () => {
+  it("defines the focused DNS, download aggregation, MCP error, and short-link suite", () => {
     expect(packageJson.scripts?.["test:fake-ip"]).toBe(
-      "vitest run tests/pinned-https.test.ts tests/asr-transcription.test.ts tests/server-error-next-steps.test.ts",
+      "vitest run tests/pinned-https.test.ts tests/asr-transcription.test.ts tests/server-error-next-steps.test.ts tests/server-video-input.test.ts tests/short-link-properties.test.ts",
     );
   });
 

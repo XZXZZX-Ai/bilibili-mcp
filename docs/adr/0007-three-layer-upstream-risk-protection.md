@@ -12,10 +12,11 @@ Handle Bilibili `-352` and HTTP `412` risk-control signals with a three-layer de
 
 1. **Layer 1 — Single-Request Silent Self-Recovery**: Preserve existing non-WBI fallback for `412` and comments. On a first `-352` inside an operation, clear potentially stale in-memory `buvid` and WBI caches and perform at most one bounded retry within the operation deadline before treating the call as failed.
 2. **Layer 2 — Honest Non-Retryable Risk Error**: When a call still ends in unrecovered `-352` or HTTP `412` after Layer 1, return a dedicated structured risk-control error (`retryable: false`, `user_action_required: true`) with cause-specific bilingual guidance so well-behaved AI agents stop immediately and inform the user—without locking the server on the first failure.
-3. **Layer 3 — Endpoint-Family Short Fuse (`Upstream Risk Cooldown`)**: Guard against uncooperative agents that ignore `retryable: false` using a tri-state circuit breaker scoped per endpoint family (`search`, `comments`, `creator_content`, `favorites`, `video`):
+3. **Layer 3 — Endpoint-Family Short Fuse (`Upstream Risk Cooldown`)**: Guard against uncooperative agents that ignore `retryable: false` using a tri-state circuit breaker scoped per endpoint family (`search`, `comments`, `creator_content`, `favorites`, `video`, `short_link`):
    - Trip only after **2 consecutive unrecovered `-352` or `412` failures within 60 seconds** in the same family (any successful call in that family resets the counter).
    - Cool down for **15 seconds**, escalating to a **30-second cap** if a half-open probe also fails with risk control; include remaining `retry_after_seconds` in the structured error.
    - Never block local tools, memory cache hits, unrelated endpoint families, or `check_bilibili_credentials`; immediately clear all cooldown state whenever Wave 1 credential hot-reload loads fresh credentials.
+   - The `short_link` family handles HTTP 412 independently; a direct BVID or full video URL remains available during a short-link cooldown.
    - Never classify `-101` (`COOKIE_EXPIRED`), `-403` (`PAID_VIDEO`/`ACCESS_DENIED`), `-404` (`COMMENTS_DISABLED`), missing subtitles, or ordinary transport/DNS failures as risk control.
 
 ## Considered Options

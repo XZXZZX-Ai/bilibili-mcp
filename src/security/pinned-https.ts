@@ -136,6 +136,7 @@ const defaultResolver: AddressResolver = async (hostname) => {
 export async function resolvePinnedAddress(
   hostname: string,
   resolver: AddressResolver = defaultResolver,
+  acceptProxyMapping = false,
 ): Promise<ResolvedAddress> {
   let answers: ResolvedAddress[];
   try {
@@ -150,6 +151,7 @@ export async function resolvePinnedAddress(
       (answer) => answer.family === 4 && isStandardFakeIpv4(answer.address),
     )
   ) {
+    if (acceptProxyMapping) return answers[0];
     throw new FakeIpDnsError();
   }
   if (
@@ -201,13 +203,6 @@ export async function pinnedHttpsFetch(
   }
   const signal =
     init.signal ?? (input instanceof Request ? input.signal : undefined);
-  throwIfAborted(signal ?? undefined);
-  const pinned = await resolvePinnedAddress(
-    url.hostname,
-    options.resolver,
-  );
-  throwIfAborted(signal ?? undefined);
-
   const headers = new Headers(
     input instanceof Request ? input.headers : undefined,
   );
@@ -219,6 +214,29 @@ export async function pinnedHttpsFetch(
   headers.delete("cookie");
   headers.delete("authorization");
   headers.delete("proxy-authorization");
+  return pinnedGet(url, headers, signal ?? undefined, options);
+}
+
+export async function pinnedB23Fetch(url: URL, signal: AbortSignal): Promise<Response> {
+  if (url.origin !== "https://b23.tv" || url.username || url.password) {
+    throw new Error("Pinned short-link requests require an HTTPS b23.tv URL");
+  }
+  // Use a fresh direct connection so the short link always uses the pinned lookup.
+  return pinnedGet(url, new Headers(), signal, { agent: false });
+}
+
+async function pinnedGet(
+  url: URL,
+  headers: Headers,
+  signal: AbortSignal | undefined,
+  options: PinnedHttpsFetchOptions & { agent?: false },
+): Promise<Response> {
+  throwIfAborted(signal);
+  // Only the allowlisted HTTPS entry points reach this transport; standard Fake-IP delegates routing to the local proxy.
+  const pinned = await resolvePinnedAddress(url.hostname, options.resolver, true);
+  const proxyMapped = isStandardFakeIpv4(pinned.address);
+  throwIfAborted(signal);
+
   const requestImpl = options.request ?? https.request;
   const lookup: LookupFunction = (_hostname, lookupOptions, callback) => {
     if (lookupOptions.all) {
@@ -246,8 +264,10 @@ export async function pinnedHttpsFetch(
       {
         method: "GET",
         headers: Object.fromEntries(headers.entries()),
+        agent: proxyMapped ? false : options.agent,
         lookup,
         servername: url.hostname,
+        rejectUnauthorized: true,
       },
       (incoming) => {
         if (settled) {
@@ -255,27 +275,31 @@ export async function pinnedHttpsFetch(
           return;
         }
         settled = true;
-        const responseHeaders = new Headers();
-        for (const [key, value] of Object.entries(incoming.headers)) {
-          if (Array.isArray(value)) {
-            for (const item of value) responseHeaders.append(key, item);
-          } else if (value !== undefined) {
-            responseHeaders.set(key, value);
+        try {
+          const responseHeaders = new Headers();
+          for (const [key, value] of Object.entries(incoming.headers)) {
+            if (Array.isArray(value)) {
+              for (const item of value) responseHeaders.append(key, item);
+            } else if (value !== undefined) {
+              responseHeaders.set(key, value);
+            }
           }
-        }
-        const status = incoming.statusCode ?? 502;
-        const body =
-          status === 204 || status === 304
-            ? null
-            : (Readable.toWeb(incoming) as ReadableStream<Uint8Array>);
-        incoming.once("close", removeAbortListener);
-        resolve(
-          new Response(body, {
+          const status = incoming.statusCode ?? 502;
+          const noBody = status === 204 || status === 205 || status === 304;
+          const body = noBody ? null : (Readable.toWeb(incoming) as ReadableStream<Uint8Array>);
+          incoming.once("close", removeAbortListener);
+          const response = new Response(body, {
             status,
             statusText: incoming.statusMessage ?? "",
             headers: responseHeaders,
-          }),
-        );
+          });
+          if (noBody) incoming.resume();
+          resolve(response);
+        } catch {
+          removeAbortListener();
+          incoming.destroy();
+          reject(new Error("Pinned HTTPS returned an invalid response"));
+        }
       },
     );
     signal?.addEventListener("abort", onAbort, { once: true });
@@ -283,7 +307,7 @@ export async function pinnedHttpsFetch(
       removeAbortListener();
       if (settled) return;
       settled = true;
-      reject(new Error("Pinned HTTPS request failed"));
+      reject(proxyMapped ? new FakeIpDnsError() : new Error("Pinned HTTPS request failed"));
     });
     request.end();
   });

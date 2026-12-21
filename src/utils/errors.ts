@@ -50,7 +50,8 @@ export type UpstreamEndpointFamily =
   | "comments"
   | "creator_content"
   | "favorites"
-  | "video";
+  | "video"
+  | "short_link";
 
 type UpstreamRiskCause =
   | { kind: "risk_352" }
@@ -92,6 +93,13 @@ export class TimeoutError extends Error {
   constructor(message: string, public timeoutMs: number) {
     super(message);
     this.name = 'TimeoutError';
+  }
+}
+
+export class ShortLinkFakeIpDnsError extends Error {
+  constructor() {
+    super("Bilibili short-link connection through standard Fake-IP failed");
+    this.name = "ShortLinkFakeIpDnsError";
   }
 }
 

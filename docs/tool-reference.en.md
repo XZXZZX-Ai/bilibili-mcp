@@ -4,6 +4,8 @@
 
 This page preserves detailed behavior, parameters, examples, error contracts, and runtime request controls for all twelve MCP tools. Start with the project README for installation and the first successful call.
 
+All five video tools that accept `bvid_or_url` support BV IDs, full video URLs, and HTTPS `b23.tv` video share links. Short-link resolution makes at most three requests within a five-second deadline without login credentials. Use the explicit `page` argument to select a Part.
+
 ## Quick selection
 
 | Goal | Recommended tool | What you get |
@@ -226,7 +228,8 @@ Supported error codes:
 | `ASR_BUDGET_EXCEEDED` | Automatic budget exceeded | Shorten the interval, use metadata or get explicit authorization to transcribe |
 | `ASR_TIMING_UNSUPPORTED` | No reliable speech segments | Read plain text or choose a provider with speech timing |
 | `ASR_RANGE_UNSUPPORTED` | No range recognition | Choose Whisper or explicitly request a full Part after considering cost |
-| `ASR_FAKE_IP_DNS` | Proxy DNS returned standard Fake-IP for Bilibili audio media domains | Explain the three safe choices and wait for the user's explicit choice; do not retry automatically |
+| `ASR_FAKE_IP_DNS` | Automatic HTTPS connection to audio media through standard Fake-IP failed | Explain the three safe choices and wait for the user's explicit choice; do not retry automatically |
+| `SHORT_LINK_FAKE_IP_DNS` | Automatic HTTPS connection to `b23.tv` through standard Fake-IP failed | Explain the `+.b23.tv` exception or use a BV ID or full video URL |
 | `ASR_LIMIT_EXCEEDED` | Part, audio, or output exceeds a safety bound | Choose a shorter Part or use native subtitles |
 | `ASR_BUSY` | One local ASR job is already active | Retry after it finishes; requests are not queued |
 | `ASR_TRANSCRIPTION_TIMEOUT` | Local transcription exceeded 30 minutes | Retry later or choose a shorter Part |
@@ -244,7 +247,9 @@ Supported error codes:
 
 ### ASR Fake-IP DNS troubleshooting
 
-`ASR_FAKE_IP_DNS` means the proxy DNS returned standard `198.18.0.0/15` Fake-IP placeholders, not the real public Bilibili audio CDN addresses. Exact public addresses vary by user, domain, cache, and time. The server stops the download to avoid connecting to local, private, or special-use addresses. This is normally not a Cookie, ASR model, BVID, or ordinary temporary playback failure.
+MCP supports standard IPv4 Fake-IP (`198.18.0.0/15`) by default. For approved `b23.tv` share links or Bilibili audio CDN hosts, an exclusively standard Fake-IP DNS answer set can be used through the local proxy with mandatory certificate and hostname verification. The proxy controls routing; MCP cannot independently establish the final public IP. Private addresses, mixed answers and other special-use addresses remain blocked.
+
+`ASR_FAKE_IP_DNS` means automatic authenticated HTTPS connection through this mapping failed on every attempted audio path. This is normally not a Cookie, ASR model, BVID, or ordinary temporary playback failure.
 
 The AI agent should explain the cause, list these choices, and wait for the user's explicit choice:
 
@@ -252,7 +257,9 @@ The AI agent should explain the cause, list these choices, and wait for the user
 2. **Use real-public-IP DNS mode.** Switch to `redir-host` or an equivalent mode. This changes the proxy client's DNS behavior; apply and reload the setting, then retry ASR.
 3. **Leave the network unchanged.** Use Human Subtitle, Bilibili AI Subtitle, or the video description. An ASR Transcript will be unavailable for this request.
 
-The agent must not automatically close TUN, edit the proxy config, use public DoH to bypass the user's DNS policy, or blindly retry without a settings change. Never allowlist `198.18.0.0/15` in the MCP server.
+For `SHORT_LINK_FAKE_IP_DNS`, use the exact `+.b23.tv` exception instead, or use a BV ID or full video URL.
+
+The agent must not automatically close TUN, edit the proxy config, use public DoH to bypass the user's DNS policy, disable TLS certificate verification, or blindly retry without a settings change. Never allowlist `198.18.0.0/15` for arbitrary destinations.
 
 ## Call examples
 
@@ -626,7 +633,7 @@ Supply a string or numeric `progressToken` in MCP request `_meta` for `notificat
 
 The video, subtitle, and comment endpoints keep their built-in fallbacks. A first Bilibili `-352` on a protected request refreshes fingerprint and signing caches and retries once within the original request deadline. A final `-352` or HTTP `412` returns bilingual `UPSTREAM_RISK_CONTROL` guidance with `retryable: false` and `user_action_required: true`. Details include `endpoint_family` and either `api_code` or `status_code`.
 
-Two consecutive final risk failures within 60 seconds in the same endpoint family start a 15-second cooldown, followed by one recovery probe. A risk failure on that probe starts a 30-second cooldown. A successful probe resets the count. During cooldown, the response includes `details.retry_after_seconds`. Search, comments, creator content, favorites, and video have independent counters. Cache hits, local credential setup instructions, login checks, and other endpoint families remain available. Reloading credentials clears the cooldowns.
+Two consecutive final risk failures within 60 seconds in the same endpoint family start a 15-second cooldown, followed by one recovery probe. A risk failure on that probe starts a 30-second cooldown. A successful probe resets the count. During cooldown, the response includes `details.retry_after_seconds`. Search, comments, creator content, favorites, video, and short links have independent counters. HTTP `412` on a short link uses the `short_link` family; direct BV IDs and full video URLs remain available. Cache hits, local credential setup instructions, login checks, and other endpoint families remain available. Reloading credentials clears the cooldowns.
 
 
 Built-in request controls reduce the chance of triggering Bilibili risk checks or API rate limits:

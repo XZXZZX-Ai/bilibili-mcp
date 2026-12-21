@@ -1,6 +1,11 @@
 import type { ProgressNotification } from "@modelcontextprotocol/sdk/types.js";
 import { afterEach, expect, it, vi } from "vitest";
 
+vi.mock("../src/security/pinned-https.js", async original => ({
+  ...await original<typeof import("../src/security/pinned-https.js")>(),
+  pinnedB23Fetch: vi.fn(),
+}));
+
 const { transcribe } = vi.hoisted(() => ({ transcribe: vi.fn() }));
 vi.mock("../src/asr/provider.js", async (original) => ({
   ...await original<typeof import("../src/asr/provider.js")>(),
@@ -17,6 +22,7 @@ vi.mock("../src/bilibili/client.js", () => ({
 }));
 
 import { sessionTranscriptCache } from "../src/bilibili/session-transcript-cache.js";
+import { pinnedB23Fetch } from "../src/security/pinned-https.js";
 import { getMcpHandler } from "./helpers/mcp.js";
 
 type Request = {
@@ -30,12 +36,12 @@ type Request = {
 
 const handle = getMcpHandler<Request, { isError?: boolean }>("tools/call");
 
-function call(sendNotification: (notification: ProgressNotification) => Promise<void>, token?: string | number, signal?: AbortSignal) {
+function call(sendNotification: (notification: ProgressNotification) => Promise<void>, token?: string | number, signal?: AbortSignal, bvidOrUrl = "BV1T6PQzQErF") {
   return handle({
     method: "tools/call",
     params: {
       name: "get_video_transcript",
-      arguments: { bvid_or_url: "BV1T6PQzQErF", force_asr: true },
+      arguments: { bvid_or_url: bvidOrUrl, force_asr: true },
       _meta: token === undefined ? undefined : { progressToken: token },
     },
   }, { signal, sendNotification });
@@ -45,6 +51,26 @@ afterEach(() => {
   sessionTranscriptCache.clear();
   vi.restoreAllMocks();
   transcribe.mockReset();
+});
+
+it("keeps ASR progress attached to the caller after resolving a share link", async () => {
+  vi.mocked(pinnedB23Fetch).mockResolvedValueOnce(new Response(null, {
+    status: 302, headers: { location: "https://www.bilibili.com/video/BV1T6PQzQErF" },
+  }));
+  const receiving = vi.fn(async (_notification: ProgressNotification) => {});
+  transcribe.mockImplementationOnce(async (_request, _deps, _signal, report) => {
+    report?.({ stage: "download", receivedBytes: 0, totalBytes: 100 });
+    report?.({ stage: "complete" });
+    return { segments: [{ from: 0, to: 10, content: "synthetic transcript" }] };
+  });
+  const result = await call(receiving, "short-link", undefined, "https://b23.tv/yivhXYz");
+  expect(result.isError).toBeUndefined();
+  expect(pinnedB23Fetch).toHaveBeenCalledTimes(1);
+  expect(transcribe).toHaveBeenCalledTimes(1);
+  expect(receiving.mock.calls.map(([frame]) => frame.params)).toEqual([
+    { progressToken: "short-link", progress: 0, total: 100, message: "Downloading audio" },
+    { progressToken: "short-link", progress: 100, total: 100, message: "ASR complete" },
+  ]);
 });
 
 it("sends throttled redacted progress per active token and isolates transport failures", async () => {

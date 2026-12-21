@@ -1,7 +1,7 @@
 # Project Status & Cross-Agent Handoff
 
-Last updated: 2026-12-12
-Active branch: `feat/v2-polish` (branched from `master` at `7f921df` / `v1.14.7`)
+Last updated: 2026-12-21
+Active branch: `feat/v2-polish` (branched from `master` at `7f921df` / `v1.14.7`, now synchronized with `master` at `e97fbcd` / `v1.14.8`)
 Active tracker: `docs/specs/` (local Markdown per [docs/agents/issue-tracker.md](docs/agents/issue-tracker.md))
 
 ## Current State
@@ -72,10 +72,18 @@ Use [the ticket index](docs/specs/wave-3-local-asr/spec.md#delivery-order) and [
 
 ## Next Action
 
-Collect the three manual results below when the owner is available. Before any release, recheck the actual release candidate. Keep this branch separate from the published version. Wave 4 has not started.
+Collect the three V2 manual results below when the owner is available. Before any V2 release, recheck the actual release candidate. Wave 4 has not started.
+
+## Mainline synchronization · 2026-12-21
+
+- PR #94 for Issue #93 was merged into `master`, with credit to @zhangzhongjun in the PR and bilingual changelogs. The follow-up corrected short-link target selection, per-hop request pacing and asynchronous HTTP 205 handling. [ADR 0009](docs/adr/0009-scoped-fake-ip-compatibility.md) records the approved local-proxy trust boundary for standard Fake-IP short-link and audio connections.
+- Mainline release `v1.14.8` is at `e97fbcd` and passed [Verify](https://github.com/XZXZZX-Ai/bilibili-mcp/actions/runs/50743788055) and [trusted npm publishing](https://github.com/XZXZZX-Ai/bilibili-mcp/actions/runs/50745252597). The [GitHub Release](https://github.com/XZXZZX-Ai/bilibili-mcp/releases/tag/v1.14.8), exact npm package and Official MCP Registry version `1.14.8` are public. Registry status is `active` and `isLatest=true`.
+- On Windows with FlClash Fake-IP enabled and no `+.bilivideo.com`, `+.bilivideo.cn`, or `+.b23.tv` exception, the public short link resolved to `BV1dkmozoEai` through actual MCP stdio. The selected audio path returned HTTP 200 through a standard Fake-IP mapping, downloaded 1,740,503 bytes and cleaned its temporary audio. No model inference was executed in this check. The owner chose to keep the configuration without the two media exceptions.
+- V2 synchronization preserves ASR progress and all Wave 3 behavior. The short-link HTTP 412 cooldown has its own endpoint family; generated tracking-parameter and redirect controls are covered by property tests. Independently verified on Windows: 182 focused tests, 65 Vitest files / 1,652 passed and 2 platform skips, TypeScript build, 285 package files, 166 Fake-IP tests, and both isolated stdio entry points with 12 annotated tools / 15,994 bytes (16,000-byte ceiling). Dated sanitized proofs remain in `.scratch/pr94-delivery-20261221-135919/`. V2 live checklist remains open and unrelated Wave 4 has not begun.
 
 ## Release Gate (Always Manual)
 
 - Local commits on `feat/v2-polish` are authorized per verified slice.
 - On 2026-12-12 the owner deferred all three [live checks](docs/agents/verify.md#4-pre-release-5-minute-manual-human-checklist-live-bilibili-boundary), then explicitly authorized committing and pushing Wave 3 to `origin/feat/v2-polish` after offline acceptance. This one branch delivery does not establish live acceptance or authorize a PR, tag, merge or release.
+- On 2026-12-21 the owner authorized the mainline v1.14.8 release, official Registry update, and synchronization into `feat/v2-polish`. V2-to-master merge or V2 publication remains a separate future decision.
 - Pending before release are QR login with preview and hidden paste, live login verification, Chinese guidance and source links in a real client, and progress plus temporary-file cleanup for a short Part without captions. Record these as three checklist items without sensitive details.

@@ -425,7 +425,7 @@ describe("temporary audio download", () => {
     ).rejects.toMatchObject({ code: "ASR_AUDIO_UNAVAILABLE" });
   });
 
-  it("keeps a public redirect followed by Fake-IP generic", async () => {
+  it("diagnoses a failed Fake-IP connection after an approved redirect", async () => {
     const dir = await createAsrTempDir(ASR_TEMP_PREFIX);
     tempDirs.push(dir);
     const destination = path.join(dir, "audio.m4a");
@@ -441,7 +441,7 @@ describe("temporary audio download", () => {
 
     await expect(
       downloadPlaybackAudio([candidate], destination, fetchFn),
-    ).rejects.toMatchObject({ code: "ASR_AUDIO_UNAVAILABLE" });
+    ).rejects.toMatchObject({ code: "ASR_FAKE_IP_DNS" });
   });
 
   it("revalidates every redirect and never exposes the signed location", async () => {
