@@ -1,6 +1,6 @@
 # Wave 3 Specification: Chinese-first local transcription
 
-- **Triage Label:** `done`
+- **Triage Label:** `done` (historical baseline; refined by [Wave 3 v2 ASR pipeline spec](../wave-3-asr-pipeline-v2/spec.md) and [ADR 0010](../../adr/0010-ephemeral-asr-worker-and-cpu-chinese-pipeline.md) on 2026-12-23)
 - **Target Branch:** `feat/v2-polish`
 - **Scope:** Approved product decisions and work breakdown, 2026-12-12. See [measured decisions](01-qualification.md) and [integrated offline acceptance](13-acceptance.md) for the implemented scope and pending live checks.
 - **Authority:** [Domain terms](../../../CONTEXT.md), [standards](../../../CODING_STANDARDS.md), [navigation](../../adr/0001-navigable-transcript-interface.md), [providers](../../adr/0005-chinese-first-open-asr-providers.md), [cache](../../adr/0006-ephemeral-transcript-cache-and-mcp-v2-path.md), [upstream errors](../../adr/0007-three-layer-upstream-risk-protection.md), [local processing](../../adr/0008-local-only-transcription.md).

@@ -1,6 +1,6 @@
 # Project Status & Cross-Agent Handoff
 
-Last updated: 2026-12-21
+Last updated: 2026-12-23
 Active branch: `feat/v2-polish` (branched from `master` at `7f921df` / `v1.14.7`, now synchronized with `master` at `e97fbcd` / `v1.14.8`)
 Active tracker: `docs/specs/` (local Markdown per [docs/agents/issue-tracker.md](docs/agents/issue-tracker.md))
 
@@ -32,6 +32,9 @@ Active tracker: `docs/specs/` (local Markdown per [docs/agents/issue-tracker.md]
   - Keep existing selections. For new Windows x64 Mandarin use, offer verified small with bounded speech segments and CPU INT8. Keep standard tiny, base and small with language detection, optional verified CUDA and user-owned model imports. Existing Nano environments remain experimental. Loopback services require local trust and configuration.
   - Both video tools select eligible subtitles and report verification limits. Only `get_video_transcript` can transcribe. On demand remains the default. Opt-in Smart and local first enforce a recognition budget. Whisper range recognition still downloads complete audio.
   - SenseVoice installation, partial audio transfer, audio sampling and mixing repaired gaps into subtitles are deferred. See the measured limitations below. No real Bilibili acceptance or release yet.
+- [ ] **Wave 3 v2 · ASR Pipeline Refinement & Pure-CPU Chinese Qualification** *(Blueprint & spec approved 2026-12-23; [ADR 0010](docs/adr/0010-ephemeral-asr-worker-and-cpu-chinese-pipeline.md), [Wave 3 v2 spec & tickets](docs/specs/wave-3-asr-pipeline-v2/spec.md)).*
+  - Engine-independent slices (Tickets 01–04) are `ready-for-agent`: retire private `Fun-ASR-Nano` adapter and `local-first`, repair loopback service/subtitle/schema defects, replace linear decoding and 1-sample PTS aborts with container keyframe seeking + unified VAD + general CTranslate2 import, introduce parent-bound 120s idle-TTL `Ephemeral ASR Worker` with download-load overlap and single-slot range-only `Session Audio Staging` (5m TTL), and add bounded `Metadata Contextual Biasing` plus two-stage Chapter-guided `Active Speech Budget`.
+  - Pure-CPU Chinese default qualification (Ticket 05: isolated `sherpa-onnx` benchmark across Apache-2.0 INT8 candidates `FireRedASR2-CTC`, `Cohere Transcribe 2.0 Nano`, `X-ASR Zipformer`, `Qwen3-ASR-0.6B`) is **deferred pending explicit owner download authorization**, gating Ticket 06 (`sherpa-onnx` runtime integration) and Ticket 07 (final wave acceptance).
 - [ ] **Wave 4 · MCP SDK v2 & Dual-Mode CLI/Skill**
   - 4A: migrate to `@modelcontextprotocol/server@2.5+` dual-era stdio before v1.x maintenance ends (~late Jan 2027).
   - 4B: evaluate optional read-only CLI content commands, provenance-rich Local Source Export (Markdown/JSON), thin companion Skill, and optional compact danmaku / Watch Later.
@@ -72,7 +75,7 @@ Use [the ticket index](docs/specs/wave-3-local-asr/spec.md#delivery-order) and [
 
 ## Next Action
 
-Collect the three V2 manual results below when the owner is available. Before any V2 release, recheck the actual release candidate. Wave 4 has not started.
+Wave 3 v2 blueprint and specification ([docs/specs/wave-3-asr-pipeline-v2/spec.md](docs/specs/wave-3-asr-pipeline-v2/spec.md)) are confirmed as of 2026-12-23; pure-CPU `sherpa-onnx` candidate downloads/benchmarks (Ticket 05) are explicitly deferred until owner authorization. When ready to implement, start with engine-independent Tickets 01–04 sequentially on `feat/v2-polish`, or authorize Ticket 05 when ready to qualify the pure-CPU Chinese default. Collect the three V2 manual results below when the owner is available before any V2 release. Wave 4 has not started.
 
 ## Mainline synchronization · 2026-12-21
 

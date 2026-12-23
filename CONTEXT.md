@@ -124,14 +124,36 @@ _Avoid_: Bilibili AI Subtitle, fallback subtitle, Local ASR Transcript
 
 **Managed Local ASR**:
 An offline speech recognition runtime installed and managed locally through the
-user setup flow without sending Part audio to an external host.
+user setup flow without sending Part audio to an external host. It may run
+through a parent-bound Ephemeral ASR Worker.
 _Avoid_: Cloud ASR, background transcription daemon
 
 **Custom ASR Provider**:
-A speech recognition backend the user supplies and configures locally, such as
-an existing compatible model or a user-operated local transcription service.
-Recognition must stay on the user's machine. MCP tools cannot change the provider.
-_Avoid_: Managed Local ASR, MCP-configurable endpoint
+A speech recognition resource the user supplies and configures locally: either a
+compatible local model directory imported without copying weights, or a
+user-operated loopback transcription service. Recognition must stay on the
+user's machine, and MCP tools cannot change the provider.
+_Avoid_: Managed Local ASR, MCP-configurable endpoint, private framework adapter
+
+**Ephemeral ASR Worker**:
+A short-lived, parent-bound local recognition child process with no listening
+network port that stays warm only within one server session and exits
+automatically after a brief idle TTL or parent exit.
+_Avoid_: background transcription daemon, persistent service, global worker
+
+**Metadata Contextual Biasing**:
+A bounded, sanitized term hint derived only from Bilibili-native Video, Part,
+and matching Chapter titles to improve speech recognition of proper nouns and
+mixed-language terms without rewriting raw recognition output.
+_Avoid_: transcript rewriting, prompt injection, description scraping
+
+**Session Audio Staging**:
+A strictly bounded, single-slot, credential-isolated temporary audio file kept
+briefly during one server session so consecutive Transcript Range reads on the
+same Part avoid repeated Bilibili downloads, and deleted immediately on
+whole-Part completion, slot replacement, TTL expiry, credential reload, or
+process exit.
+_Avoid_: persistent audio cache, media library, download folder
 
 **Automatic ASR**:
 Local transcription initiated under a standing user preference when a transcript
@@ -146,21 +168,22 @@ recognition. Installing a provider leaves this choice unchanged.
 An opt-in preference to use eligible subtitles first. Only confirmed
 absence of usable subtitles permits Automatic ASR within budget.
 
-**Local Transcription First**:
-An opt-in preference to begin with budgeted Automatic ASR even when
-eligible subtitles exist. An explicit refusal still takes precedence.
-
 **Automatic ASR Budget**:
-The most recognition work a transcript request may initiate under a
-standing preference. An explicit request still respects resource limits.
+The maximum recognition work a transcript request may initiate under a standing
+preference, enforced through pre-download device-tier screening and post-download
+Active Speech Budget checks. An explicit request still respects hard resource
+limits.
+_Avoid_: dynamic runtime calibration, silent unbounded fallback
+
+**Active Speech Budget**:
+Recognition cost accounting based on detected speech duration after Voice
+Activity Detection rather than raw Part length alone, paired with pre-download
+duration screening.
+_Avoid_: raw media duration cap, silence billing
 
 **Standard Verification**:
 Checks of subtitle content and video metadata that do not require audio.
 Passing these checks does not establish agreement with the spoken words.
-
-**Deep Verification**:
-An explicitly requested comparison of subtitles with sampled audio. Its
-findings apply only to the sampled passages.
 
 **Local Readiness Check**:
 An offline diagnostic inspection of local configuration, credential loadability,

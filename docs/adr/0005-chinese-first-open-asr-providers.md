@@ -4,6 +4,8 @@ Status: Accepted on 2026-12-10.
 
 Update (2026-12-12): [ADR 0008](0008-local-only-transcription.md) supersedes the endpoint policy below. Only explicitly configured loopback services are in scope.
 
+Update (2026-12-23): [ADR 0010](0010-ephemeral-asr-worker-and-cpu-chinese-pipeline.md) refines the Wave 3 execution architecture: introducing a dual managed backend (`sherpa-onnx` for pure-CPU Apache-2.0 Chinese recognition alongside `faster-whisper`), retiring private framework-specific Python adapters in favor of loopback `/v1/audio/transcriptions`, and authorizing a parent-bound Ephemeral ASR Worker plus single-slot range-only Session Audio Staging.
+
 ## Context
 
 `bilibili-mcp`'s primary audience transcribes Mandarin and bilingual Chinese Bilibili videos, often on consumer laptops without NVIDIA CUDA GPUs. Shipping only `faster-whisper` leaves Chinese accuracy and CPU download/startup footprints suboptimal, while users who already maintain local speech models or local Whisper/ASR servers are forced into duplicate downloads.

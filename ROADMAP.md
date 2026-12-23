@@ -1,6 +1,6 @@
 # 项目路线图
 
-最后更新：2026-12-11
+最后更新：2026-12-23
 
 本文件是 `@xzxzzx/bilibili-mcp` 的统一长期路线入口，汇总已经完成的开发路线、当前激活的四波次优化路线和未来候选规划。
 
@@ -8,12 +8,12 @@
 
 ## 当前激活路线：V2 体验与架构优化（Wave 0–4，开发分支 `feat/v2-polish`）
 
-基线版本：`v1.14.7`（已完成二维码登录基础与菜单回显修复、旧重型 Harness 退役、PyAV 兼容约束）。本轮优化拆为 4 个可独立验收的波次（架构决策见 [ADR 0004](docs/adr/0004-lean-runtime-agnostic-workflow.md)、[ADR 0005](docs/adr/0005-chinese-first-open-asr-providers.md)、[ADR 0006](docs/adr/0006-ephemeral-transcript-cache-and-mcp-v2-path.md)、[ADR 0007](docs/adr/0007-three-layer-upstream-risk-protection.md)）：
+基线版本：`v1.14.7`（已完成二维码登录基础与菜单回显修复、旧重型 Harness 退役、PyAV 兼容约束，后续已同步 `v1.14.8`）。本轮优化拆为 4 个可独立验收的波次（架构决策见 [ADR 0004](docs/adr/0004-lean-runtime-agnostic-workflow.md)、[ADR 0005](docs/adr/0005-chinese-first-open-asr-providers.md)、[ADR 0006](docs/adr/0006-ephemeral-transcript-cache-and-mcp-v2-path.md)、[ADR 0007](docs/adr/0007-three-layer-upstream-risk-protection.md)、[ADR 0008](docs/adr/0008-local-only-transcription.md)、[ADR 0009](docs/adr/0009-scoped-fake-ip-compatibility.md)、[ADR 0010](docs/adr/0010-ephemeral-asr-worker-and-cpu-chinese-pipeline.md)）：
 
 - **Wave 0（已完成）· 轻量工作流与离线体检基线**：落地 `AGENTS.md`、`CODING_STANDARDS.md`、`PROJECT_STATUS.md`、离线隔离运行时体检 `scripts/verify-runtime.mjs` 与项目体检指南 `docs/agents/verify.md`。
 - **Wave 1 · 新手引导与诊断重塑（已完成，位于 `feat/v2-polish`，离线门禁全绿，待发版前人工核验）**。扫码 `setup` 成为首选，保留 `config` 兼容。`env` 未遮蔽 `global_config` 时，重登会自动加载新凭据。终端支持按 `b` 和小窗自动打开零端口内联 SVG 二维码预览，手动 Cookie 可隐藏粘贴并原地恢复。托管本地 ASR 支持独立 `setup --asr`、默认 `auto`、只读预检、Node.js 安装进度、国内镜像及官方回退、单连接 HTTP `Range` 续传和官方 SHA-256 全文件校验，语音识别全程离线。MCP 提供凭据遮蔽、只读 ASR 摘要和状态感知的 `SUBTITLE_UNAVAILABLE` 指引；并已完成本地过期 `.env` 清理、历史残渣归档与全量离线终验。
 - **Wave 2 · 日常 Agent 效率与韧性（已完成，位于 `feat/v2-polish`，离线验证通过）**。12 个工具带有只读注解，两个入口的 `tools/list` 均从 25,738 字节缩至 15,934 字节，默认上限为 16,000 字节。转录缓存按凭证分区，在内存中保存已校验字幕段和成功的 ASR 转录。同一分集的并发调用共享工作，客户端可按请求令牌接收脱敏进度。未恢复的 Bilibili `-352` 和 HTTP `412` 使用专门错误与接口族冷却。开发期 `fast-check` 测试覆盖五类解析和安全边界。推送或发布前仍需完成[五分钟人工验收](docs/agents/verify.md#4-pre-release-5-minute-manual-human-checklist-live-bilibili-boundary)并获得明确授权。
-- **Wave 3 · 中文优先与开放语音生态**：在托管本地 ASR 中基于统一多引擎架构实测选型并接入轻量纯 CPU 中文方案（候选含 `sherpa-onnx` 下的 `SenseVoiceSmall int8`、`FireRedASR2`、`Qwen3-ASR-0.6B`、`Fun-ASR-Nano`，以及 2026 年底新出的 `Cohere Transcribe 2.0 Nano`、`Microsoft VibeVoice-ASR-BitNet`），完整保留 `faster-whisper` 兼容既有用户与 Windows CUDA；支持复用已有本地模型目录与默认仅限本机 `localhost` 的 OpenAI 兼容 `/v1/audio/transcriptions` 接口（是否放开需显式二次确认的外部云端 API 留待 Wave 3 专项安全评审最终确认，永不允许 MCP 工具修改配置）。
+- **Wave 3 · 中文优先与开放语音生态（首轮基线已完成；v2 架构精化已定稿，见 [Wave 3 v2 规格](docs/specs/wave-3-asr-pipeline-v2/spec.md) 与 [ADR 0010](docs/adr/0010-ephemeral-asr-worker-and-cpu-chinese-pipeline.md)）**：在托管本地 ASR 中采用双引擎路径——保留 `faster-whisper` 兼容既有用户、多语种与 Windows CUDA（并开放通用 CTranslate2 目录导入），同时引入基于 `sherpa-onnx`（复用现有托管 Python + PyAV）的 Apache-2.0 纯 CPU 中文高速方案（待业主后续授权隔离实测后在 `FireRedASR2-CTC int8`、`Cohere Transcribe 2.0 Nano int8`、`X-ASR Zipformer zh-en punct int8` 与 `Qwen3-ASR-0.6B int8` 中选出 1 个默认推荐）；退役未验证的 `Fun-ASR-Nano` 私有 Python 适配器，统一将自定义外部模型收口至仅限本机回环的 OpenAI 兼容 `/v1/audio/transcriptions` 接口（[ADR 0008](docs/adr/0008-local-only-transcription.md)，永不允许 MCP 工具修改配置）；叠加父进程绑定的空闲回收热 Worker（120 秒 TTL、下载与加载重叠）、B 站原生元数据上下文偏置、容器关键帧寻址、局部区间单槽会话音轨暂存（5 分钟 TTL），以及两级章节引导与有效语音时长预算（仅保留 `on-demand` 与 `smart`）。
 - **Wave 4 · MCP SDK v2 与双模式 CLI/Skill**：4A 在 v1.x 维护期结束（~2027 年 1 月底）前迁移至 `@modelcontextprotocol/server` v2.x 双时代 stdio，并同步评估 **Skills over MCP（SEP-2640 / `io.modelcontextprotocol/skills`）**；4B 评估只读 CLI 内容命令、带完整溯源的非生成式本地资料导出（Markdown/JSON）、与 SEP-2640 统一的伴生 Skill，以及紧凑弹幕与“稍后再看”。
 
 ## 产品方向
