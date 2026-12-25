@@ -1,6 +1,6 @@
 # 项目路线图
 
-最后更新：2026-12-23
+最后更新：2026-12-25
 
 本文件是 `@xzxzzx/bilibili-mcp` 的统一长期路线入口，汇总已经完成的开发路线、当前激活的四波次优化路线和未来候选规划。
 
@@ -8,7 +8,7 @@
 
 ## 当前激活路线：V2 体验与架构优化（Wave 0–4，开发分支 `feat/v2-polish`）
 
-基线版本：`v1.14.7`（已完成二维码登录基础与菜单回显修复、旧重型 Harness 退役、PyAV 兼容约束，后续已同步 `v1.14.8`）。本轮优化拆为 4 个可独立验收的波次（架构决策见 [ADR 0004](docs/adr/0004-lean-runtime-agnostic-workflow.md)、[ADR 0005](docs/adr/0005-chinese-first-open-asr-providers.md)、[ADR 0006](docs/adr/0006-ephemeral-transcript-cache-and-mcp-v2-path.md)、[ADR 0007](docs/adr/0007-three-layer-upstream-risk-protection.md)、[ADR 0008](docs/adr/0008-local-only-transcription.md)、[ADR 0009](docs/adr/0009-scoped-fake-ip-compatibility.md)、[ADR 0010](docs/adr/0010-ephemeral-asr-worker-and-cpu-chinese-pipeline.md)）：
+基线版本：`v1.14.7`（已完成二维码登录基础与菜单回显修复、旧重型 Harness 退役、PyAV 兼容约束，后续已同步 `v1.14.8`）。本轮优化拆为 4 个可独立验收的波次（架构决策见 [ADR 0004](docs/adr/0004-lean-runtime-agnostic-workflow.md)、[ADR 0005](docs/adr/0005-chinese-first-open-asr-providers.md)、[ADR 0006](docs/adr/0006-ephemeral-transcript-cache-and-mcp-v2-path.md)、[ADR 0007](docs/adr/0007-three-layer-upstream-risk-protection.md)、[ADR 0008](docs/adr/0008-local-only-transcription.md)、[ADR 0009](docs/adr/0009-scoped-fake-ip-compatibility.md)、[ADR 0010](docs/adr/0010-ephemeral-asr-worker-and-cpu-chinese-pipeline.md)、[ADR 0011](docs/adr/0011-antigravity-gemini-chief-coordinator-workflow.md)）：
 
 - **Wave 0（已完成）· 轻量工作流与离线体检基线**：落地 `AGENTS.md`、`CODING_STANDARDS.md`、`PROJECT_STATUS.md`、离线隔离运行时体检 `scripts/verify-runtime.mjs` 与项目体检指南 `docs/agents/verify.md`。
 - **Wave 1 · 新手引导与诊断重塑（已完成，位于 `feat/v2-polish`，离线门禁全绿，待发版前人工核验）**。扫码 `setup` 成为首选，保留 `config` 兼容。`env` 未遮蔽 `global_config` 时，重登会自动加载新凭据。终端支持按 `b` 和小窗自动打开零端口内联 SVG 二维码预览，手动 Cookie 可隐藏粘贴并原地恢复。托管本地 ASR 支持独立 `setup --asr`、默认 `auto`、只读预检、Node.js 安装进度、国内镜像及官方回退、单连接 HTTP `Range` 续传和官方 SHA-256 全文件校验，语音识别全程离线。MCP 提供凭据遮蔽、只读 ASR 摘要和状态感知的 `SUBTITLE_UNAVAILABLE` 指引；并已完成本地过期 `.env` 清理、历史残渣归档与全量离线终验。

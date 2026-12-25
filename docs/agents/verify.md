@@ -1,6 +1,6 @@
 # Runtime Verification Guide (`bilibili-mcp`)
 
-This is the authoritative, runtime-agnostic verification guide for Antigravity, Claude Code, and Codex. All automated checks run **100% offline in a disposable temp directory**—never reading host Bilibili Cookies, mutating real host ASR installs, or hitting live Bilibili APIs.
+This is the authoritative verification guide for `bilibili-mcp` (paired with the Antigravity project skill in `.agents/skills/verify/SKILL.md`, while remaining readable plain Markdown for any environment). All automated checks run **100% offline in a disposable temp directory**—never reading host Bilibili Cookies, mutating real host ASR installs, or hitting live Bilibili APIs.
 
 ## 1. Standard Automated Verification Gate
 

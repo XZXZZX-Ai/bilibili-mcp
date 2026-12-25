@@ -24,6 +24,7 @@ Thumbs.db
 .agents/
 .smt-deploy.lock
 .harness/
+.hermes/
 .scratch/
 
 # 临时文件

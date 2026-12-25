@@ -1,6 +1,6 @@
 # ADR 0004: Adopt a Lean Runtime-Agnostic Matt + pstack Workflow
 
-Status: Accepted on 2026-12-10.
+Status: Accepted on 2026-12-10; active runtime standardization amended on 2026-12-25 by [ADR 0011](0011-antigravity-gemini-chief-coordinator-workflow.md) (Antigravity + Gemini primary runtime while keeping Git-tracked docs plain Markdown).
 
 ## Context
 

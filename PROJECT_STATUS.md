@@ -1,6 +1,6 @@
 # Project Status & Cross-Agent Handoff
 
-Last updated: 2026-12-23
+Last updated: 2026-12-25
 Active branch: `feat/v2-polish` (branched from `master` at `7f921df` / `v1.14.7`, now synchronized with `master` at `e97fbcd` / `v1.14.8`)
 Active tracker: `docs/specs/` (local Markdown per [docs/agents/issue-tracker.md](docs/agents/issue-tracker.md))
 
@@ -9,14 +9,14 @@ Active tracker: `docs/specs/` (local Markdown per [docs/agents/issue-tracker.md]
 - **Completed baseline**:
   - Synced `master` to upstream `v1.14.7` (`7f921df`, including Harness retirement `1d900a0`, `setup` menu echo fix `eeeacad`, and PyAV constraint `7f921df`).
   - Removed all 10 legacy merged Codex worktrees and cleaned stale project skill links across `.agents/`, `.claude/`, and `.codex/`.
-  - Mounted the curated 17-skill Matt + pstack active roster via `smt` across `agy`, `claude`, and `codex`.
-  - Updated [CONTEXT.md](CONTEXT.md) (`ASR Transcript`, `Managed Local ASR`, `Custom ASR Provider`, `Local Readiness Check`, `Live Session Verification`, `Credential Shadowing`, `ASR Preflight`, `Tool Schema Budget`, `Session Transcript Cache`, `Upstream Risk Cooldown`) and recorded [ADR 0004](docs/adr/0004-lean-runtime-agnostic-workflow.md), [ADR 0005](docs/adr/0005-chinese-first-open-asr-providers.md), [ADR 0006](docs/adr/0006-ephemeral-transcript-cache-and-mcp-v2-path.md), and [ADR 0007](docs/adr/0007-three-layer-upstream-risk-protection.md).
+  - Standardized active development on **Antigravity (`agy`) + Gemini** under the **Chief Coordinator** workflow ([ADR 0011](docs/adr/0011-antigravity-gemini-chief-coordinator-workflow.md)): 25 `smt --agent agy` skills (with `poteto-mode`, `setup-pstack`, `how`, `why`, `arena`, `interrogate`, `thermos`, `thermo-nuclear-*`; `implement-spec` retired; third-party `swarm` excluded to preserve Antigravity built-in `/swarm`), project-local `.agents/skills/verify/SKILL.md`, pure-Gemini role/effort sheet in `~/.gemini/config/pstack-models.md`, zero project hooks, and stale `.claude/` / `.codex/` / `.hermes/` / `.harness/` / `harness/` local directories removed.
+  - Updated [CONTEXT.md](CONTEXT.md) (`ASR Transcript`, `Managed Local ASR`, `Custom ASR Provider`, `Local Readiness Check`, `Live Session Verification`, `Credential Shadowing`, `ASR Preflight`, `Tool Schema Budget`, `Session Transcript Cache`, `Upstream Risk Cooldown`) and recorded [ADR 0004](docs/adr/0004-lean-runtime-agnostic-workflow.md)–[ADR 0011](docs/adr/0011-antigravity-gemini-chief-coordinator-workflow.md).
   - Established [AGENTS.md](AGENTS.md), [CODING_STANDARDS.md](CODING_STANDARDS.md), and Wave 0 isolated runtime verification (`scripts/verify-runtime.mjs` + [docs/agents/verify.md](docs/agents/verify.md)).
 
 ## Settled 4-Wave Roadmap (`feat/v2-polish`)
 
 - [x] **Wave 0 · Lean Workflow & Offline Runtime Verification Baseline**
-  - `AGENTS.md`, `CODING_STANDARDS.md`, `CONTEXT.md`, ADRs `0004–0006`, `scripts/verify-runtime.mjs`, `docs/agents/verify.md`, `.claude/skills/verify/SKILL.md`.
+  - `AGENTS.md`, `CODING_STANDARDS.md`, `CONTEXT.md`, ADRs `0004–0006` (workflow runtime amended by `ADR 0011`), `scripts/verify-runtime.mjs`, `docs/agents/verify.md`, `.agents/skills/verify/SKILL.md`.
 - [x] **Wave 1 · Onboarding & Guidance Overhaul** *(Completed & offline-verified on `feat/v2-polish`: Tickets 01–07 done, `npm run verify:local` 54 files / 1,454 tests + `npm run test:fake-ip` 124 tests + `.scratch/verify-proof-wave1.json` passed; 5-minute pre-release manual checklist remains before any push/publish.)*
   - QR-first `setup` with `global_config` hot reload, zero-port QR browser preview, and hidden manual Cookie paste with recovery.
   - Standalone `setup --asr` with automatic device selection, read-only ASR Preflight, installation progress, China-direct mirrors, HTTP `Range` resume, and official SHA-256 verification.
@@ -75,7 +75,7 @@ Use [the ticket index](docs/specs/wave-3-local-asr/spec.md#delivery-order) and [
 
 ## Next Action
 
-Wave 3 v2 blueprint and specification ([docs/specs/wave-3-asr-pipeline-v2/spec.md](docs/specs/wave-3-asr-pipeline-v2/spec.md)) are confirmed as of 2026-12-23; pure-CPU `sherpa-onnx` candidate downloads/benchmarks (Ticket 05) are explicitly deferred until owner authorization. When ready to implement, start with engine-independent Tickets 01–04 sequentially on `feat/v2-polish`, or authorize Ticket 05 when ready to qualify the pure-CPU Chinese default. Collect the three V2 manual results below when the owner is available before any V2 release. Wave 4 has not started.
+Workflow switch to Antigravity + Gemini Chief Coordinator ([ADR 0011](docs/adr/0011-antigravity-gemini-chief-coordinator-workflow.md)) is complete as of 2026-12-25. Wave 3 v2 blueprint and specification ([docs/specs/wave-3-asr-pipeline-v2/spec.md](docs/specs/wave-3-asr-pipeline-v2/spec.md)) are confirmed, and engine-independent **Tickets 01–04** are authorized for continuous delivery under user-invoked `/swarm` after `/compact`—with explicit per-task Gemini model and thinking-effort selection (verified live via `swarm{action:"models", all:true}`), per-slice offline verification (`npm run verify:local` + `npm run test:fake-ip` + dual-axis review), and one local commit per verified ticket on `feat/v2-polish`. Pure-CPU `sherpa-onnx` candidate downloads/benchmarks (**Ticket 05**) remain **explicitly deferred** until owner download authorization. Collect the three V2 manual live-Bilibili results below when the owner is available before any V2 release. Wave 4 has not started.
 
 ## Mainline synchronization · 2026-12-21
 
