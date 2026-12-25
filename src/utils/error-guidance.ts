@@ -1,4 +1,9 @@
-import type { AsrDeviceReadiness, AsrStateKind } from "../asr/state.js";
+import {
+  RETIRED_FUNASR_GUIDANCE_EN,
+  RETIRED_FUNASR_GUIDANCE_ZH,
+  type AsrDeviceReadiness,
+  type AsrStateKind,
+} from "../asr/state.js";
 import {
   AsrError,
   BilibiliAPIError,
@@ -77,6 +82,7 @@ export interface StructuredErrorContext {
   credentialsConfigured: boolean;
   asrStatus: AsrStateKind;
   asrDeviceReadiness: AsrDeviceReadiness;
+  asrRetiredProvider?: "funasr";
   excludeAiSubtitles: boolean;
   fallbackToDescriptionAvailable: boolean;
 }
@@ -153,6 +159,9 @@ export function buildStructuredErrorPayload(
     ) {
       nextStepsEn.push("Retry get_video_transcript with fallback_to_asr: true.");
       nextStepsZh.push("请设置 fallback_to_asr: true 后重新调用 get_video_transcript。");
+    } else if (context.asrRetiredProvider === "funasr") {
+      nextStepsEn.push(RETIRED_FUNASR_GUIDANCE_EN);
+      nextStepsZh.push(RETIRED_FUNASR_GUIDANCE_ZH);
     } else {
       nextStepsEn.push(`Run ${CREDENTIAL_SETUP_COMMAND} --asr in a terminal outside MCP to install or repair Managed Local ASR.`);
       nextStepsZh.push(`请在 MCP 外的终端运行 ${CREDENTIAL_SETUP_COMMAND} --asr，安装或修复托管本地 ASR。`);
@@ -160,6 +169,10 @@ export function buildStructuredErrorPayload(
     if (context?.excludeAiSubtitles) {
       nextStepsEn.push("Bilibili AI subtitles were excluded. Retry with exclude_ai_subtitles: false to allow them.");
       nextStepsZh.push("本次已排除 Bilibili AI 字幕，可设置 exclude_ai_subtitles: false 后重试。");
+    }
+    if (error.verification?.limitations.includes("tracks_capped")) {
+      nextStepsEn.push("More than 3 eligible subtitle tracks were present; specify preferred_lang to inspect a specific language first.");
+      nextStepsZh.push("候选字幕轨超过 3 条，可指定 preferred_lang 优先检查目标语言。");
     }
     if (context?.fallbackToDescriptionAvailable) {
       nextStepsEn.push("Retry get_video_transcript with fallback_to_description: true if description fallback is acceptable.");
@@ -255,12 +268,12 @@ export function buildStructuredErrorPayload(
         en: "The automatic local ASR budget is 120 seconds of recognition.",
         zh: "本次自动转录超出预算。自动识别最多运行 120 秒，缺少测速记录时最多处理 120 秒音频。",
         stepsEn: [
-          "Ask the user before retrying with force_asr: true. Hard limits still apply.",
-          "Request a shorter start_seconds / end_seconds interval with a compatible model, or use get_video_info for subtitles or description.",
+          "Ask the user before retrying get_video_transcript with fallback_to_asr: true. Hard limits still apply.",
+          "Request a narrower start_seconds / end_seconds interval with a compatible model, or use get_video_info for subtitles or description.",
         ],
         stepsZh: [
-          "请先征得用户明确同意，再用 force_asr: true 重试。资源硬上限仍生效。",
-          "可用 start_seconds 和 end_seconds 缩短识别区间，或用 get_video_info 只读字幕或简介。",
+          "请先征得用户明确同意，再用 fallback_to_asr: true 重试 get_video_transcript。资源硬上限仍生效。",
+          "可用 start_seconds 和 end_seconds 缩小识别区间，或用 get_video_info 只读字幕或简介。",
         ],
       },
       ASR_RANGE_UNSUPPORTED: {
@@ -282,7 +295,20 @@ export function buildStructuredErrorPayload(
         stepsZh: ["请运行 `doctor --json`；如反复出现，请反馈该错误。"],
       },
     };
-    const selected = guidance[error.code];
+    const selected = error.code === "ASR_NOT_READY" && error.reason === "retired_funasr"
+      ? {
+          en: RETIRED_FUNASR_GUIDANCE_EN,
+          zh: RETIRED_FUNASR_GUIDANCE_ZH,
+          stepsEn: [
+            RETIRED_FUNASR_GUIDANCE_EN,
+            "Inspect `npx -y @xzxzzx/bilibili-mcp@latest doctor --json` before retrying.",
+          ],
+          stepsZh: [
+            RETIRED_FUNASR_GUIDANCE_ZH,
+            "重试前请检查 `npx -y @xzxzzx/bilibili-mcp@latest doctor --json`。",
+          ],
+        }
+      : guidance[error.code];
     const fakeIpDns = error.code === "ASR_FAKE_IP_DNS";
     return withCompatibilityNextSteps({
       error: true,
@@ -341,17 +367,6 @@ export function buildStructuredErrorPayload(
         "如果超时问题反复出现，请检查本机网络、代理、防火墙或 VPN 设置。",
       ],
       details: { timeout_ms: error.timeoutMs },
-    });
-  }
-
-  if (error instanceof ResourceLimitError && error.resource === "subtitle_tracks") {
-    const message = "The subtitle check limit was reached with tracks still unexamined.";
-    return withCompatibilityNextSteps({
-      error: true, code: "RESOURCE_LIMIT_EXCEEDED", category: "resource",
-      message, message_en: message, message_zh: "已达到字幕检查上限，仍有未检查的候选轨。",
-      retryable: false, user_action_required: true,
-      next_steps_en: ["Choose another preferred_lang or explicitly request force_asr in get_video_transcript."],
-      next_steps_zh: ["请指定其他 preferred_lang，或在 get_video_transcript 中明确请求 force_asr。"],
     });
   }
 

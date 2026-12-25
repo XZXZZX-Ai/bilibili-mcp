@@ -138,4 +138,29 @@ describe("credential status", () => {
     expect(serialized).not.toContain("secret-jct");
     expect(serialized).not.toContain("123456789");
   });
+
+  it("surfaces bilingual retirement guidance when legacy Fun-ASR-Nano is detected", async () => {
+    hideGlobalCredentialConfig();
+    process.env.BILIBILI_SESSDATA = "secret-sessdata";
+    process.env.BILIBILI_BILI_JCT = "secret-jct";
+    process.env.BILIBILI_DEDEUSERID = "123456789";
+
+    const { RETIRED_FUNASR_GUIDANCE_EN, RETIRED_FUNASR_GUIDANCE_ZH } = await import("../src/asr/state.js");
+    const result = await buildCredentialStatus(async () => ({ isLogin: true }), () => ({
+      retired_provider: "funasr",
+      status: "incomplete",
+      model: null,
+      device: null,
+      compute_type: null,
+      device_readiness: "not_ready",
+      migration_status: null,
+      failure_category: null,
+      guidance_en: RETIRED_FUNASR_GUIDANCE_EN,
+      guidance_zh: RETIRED_FUNASR_GUIDANCE_ZH,
+    }));
+
+    expect(result.logged_in).toBe(true);
+    expect(result.next_steps_en).toEqual([RETIRED_FUNASR_GUIDANCE_EN]);
+    expect(result.next_steps_zh).toEqual([RETIRED_FUNASR_GUIDANCE_ZH]);
+  });
 });

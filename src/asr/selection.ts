@@ -3,13 +3,16 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { nearestSafeDirectory, matchesManifest } from "./model-download.js";
 import { parseService, type LocalService } from "./service-config.js";
-import { nanoFiles } from "./nano-manifest.js";
 import type { AsrPreset } from "./policy.js";
 import { modelFileManifest } from "./model-manifest.js";
 import {
-  ASR_MODEL_SPECS, deriveAsrPaths, resolveDevicePreference, venvPythonExe,
+  ASR_MODEL_SPECS, deriveAsrPaths, isRetiredFunAsrRecord, resolveDevicePreference, venvPythonExe,
   type AsrModelKey, type AsrPaths,
 } from "./state.js";
+
+export type RetiredSelection = {
+  kind: "retired_funasr";
+};
 
 export type ImportedModel = {
   kind: "import";
@@ -54,53 +57,6 @@ export async function verifyWeights(directory: string, model: AsrModelKey, signa
   return true;
 }
 
-export interface NanoEnvironment {
-  kind: "funasr";
-  directory: string;
-  python: string;
-  device: "cpu" | "cuda";
-}
-
-function pythonPath(value: unknown, root: string): value is string {
-  const executable = process.platform === "win32" ? /^python(?:3(?:\.\d+)?)?\.exe$/i : /^python(?:3(?:\.\d+)?)?$/;
-  return externalDirectory(value, root) && executable.test(path.basename(value));
-}
-
-function pythonBinary(file: string) {
-  if (nearestSafeDirectory(path.dirname(file)) !== path.dirname(file) || !regularFile(file)) return false;
-  const fd = fs.openSync(file, "r");
-  try {
-    const header = Buffer.alloc(4);
-    return fs.readSync(fd, header) === 4 && (process.platform === "win32"
-      ? header.toString("ascii", 0, 2) === "MZ"
-      : ["7f454c46", "cffaedfe", "cafebabe", "feedfacf"].includes(header.toString("hex")));
-  } finally {
-    fs.closeSync(fd);
-  }
-}
-
-export function hasNanoLayout(config: NanoEnvironment): boolean {
-  const { directory, python, device } = config;
-  try {
-    const { root } = deriveAsrPaths();
-    return (device === "cpu" || device === "cuda") && pythonPath(python, root) &&
-      externalDirectory(directory, root) && pythonBinary(python) &&
-      nearestSafeDirectory(path.join(directory, "Qwen3-0.6B")) === path.join(directory, "Qwen3-0.6B") &&
-      !fs.existsSync(path.join(directory, "model.pt.aria2")) &&
-      nanoFiles.every(file => regularFile(path.join(directory, file.name))?.size === file.size);
-  } catch {
-    return false;
-  }
-}
-
-export async function verifyNano(config: NanoEnvironment, signal?: AbortSignal) {
-  if (!hasNanoLayout(config)) return false;
-  for (const file of nanoFiles) {
-    if (!await matchesManifest(path.join(config.directory, file.name), file, signal, true)) return false;
-  }
-  return true;
-}
-
 function configFile(paths: AsrPaths, name: "local" | "policy", writing = false) {
   const file = paths.root + "." + name + ".json";
   if (nearestSafeDirectory(path.dirname(file)) === null) throw new Error("本机转录配置目录不安全。");
@@ -117,18 +73,15 @@ function configFile(paths: AsrPaths, name: "local" | "policy", writing = false) 
   return file;
 }
 
-export function readSelection(paths: AsrPaths): ImportedModel | NanoEnvironment | LocalService | { kind: "invalid" } | undefined {
+export function readSelection(paths: AsrPaths): ImportedModel | LocalService | RetiredSelection | { kind: "invalid" } | undefined {
   try {
     const file = configFile(paths, "local");
     if (!fs.existsSync(file)) return undefined;
     const item: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
     const service = parseService(item);
     if (service) return service;
-    if (item && typeof item === "object" && "kind" in item && item.kind === "funasr" &&
-        "directory" in item && externalDirectory(item.directory, paths.root) &&
-        "python" in item && pythonPath(item.python, paths.root) &&
-        "device" in item && (item.device === "cpu" || item.device === "cuda")) {
-      return { kind: "funasr", directory: item.directory, python: item.python, device: item.device };
+    if (isRetiredFunAsrRecord(item)) {
+      return { kind: "retired_funasr" };
     }
     if (item && typeof item === "object" && "kind" in item && item.kind === "import" &&
         "directory" in item && externalDirectory(item.directory, paths.root) && "device" in item && "model" in item) {
@@ -159,7 +112,7 @@ export function activateManaged(paths: AsrPaths, publish: () => void): void {
   try { fs.unlinkSync(backup); } catch { /* An inactive backup cannot undo a successful switch. */ }
 }
 
-export function saveSelection(selection: ImportedModel | NanoEnvironment | LocalService | undefined, paths = deriveAsrPaths()): void {
+export function saveSelection(selection: ImportedModel | LocalService | undefined, paths = deriveAsrPaths()): void {
   const file = configFile(paths, "local", selection !== undefined);
   if (!selection) {
     fs.rmSync(file, { force: true });
@@ -173,13 +126,16 @@ export function readPreset(paths = deriveAsrPaths()): AsrPreset {
     const file = configFile(paths, "policy");
     if (!fs.existsSync(file)) return "on-demand";
     const value: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
-    return value === "smart" || value === "local-first" ? value : "on-demand";
+    return value === "smart" || value === "local-first" ? "smart" : "on-demand";
   } catch {
     return "on-demand";
   }
 }
 
 export function savePreset(preset: AsrPreset, paths = deriveAsrPaths()): void {
+  if (preset !== "on-demand" && preset !== "smart") {
+    throw new Error("未知模式。");
+  }
   writeSetting(configFile(paths, "policy", true), preset);
 }
 

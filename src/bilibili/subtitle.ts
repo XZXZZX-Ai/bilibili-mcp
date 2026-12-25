@@ -336,10 +336,11 @@ async function readSubtitles(
   const seen = new Set<string>();
   for (const track of candidates) {
     if (seen.has(track.subtitle_url)) continue;
-    seen.add(track.subtitle_url);
     if (verification.tracks_checked >= MAX_SUBTITLE_TRACKS) {
-      throw new ResourceLimitError("Unexamined subtitle tracks remain. Specify preferred_lang.", "subtitle_tracks", MAX_SUBTITLE_TRACKS);
+      verification.limitations.push("tracks_capped");
+      break;
     }
+    seen.add(track.subtitle_url);
     verification.tracks_checked++;
     const { body } = await getSubtitleContent(track.subtitle_url);
     assertCueCount(body);
@@ -404,7 +405,7 @@ export async function getVideoTranscriptData(
   const wantsSearch = searchOptions !== undefined;
   const preset = readPreset();
   const plan = recognitionPlan(preset, fallbackToAsr, forceAsr);
-  const automatic = preset !== "on-demand" && (plan === "smart" || plan === "local-first") ? preset : undefined;
+  const automatic = preset === "smart" && plan === "smart" ? "smart" : undefined;
   const scope = credentialManager.getCredentialScope();
   const part = await readPart(scope, bvid, bvidOrUrl, page, signal);
   ensureCredentialScope(scope);
@@ -420,7 +421,7 @@ export async function getVideoTranscriptData(
   const buildSegmentResult = (
     { segments: body, dataSource, language, asr, text, verification }: TranscriptTrack,
   ): VideoTranscriptData => {
-    if (asr?.timing === "fixed_window" || asr?.timing === "untimed") requireSpeechTiming();
+    if (asr?.timing === "untimed") requireSpeechTiming();
     const filteredBody = filterSegmentsByRange(body, startSeconds, endSeconds);
 
     if (searchOptions) {
@@ -512,8 +513,8 @@ export async function getVideoTranscriptData(
     ? { start_seconds: startSeconds ?? 0, end_seconds: Math.min(endSeconds ?? durationSeconds, durationSeconds) }
     : undefined;
   const pastEnd = range && range.start_seconds > range.end_seconds;
-  let reason = plan === "force" ? "ASR was explicitly requested with force_asr: true" : "Local transcription first";
-  if (plan !== "force" && plan !== "local-first") {
+  let reason = "ASR was explicitly requested with force_asr: true";
+  if (plan !== "force") {
     if (plan === "fallback" && preset === "on-demand" && !pastEnd) {
       const cached = sessionTranscriptCache.get(key)
         ?? sessionTranscriptCache.get(recognitionKey(providerIdentity(readAsrProvider())), range);
@@ -540,7 +541,7 @@ export async function getVideoTranscriptData(
   const asrKey = recognitionKey(providerIdentity(provider));
   const cached = sessionTranscriptCache.get(asrKey, range);
   if (cached) return buildSegmentResult(cached);
-  if (provider.kind === "funasr" || (provider.kind === "service" && provider.format === "json")) {
+  if (provider.kind === "service" && provider.format === "json") {
     requireSpeechTiming();
   }
   const resolved = await sessionTranscriptCache.resolve(

@@ -1332,6 +1332,38 @@ describe("buildDoctorStatus ASR Execution Profile", () => {
     expect(json).not.toContain("--secret");
     expect(json).not.toContain("TOKEN");
   });
+
+  it("handles legacy saved Fun-ASR-Nano state in doctor without crashing and surfaces bilingual guidance", () => {
+    process.env.BILIBILI_SESSDATA = "a";
+    process.env.BILIBILI_BILI_JCT = "b";
+    process.env.BILIBILI_DEDEUSERID = "c";
+    process.exitCode = undefined;
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+
+    const status = buildDoctorStatus(vi.fn(() => ({
+      kind: "incomplete" as const,
+      retiredProvider: "funasr" as const,
+    })));
+
+    expect(status.status).toBe("locally_ready");
+    expect(status.asr).toMatchObject({
+      status: "incomplete",
+      retired_provider: "funasr",
+      model: null,
+      device: null,
+      device_readiness: "not_ready",
+    });
+    expect(status.asr.guidance_en).toMatch(/Fun-ASR-Nano.*retired.*loopback.*OpenAI.*\/v1\/audio\/transcriptions.*managed/i);
+    expect(status.asr.guidance_zh).toMatch(/Fun-ASR-Nano.*退役.*回环.*OpenAI.*\/v1\/audio\/transcriptions.*托管/);
+    expect(status.next_steps.join(" ")).toContain("/v1/audio/transcriptions");
+    expect(status.next_steps.join(" ")).toContain("回环");
+
+    doctorCommand(false, () => status);
+    expect(process.exitCode).toBeUndefined();
+    const textOut = logSpy.mock.calls.flat().join("\n");
+    expect(textOut).toContain("/v1/audio/transcriptions");
+    expect(textOut).toContain("回环");
+  });
 });
 
 // ---------- Phase 2: setup model selection flow ----------

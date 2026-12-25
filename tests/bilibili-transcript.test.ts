@@ -1972,18 +1972,74 @@ describe("bounded standard subtitle checks", () => {
     expect(mockTranscribeVideoPart).not.toHaveBeenCalled();
   });
 
-  it("keeps missing and rejected outcomes distinct and never treats an unread fourth track as absent", async () => {
+  it("caps subtitle inspection at top 3 ranked tracks, degrades with tracks_capped, and unblocks ASR/description fallback", async () => {
     mockGetVideoSubtitle.mockResolvedValueOnce(makeFakeSubtitles([]));
     expect((await getVideoInfoWithSubtitle(id)).verification?.status).toBe("missing");
     expect(mockCheckLoginStatus).toHaveBeenCalledOnce();
     mockGetVideoSubtitle.mockResolvedValueOnce(makeFakeSubtitles([track("zh-Hans", 1)]));
-    mockGetSubtitleContent.mockResolvedValue(cues("invalid", 126));
+    mockGetSubtitleContent.mockResolvedValueOnce(cues("invalid", 126));
     await expect(getVideoTranscriptData(id)).rejects.toMatchObject({ verification: { status: "unusable" } });
-    mockGetVideoSubtitle.mockResolvedValue(makeFakeSubtitles(["zh-Hans", "zh-CN", "zh-Hant", "en"].map(track)));
+
+    sessionTranscriptCache.clear();
+    cacheManager.clear();
+    mockGetVideoSubtitle.mockResolvedValue(makeFakeSubtitles(["zh-Hans", "zh-CN", "zh-Hant", "en", "ja"].map(track)));
     mockGetSubtitleContent.mockResolvedValue({ body: [] });
-    await expect(getTranscriptWithAsr({ fallbackToDescription: true })).rejects.toMatchObject({ resource: "subtitle_tracks" });
+
+    await expect(getVideoTranscriptData(id)).rejects.toMatchObject({
+      verification: {
+        status: "unusable",
+        tracks_checked: 3,
+        rejected: ["empty", "empty", "empty"],
+        limitations: ["audio_not_checked", "tracks_capped"],
+      },
+    });
     expect(mockGetSubtitleContent).toHaveBeenCalledTimes(4);
-    expect(mockTranscribeVideoPart).not.toHaveBeenCalled();
+
+    const descFallback = await getVideoTranscriptData(id, undefined, true);
+    expect(descFallback).toMatchObject({
+      data_source: "description",
+      verification: {
+        status: "unusable",
+        tracks_checked: 3,
+        limitations: ["audio_not_checked", "tracks_capped"],
+      },
+    });
+
+    const infoFallback = await getVideoInfoWithSubtitle(id);
+    expect(infoFallback).toMatchObject({
+      data_source: "description",
+      verification: {
+        status: "unusable",
+        tracks_checked: 3,
+        limitations: ["audio_not_checked", "tracks_capped"],
+      },
+    });
+
+    const asrFallback = await getTranscriptWithAsr();
+    expect(asrFallback).toMatchObject({
+      data_source: "asr",
+      transcript: "ASR Hello\nASR World",
+    });
+    expect(mockTranscribeVideoPart).toHaveBeenCalledOnce();
+    expect(mockGetSubtitleContent).toHaveBeenCalledTimes(13);
+  });
+
+  it("does not emit tracks_capped when only 3 distinct subtitle URLs exist with trailing duplicates", async () => {
+    const first = track("zh-Hans", 1);
+    mockGetVideoSubtitle.mockResolvedValue(makeFakeSubtitles([
+      first, track("zh-CN", 2), track("zh-Hant", 3), { ...first, lan: "en" },
+    ]));
+    mockGetSubtitleContent.mockResolvedValue({ body: [] });
+
+    const info = await getVideoInfoWithSubtitle(id);
+    expect(info.verification).toEqual({
+      status: "unusable",
+      tracks_checked: 3,
+      rejected: ["empty", "empty", "empty"],
+      checks: [],
+      limitations: ["audio_not_checked"],
+    });
+    expect(mockGetSubtitleContent).toHaveBeenCalledTimes(3);
   });
 
   it.each([

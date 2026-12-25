@@ -797,6 +797,30 @@ function cleanupRuntimeStaging(asrPaths: AsrPaths, staging: string): void {
   fs.rmSync(target, { recursive: true, force: true });
 }
 
+function pruneVenvBackups(asrPaths: AsrPaths): void {
+  const root = path.resolve(asrPaths.root);
+  const venv = path.resolve(asrPaths.venv);
+  if (path.dirname(venv) !== root || path.basename(venv) !== "venv" || nearestSafeDirectory(root) !== root) {
+    return;
+  }
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(root);
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (!entry.startsWith(".venv-backup-") || entry.length <= ".venv-backup-".length) continue;
+    const candidate = path.resolve(root, entry);
+    if (path.dirname(candidate) !== root || path.basename(candidate) !== entry) continue;
+    try {
+      const stat = fs.lstatSync(candidate, { throwIfNoEntry: false });
+      if (!stat || !stat.isDirectory() || stat.isSymbolicLink()) continue;
+      fs.rmSync(candidate, { recursive: true, force: true });
+    } catch {}
+  }
+}
+
 interface AsrPreflightOptions {
   asrBase?: string;
   profile?: AsrState["profile"];
@@ -977,6 +1001,7 @@ export async function installImportRuntime(
     throwIfAborted(signal);
     fs.renameSync(staging, paths.venv);
     staging = undefined;
+    pruneVenvBackups(paths);
   } finally {
     try {
       if (staging) cleanupRuntimeStaging(paths, staging);
@@ -1076,7 +1101,7 @@ export async function runAsrInstallation(options: AsrInstallationOptions = {}): 
     const existingVenv = fs.lstatSync(asrPaths.venv, { throwIfNoEntry: false });
     if (existingVenv) {
       if (!existingVenv.isDirectory() || existingVenv.isSymbolicLink()) throw new Error("Unsafe ASR runtime");
-      logStage("重建后将保留旧环境和其中的用户文件（安装目录的 .venv-backup-*），需要额外磁盘空间。");
+      logStage("正在替换旧运行环境，新环境发布成功后将自动清理旧 .venv-backup-* 目录。");
     }
     const target = prepareRuntimeStaging(asrPaths);
     venvStaging = target;
@@ -1188,6 +1213,7 @@ export async function runAsrInstallation(options: AsrInstallationOptions = {}): 
       modelBackup = undefined;
     }
     venvBackup = undefined;
+    pruneVenvBackups(asrPaths);
     if (stateBackup !== undefined) {
       try { unlinkSyncFn(stateBackup); } catch { /* best-effort */ }
       stateBackup = undefined;

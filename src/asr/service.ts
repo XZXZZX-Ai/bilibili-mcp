@@ -12,11 +12,51 @@ import {
 } from "./limits.js";
 import { exposesCredential, parseService, serviceKey, type LocalService } from "./service-config.js";
 
+const SEGMENT_END_TOLERANCE_SECONDS = 2;
+
+interface LoopbackTarget {
+  readonly hostname: "127.0.0.1" | "::1";
+  readonly family: 4 | 6;
+}
+
+class ConnectionRefusedError extends Error {
+  constructor(readonly causeError: unknown) {
+    super("Loopback connection refused.");
+  }
+}
+
 function invalid(): never {
   throw new AsrError("ASR_OUTPUT_INVALID", "Invalid local service response.");
 }
 
+function isConnectionRefused(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  if ("code" in error && error.code === "ECONNREFUSED") return true;
+  if ("errors" in error && Array.isArray(error.errors)) {
+    return error.errors.some((item: unknown) => isConnectionRefused(item));
+  }
+  if ("cause" in error) return isConnectionRefused(error.cause);
+  return false;
+}
+
+function resolveLoopbackTargets(endpoint: URL): readonly LoopbackTarget[] {
+  if (endpoint.hostname === "127.0.0.1") {
+    return [{ hostname: "127.0.0.1", family: 4 }];
+  }
+  if (endpoint.hostname === "[::1]") {
+    return [{ hostname: "::1", family: 6 }];
+  }
+  if (endpoint.hostname === "localhost") {
+    return [
+      { hostname: "127.0.0.1", family: 4 },
+      { hostname: "::1", family: 6 },
+    ];
+  }
+  throw new AsrError("ASR_NOT_READY", "Invalid local service configuration.");
+}
+
 function parseResponse(body: Buffer, plain: boolean, duration: number, key?: string, probe = false) {
+  if (!Number.isFinite(duration) || duration < 0) return invalid();
   let data: unknown;
   try {
     const value = new TextDecoder("utf-8", { fatal: true }).decode(body);
@@ -24,16 +64,19 @@ function parseResponse(body: Buffer, plain: boolean, duration: number, key?: str
   } catch {
     return invalid();
   }
-  if (!data || typeof data !== "object" || "error" in data) return invalid();
-  const rows: unknown = "segments" in data ? data.segments : [];
+  if (!data || typeof data !== "object" || Array.isArray(data) || "error" in data) return invalid();
+  const rawSegments: unknown = "segments" in data ? data.segments : undefined;
+  const rows: unknown = rawSegments === undefined || rawSegments === null ? [] : rawSegments;
   if (!Array.isArray(rows) || rows.length > MAX_ASR_SEGMENTS) return invalid();
+  const maxEnd = duration + SEGMENT_END_TOLERANCE_SECONDS;
   const segments: SubtitleBodyItem[] = [];
   let chars = 0;
-  for (const item of rows as unknown[]) {
+  for (const rawItem of rows) {
+    const item: unknown = rawItem;
     if (!item || typeof item !== "object" || !("start" in item) || !("end" in item) || !("text" in item)) return invalid();
     const { start, end, text } = item;
     if (typeof start !== "number" || typeof end !== "number" || !Number.isFinite(start) || !Number.isFinite(end) ||
-        start < (segments.at(-1)?.from ?? 0) || end <= start || end > duration ||
+        start < (segments.at(-1)?.from ?? 0) || end <= start || end > maxEnd ||
         typeof text !== "string" || text.length > 10_000) return invalid();
     const content = sanitizeRemoteText(text).trim();
     chars += content.length;
@@ -41,6 +84,9 @@ function parseResponse(body: Buffer, plain: boolean, duration: number, key?: str
     segments.push({ from: start, to: end, content });
   }
   if (segments.length) {
+    if ("text" in data && typeof data.text === "string" && exposesCredential(sanitizeRemoteText(data.text), key)) {
+      return invalid();
+    }
     const parts = segments.map(item => item.content);
     if (exposesCredential(parts.join(""), key) || exposesCredential(parts.join("\n"), key)) return invalid();
     return { segments, timing: "speech_segment" as const };
@@ -66,6 +112,82 @@ async function receive(response: http.IncomingMessage) {
   return { body: Buffer.concat(chunks), plain: mime === "text/plain" };
 }
 
+async function sendAttempt(
+  target: LoopbackTarget,
+  port: number,
+  audio: string | Buffer,
+  length: number,
+  header: Buffer,
+  footer: Buffer,
+  boundary: string,
+  key: string | undefined,
+  parentSignal: AbortSignal,
+) {
+  throwIfAborted(parentSignal);
+  const attemptController = new AbortController();
+  const detach = linkAbortSignal(parentSignal, attemptController);
+  const { signal } = attemptController;
+  const agent = new http.Agent({ keepAlive: false });
+  let responded = false;
+  let requestError: unknown;
+  try {
+    const request = http.request({
+      agent,
+      signal,
+      method: "POST",
+      path: "/v1/audio/transcriptions",
+      hostname: target.hostname,
+      family: target.family,
+      port,
+      headers: {
+        "Content-Type": "multipart/form-data; boundary=" + boundary,
+        "Content-Length": header.length + length + footer.length,
+        ...(key && { authorization: "Bearer " + key }),
+      },
+    });
+    const responsePromise = new Promise<http.IncomingMessage>((resolve, reject) => {
+      request.once("response", (res) => {
+        responded = true;
+        resolve(res);
+      });
+      request.once("error", (err) => {
+        requestError = err;
+        reject(err);
+      });
+    });
+    async function* parts() {
+      yield header;
+      if (Buffer.isBuffer(audio)) yield audio;
+      else yield* fs.createReadStream(audio, { end: length - 1, signal });
+      yield footer;
+    }
+    const receivePromise = responsePromise.then(receive);
+    const uploadPromise = pipeline(parts(), request, { signal });
+    receivePromise.catch(() => {});
+    uploadPromise.catch(() => {});
+    try {
+      const [result] = await Promise.all([receivePromise, uploadPromise]);
+      return result;
+    } catch (error) {
+      attemptController.abort();
+      const [receiveOutcome] = await Promise.allSettled([receivePromise, uploadPromise]);
+      if (!responded && !parentSignal.aborted && isConnectionRefused(requestError ?? error)) {
+        throw new ConnectionRefusedError(requestError ?? error);
+      }
+      if (receiveOutcome.status === "rejected" && receiveOutcome.reason instanceof AsrError) {
+        throw receiveOutcome.reason;
+      }
+      if (error instanceof AsrError) throw error;
+      if (requestError !== undefined) throw requestError;
+      throw error;
+    }
+  } finally {
+    detach();
+    attemptController.abort();
+    agent.destroy();
+  }
+}
+
 export async function transcribeService(
   input: LocalService, audio: string | Buffer, duration: number,
   options: { signal?: AbortSignal; timeoutMs?: number } = {},
@@ -75,7 +197,8 @@ export async function transcribeService(
   const key = serviceKey(service);
   throwIfAborted(options.signal);
   const endpoint = new URL(service.endpoint);
-  const ipv6 = endpoint.hostname === "[::1]";
+  const targets = resolveLoopbackTargets(endpoint);
+  const port = Number(endpoint.port || 80);
   const boundary = randomUUID();
   const probe = Buffer.isBuffer(audio);
   const ext = probe ? "wav" : "m4a";
@@ -90,31 +213,36 @@ export async function transcribeService(
   const detach = linkAbortSignal(options.signal, controller);
   const { signal } = controller;
   const timeout = setTimeout(() => controller.abort(), Math.min(options.timeoutMs ?? ASR_TRANSCRIPTION_TIMEOUT_MS, ASR_TRANSCRIPTION_TIMEOUT_MS));
-  const agent = new http.Agent({ keepAlive: false });
   try {
     const length = probe ? audio.length : fs.statSync(audio).size;
     if (!length || length > MAX_ASR_AUDIO_BYTES) throw new AsrError("ASR_LIMIT_EXCEEDED", "Invalid audio size.");
-    const request = http.request({
-      agent, signal, method: "POST", path: "/v1/audio/transcriptions",
-      hostname: ipv6 ? "::1" : "127.0.0.1", family: ipv6 ? 6 : 4, port: Number(endpoint.port || 80),
-      headers: {
-        "Content-Type": "multipart/form-data; boundary=" + boundary,
-        "Content-Length": header.length + length + footer.length,
-        ...(key && { authorization: "Bearer " + key }),
-      },
-    });
-    const response = new Promise<http.IncomingMessage>((resolve, reject) => {
-      request.once("response", resolve);
-      request.once("error", reject);
-    });
-    async function* parts() {
-      yield header;
-      if (Buffer.isBuffer(audio)) yield audio;
-      else yield* fs.createReadStream(audio, { end: length - 1, signal });
-      yield footer;
+    let payload: { body: Buffer; plain: boolean } | undefined;
+    for (let index = 0; index < targets.length; index++) {
+      try {
+        payload = await sendAttempt(
+          targets[index],
+          port,
+          audio,
+          length,
+          header,
+          footer,
+          boundary,
+          key,
+          signal,
+        );
+        break;
+      } catch (error) {
+        const canFallback =
+          index + 1 < targets.length &&
+          error instanceof ConnectionRefusedError &&
+          !signal.aborted;
+        if (!canFallback) {
+          throw error instanceof ConnectionRefusedError ? error.causeError : error;
+        }
+      }
     }
-    const [{ body, plain }] = await Promise.all([response.then(receive), pipeline(parts(), request, { signal })]);
-    const { timing, ...result } = parseResponse(body, plain, duration, key ?? process.env.BILIBILI_ASR_SERVICE_KEY, probe);
+    if (!payload) throw new AsrError("ASR_TRANSCRIPTION_FAILED", "Local service unavailable.", true);
+    const { timing, ...result } = parseResponse(payload.body, payload.plain, duration, key ?? process.env.BILIBILI_ASR_SERVICE_KEY, probe);
     return {
       ...result,
       asr: { provider: "local_service" as const, ownership: "user" as const, model: service.model, timing },
@@ -128,6 +256,5 @@ export async function transcribeService(
     clearTimeout(timeout);
     detach();
     controller.abort();
-    agent.destroy();
   }
 }

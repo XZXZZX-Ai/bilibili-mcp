@@ -1,9 +1,8 @@
-export type AsrPreset = "on-demand" | "smart" | "local-first";
+export type AsrPreset = "on-demand" | "smart";
 
 export function recognitionPlan(preset: AsrPreset, fallback?: boolean, force?: boolean) {
   if (force) return "force";
   if (fallback !== undefined) return fallback ? "fallback" : "on-demand";
-  if (force === false && preset === "local-first") return "smart";
   return preset;
 }
 

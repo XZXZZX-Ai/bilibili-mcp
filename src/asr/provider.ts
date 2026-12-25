@@ -2,17 +2,16 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { modelFileManifest } from "./model-manifest.js";
-import { nanoFiles } from "./nano-manifest.js";
 import type { RecognitionRange } from "./whisper.js";
 import {
   buildLocalAsrSummary, deriveAsrPaths, readAsrState, resolveModelSpec, ASR_PINNED_RUNTIME,
-  ASR_CPU_EXECUTION_PROFILE, ASR_CUDA_EXECUTION_PROFILE, type LocalAsrSummary,
-  type AsrExecutionProfile, type AsrModelKey, type AsrPaths, type AsrState,
+  ASR_CPU_EXECUTION_PROFILE, ASR_CUDA_EXECUTION_PROFILE, RETIRED_FUNASR_GUIDANCE_EN, RETIRED_FUNASR_GUIDANCE_ZH,
+  type LocalAsrSummary, type AsrExecutionProfile, type AsrModelKey, type AsrPaths, type AsrState,
 } from "./state.js";
-import { hasLayout, hasNanoLayout, hasRuntime, readSelection, type ImportedModel, type NanoEnvironment } from "./selection.js";
+import { hasLayout, hasRuntime, readSelection, type ImportedModel, type RetiredSelection } from "./selection.js";
 import { serviceKey, type LocalService } from "./service-config.js";
 
-export type AsrProvider = WhisperProvider | NanoEnvironment | LocalService;
+export type AsrProvider = WhisperProvider | LocalService | RetiredSelection;
 
 export interface WhisperProvider {
   kind: "faster-whisper";
@@ -26,13 +25,6 @@ export type AsrProvenance = {
   ownership: "user";
   model: string;
   timing: "speech_segment" | "untimed";
-} | {
-  provider: "funasr";
-  ownership: "user";
-  model: "Fun-ASR-Nano-2512";
-  device: "cpu" | "cuda";
-  timing: "fixed_window";
-  window_seconds: 30;
 } | {
   provider: "faster-whisper";
   coverage?: RecognitionRange;
@@ -63,8 +55,12 @@ export function readAsrProvider(
   readState: (file: string) => AsrState = readAsrState,
 ): AsrProvider {
   const selected = readSelection(paths);
-  if (!selected) return { kind: "faster-whisper", paths, state: readState(paths.stateFile) };
-  if (selected.kind === "funasr" || selected.kind === "service") return selected;
+  if (!selected) {
+    const state = readState(paths.stateFile);
+    if (state.retiredProvider === "funasr") return { kind: "retired_funasr" };
+    return { kind: "faster-whisper", paths, state };
+  }
+  if (selected.kind === "service" || selected.kind === "retired_funasr") return selected;
   if (selected.kind === "invalid") {
     return { kind: "faster-whisper", paths, state: { kind: "incomplete" } };
   }
@@ -84,12 +80,11 @@ export function activeAsrSummary(readState = readAsrState, paths = deriveAsrPath
       device_readiness: ready ? "ready" : "not_ready", migration_status: null, failure_category: null,
     };
   }
-  if (provider.kind === "funasr") {
-    const ready = hasNanoLayout(provider);
+  if (provider.kind === "retired_funasr") {
     return {
-      provider: "funasr", model: "Fun-ASR-Nano-2512", timing: "fixed_window", ownership: "user",
-      status: ready ? "ready" : "incomplete", device: ready ? provider.device : null, compute_type: null,
-      device_readiness: ready ? "ready" : "not_ready", migration_status: null, failure_category: null,
+      retired_provider: "funasr", status: "incomplete", model: null, device: null, compute_type: null,
+      device_readiness: "not_ready", migration_status: null, failure_category: null,
+      guidance_en: RETIRED_FUNASR_GUIDANCE_EN, guidance_zh: RETIRED_FUNASR_GUIDANCE_ZH,
     };
   }
   const { state, ownership } = provider;
@@ -121,11 +116,8 @@ export function providerIdentity(
   if (provider.kind === "service") {
     return createHash("sha256").update(JSON.stringify([provider, configuredKey(provider)])).digest("hex");
   }
-  if (provider.kind === "funasr") {
-    const assets = hasNanoLayout(provider) && [
-      fileVersion(provider.python), ...nanoFiles.map(file => fileVersion(path.join(provider.directory, file.name))),
-    ];
-    return createHash("sha256").update(JSON.stringify([provider, assets])).digest("hex");
+  if (provider.kind === "retired_funasr") {
+    return createHash("sha256").update("retired_funasr").digest("hex");
   }
   const { kind, paths, state, ownership } = provider;
   const assets = ownership && state.modelKey &&

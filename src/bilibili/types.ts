@@ -187,7 +187,14 @@ export interface SubtitleVerification {
   tracks_checked: number;
   rejected: RejectedTrack[];
   checks: ("nonempty" | "stable" | "duration" | "zh_script" | "signed_in")[];
-  limitations: ("audio_not_checked" | "duration_unknown" | "sparse_cues" | "too_few_letters" | "ai_excluded")[];
+  limitations: (
+    | "audio_not_checked"
+    | "duration_unknown"
+    | "sparse_cues"
+    | "too_few_letters"
+    | "ai_excluded"
+    | "tracks_capped"
+  )[];
 }
 
 // 视频转录数据类型

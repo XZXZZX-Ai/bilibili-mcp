@@ -6,15 +6,6 @@ import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 
 import { modelFixtureBody, modelFixtureManifest } from "./fixtures/asr-model.js";
 
-vi.mock("../src/asr/nano-manifest.js", async () => {
-  const { createHash } = await import("node:crypto");
-  return {
-    nanoFiles: ["model.pt", "config.yaml", "Qwen3-0.6B/config.json"].map(name => ({
-      name, size: name.length, sha256: createHash("sha256").update(name).digest("hex"),
-    })),
-  };
-});
-
 vi.mock("../src/asr/model-manifest.js", async () => ({
   modelFileManifest: (await import("./fixtures/asr-model.js")).modelFixtureManifest,
 }));
@@ -99,9 +90,9 @@ beforeAll(async () => {
   }));
   child.mockImplementation((_exe, args, options) => {
     launched.push(args[4]);
-    if (args[7] !== "probe") expect(fs.statSync(args[4]).size).toBe(2);
+    expect(fs.statSync(args[4]).size).toBe(2);
     const samples = args.length === 10 ? Number(args[8]) - Number(args[7]) : Math.round(upstream.duration * 16000);
-    const response = args[7] === "probe" ? output(16000, []) : output(samples);
+    const response = output(samples);
     const write = "setTimeout(() => process.stdout.write(" + JSON.stringify(response) + "), " + delay + ")";
     return spawn(process.execPath, ["-e", command || write], options);
   });
@@ -492,15 +483,13 @@ it("rejects directory escapes and invalid local associations without running dis
   }
 });
 
-it.each(["import", "nano"])("invalidates a cached transcript after same-size weight changes (%s)", async kind => {
-  const { importModel, connectNano, unlinkProvider } = await import("../src/asr/management.js");
-  const nano = nanoFixture();
-  const dir = kind === "import" ? fixtureModel(path.join(home, "changed-cached"), "base") : nano.directory;
-  if (kind === "import") await importModel(dir, "cpu");
-  else await connectNano(nano);
+it("invalidates a cached transcript after same-size imported weight changes", async () => {
+  const { importModel, unlinkProvider } = await import("../src/asr/management.js");
+  const dir = fixtureModel(path.join(home, "changed-cached"), "base");
+  await importModel(dir, "cpu");
   try {
     expect(await transcript({ force_asr: true })).toMatchObject({ transcript: "中文 API" });
-    const file = path.join(dir, kind === "import" ? "model.bin" : "model.pt");
+    const file = path.join(dir, "model.bin");
     fs.writeFileSync(file, "x".repeat(fs.statSync(file).size));
     expect(await transcript({ fallback_to_asr: true })).toMatchObject({ code: "ASR_NOT_READY" });
     expect(await transcript({ force_asr: true })).toMatchObject({ code: "ASR_NOT_READY" });
@@ -524,132 +513,86 @@ it("rejects same-size imported weight changes before playback", async () => {
   }
 });
 
-function nanoFixture() {
-  const root = path.join(home, "existing");
-  const python = path.join(root, process.platform === "win32" ? "python.exe" : "python3");
-  const directory = path.join(root, "nano");
-  fs.mkdirSync(path.join(directory, "Qwen3-0.6B"), { recursive: true });
-  fs.writeFileSync(python, Buffer.from(process.platform === "win32" ? "4d5a0000" : "7f454c46", "hex"));
-  for (const name of ["model.pt", "config.yaml", "Qwen3-0.6B/config.json"]) {
-    fs.writeFileSync(path.join(directory, name), name);
-  }
-  return { python, directory, kind: "funasr", device: "cpu" } as const;
-}
+it("retires Fun-ASR-Nano adapter modules and handles legacy saved associations and states gracefully with bilingual guidance", async () => {
+  expect(fs.existsSync(new URL("../src/asr/nano.ts", import.meta.url))).toBe(false);
+  expect(fs.existsSync(new URL("../src/asr/nano-manifest.ts", import.meta.url))).toBe(false);
 
-it("probes original Nano, isolates credentials and preserves an external installation on disconnect", async () => {
-  const { connectNano, testProvider, unlinkProvider } = await import("../src/asr/management.js");
+  const management = await import("../src/asr/management.js");
+  expect("connectNano" in management).toBe(false);
+
+  const { deriveAsrPaths, readAsrState, writeAsrState } = await import("../src/asr/state.js");
   const { activeAsrSummary } = await import("../src/asr/provider.js");
-  const config = nanoFixture();
-  const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline"));
-  const secret = "fixture-private-value";
-  process.env.BILIBILI_SESSDATA = secret;
-  try {
-    await connectNano(config);
-    expect(activeAsrSummary()).toMatchObject({ model: "Fun-ASR-Nano-2512", ownership: "user", status: "ready" });
-    expect(child).toHaveBeenCalledOnce();
-    await testProvider();
-    expect(child).toHaveBeenCalledTimes(2);
-    await expect(transcript({ force_asr: true, query: "API" })).resolves.toMatchObject({ code: "ASR_TIMING_UNSUPPORTED" });
-    expect(playback).not.toHaveBeenCalled();
-    const result = await transcript({ force_asr: true });
-    expect(result).toMatchObject({
-      data_source: "asr", transcript: "中文 API",
-      asr: { provider: "funasr", model: "Fun-ASR-Nano-2512", timing: "fixed_window", window_seconds: 30 },
-    });
-    expect(JSON.stringify(result)).not.toContain(config.directory);
-    for (const args of [{ include_timestamps: true }, { start_seconds: 3 }, { query: "API" }]) {
-      expect(await transcript({ force_asr: true, ...args })).toMatchObject({ code: "ASR_TIMING_UNSUPPORTED" });
-    }
-    expect(playback).toHaveBeenCalledOnce();
-    expect(child).toHaveBeenCalledTimes(3);
-    for (const [exe, args, opts] of child.mock.calls) {
-      expect(exe).toBe(config.python);
-      expect(args.slice(0, 2)).toEqual(["-IB", "-c"]);
-      expect(args[2]).toContain("trust_remote_code=False");
-      expect(args[2]).toContain("disable_update=True");
-      expect(args[2]).toContain("MEMORY_LIMIT");
-      expect(args[2]).not.toContain("pip install");
-      expect(args[3]).toBe(config.directory);
-      expect(opts.shell).toBe(false);
-      expect(opts.env.HF_HUB_OFFLINE).toBe("1");
-      expect(JSON.stringify(opts)).not.toContain(secret);
-    }
-    expect(fetch).not.toHaveBeenCalled();
-  } finally {
-    fetch.mockRestore();
-    delete process.env.BILIBILI_SESSDATA;
-    unlinkProvider();
-  }
-  expect(fs.readFileSync(config.python).toString("hex")).toBe(process.platform === "win32" ? "4d5a0000" : "7f454c46");
-  expect(fs.readFileSync(path.join(config.directory, "model.pt"), "utf8")).toBe("model.pt");
-});
-
-it("rejects injected commands, ONNX substitutions, changed weights and broken Nano dependencies", async () => {
-  const { connectNano } = await import("../src/asr/management.js");
-  const { providerIdentity, readAsrProvider } = await import("../src/asr/provider.js");
-  const before = providerIdentity(readAsrProvider());
-  const config = nanoFixture();
-  for (const python of [config.python + " -c x", config.python + ".cmd", "python"]) {
-    await expect(connectNano({ ...config, python })).rejects.toThrow();
-  }
-  const pt = path.join(config.directory, "model.pt");
-  fs.renameSync(pt, pt + ".onnx");
-  await expect(connectNano(config)).rejects.toThrow();
-  fs.writeFileSync(pt, "modified");
-  await expect(connectNano(config)).rejects.toThrow();
-  expect(child).not.toHaveBeenCalled();
-  fs.writeFileSync(pt, "model.pt");
-  for (const invalid of ["process.exit(41)", "process.stdout.write('bad output')"]) {
-    command = invalid;
-    await expect(connectNano(config)).rejects.toThrow(/FunASR/);
-    expect(providerIdentity(readAsrProvider())).toBe(before);
-  }
-});
-
-it("cancels a Nano child, removes scratch files and never commits invalid results", async () => {
-  const { connectNano, unlinkProvider } = await import("../src/asr/management.js");
-  const { transcribeVideoPart } = await import("../src/asr/transcription.js");
-  await connectNano(nanoFixture());
-  try {
-    command = "setInterval(() => {}, 10000)";
-    const controller = new AbortController();
-    const operation = transcribeVideoPart({ bvid: "BV1T6PQzQErF", cid: 7, durationSeconds: 12 }, {}, controller.signal);
-    await vi.waitFor(() => expect(child).toHaveBeenCalledTimes(2));
-    controller.abort();
-    await expect(operation).rejects.toMatchObject({ name: "AbortError" });
-    command = "process.stdout.write('malformed')";
-    expect(await transcript({ force_asr: true })).toMatchObject({ code: "ASR_OUTPUT_INVALID" });
-    command = "";
-    expect((await transcript({ force_asr: true })).transcript).toBe("中文 API");
-  } finally {
-    unlinkProvider();
-  }
-});
-
-it("requires an explicit trust confirmation for Nano and gives actionable local failure guidance", async () => {
+  const { buildDoctorStatus } = await import("../src/cli.js");
   const { manageAsr } = await import("../src/cli-asr.js");
-  const { activeAsrSummary } = await import("../src/asr/provider.js");
-  const { unlinkProvider } = await import("../src/asr/management.js");
-  const { python, directory } = nanoFixture();
+  const paths = deriveAsrPaths();
+  const associationFile = paths.root + ".local.json";
+  const secretDir = path.join(home, "private-legacy-funasr-dir");
+  const secretPython = path.join(secretDir, process.platform === "win32" ? "python.exe" : "python3");
+
+  fs.writeFileSync(associationFile, JSON.stringify({
+    kind: "funasr",
+    directory: secretDir,
+    python: secretPython,
+    device: "cuda",
+  }), { mode: 0o600 });
+
   const log = vi.spyOn(console, "log").mockImplementation(() => {});
-  const error = vi.spyOn(console, "error").mockImplementation(() => {});
-  const run = (...answers: string[]) => manageAsr(async () => answers.shift() ?? "", "auto");
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
   try {
-    await run("nano", python, directory, "cuda", "n");
+    const summary = activeAsrSummary();
+    expect(summary).toMatchObject({
+      status: "incomplete",
+      retired_provider: "funasr",
+      model: null,
+      device: null,
+      device_readiness: "not_ready",
+    });
+    expect(summary.guidance_en).toMatch(/Fun-ASR-Nano.*retired.*loopback.*OpenAI.*\/v1\/audio\/transcriptions.*managed/i);
+    expect(summary.guidance_zh).toMatch(/Fun-ASR-Nano.*退役.*回环.*OpenAI.*\/v1\/audio\/transcriptions.*托管/);
+
+    const doctor = buildDoctorStatus();
+    expect(doctor.asr.retired_provider).toBe("funasr");
+    expect(doctor.next_steps.join(" ")).toContain("/v1/audio/transcriptions");
+    expect(doctor.next_steps.join(" ")).toContain("回环");
+    expect(JSON.stringify(doctor)).not.toContain("private-legacy-funasr-dir");
+
+    const forced = await transcript({ force_asr: true });
+    expect(forced).toMatchObject({ error: true, code: "ASR_NOT_READY", user_action_required: true });
+    expect(forced.message_en + " " + forced.next_steps_en.join(" ")).toMatch(/Fun-ASR-Nano.*loopback.*OpenAI.*managed/i);
+    expect(forced.message_zh + " " + forced.next_steps_zh.join(" ")).toMatch(/Fun-ASR-Nano.*回环.*OpenAI.*托管/);
+    expect(JSON.stringify(forced)).not.toContain("private-legacy-funasr-dir");
+
+    const ranged = await transcript({ force_asr: true, start_seconds: 1, end_seconds: 5 });
+    expect(ranged).toMatchObject({ error: true, code: "ASR_NOT_READY" });
+
     expect(child).not.toHaveBeenCalled();
-    command = "process.exit(41)";
-    await expect(run("nano", python, directory, "cuda", "y")).rejects.toThrow();
-    expect(error.mock.calls.flat().join(" ")).toContain("PyAV");
-    command = "";
-    await run("nano", python, directory, "cuda", "y");
-    expect(activeAsrSummary()).toMatchObject({ provider: "funasr", device: "cuda", timing: "fixed_window" });
-    await run("doctor");
-    expect(log.mock.calls.flat().join(" ")).toContain("30 秒");
-    expect(JSON.stringify([log.mock.calls, error.mock.calls])).not.toContain("existing");
+    expect(playback).not.toHaveBeenCalled();
+
+    await expect(management.testProvider()).rejects.toThrow(/Fun-ASR-Nano/);
+
+    const runManage = (...answers: string[]) => manageAsr(async () => answers.shift() ?? "", "auto");
+    await expect(runManage("nano")).rejects.toThrow(/Fun-ASR-Nano/);
+    const menuText = log.mock.calls.flat().join("\n");
+    expect(menuText).not.toContain("nano 连接现有");
+    expect(menuText).toContain("回环");
+    expect(err.mock.calls.flat().join("\n")).toContain("/v1/audio/transcriptions");
+
+    await runManage("unlink");
+    expect(fs.existsSync(associationFile)).toBe(false);
+
+    fs.writeFileSync(paths.stateFile, JSON.stringify({
+      kind: "ready",
+      version: 2,
+      provider: "funasr",
+      model: "Fun-ASR-Nano-2512",
+    }), { mode: 0o600 });
+    expect(readAsrState(paths.stateFile)).toMatchObject({ kind: "incomplete", retiredProvider: "funasr" });
+    expect(activeAsrSummary().retired_provider).toBe("funasr");
+    writeAsrState(paths.stateFile, "tiny");
   } finally {
     log.mockRestore();
-    error.mockRestore();
-    unlinkProvider();
+    err.mockRestore();
+    fs.rmSync(associationFile, { force: true });
   }
 });
 
@@ -792,11 +735,19 @@ it.each(["tool", "direct"])("never uploads audio if setup disconnects the select
 });
 
 it("cancels management probes on Ctrl+C without switching providers", async () => {
+  const { once } = await import("node:events");
+  const { createServer } = await import("node:http");
   const { setupCredentials } = await import("../src/cli.js");
   const { readSelection } = await import("../src/asr/selection.js");
   const { deriveAsrPaths } = await import("../src/asr/state.js");
-  const { python, directory } = nanoFixture();
-  const answers = ["m", "nano", python, directory, "cpu", "y"];
+  let requests = 0;
+  const slowServer = createServer((_req, _res) => {
+    requests += 1;
+  }).listen(0, "127.0.0.1");
+  await once(slowServer, "listening");
+  const addr = slowServer.address();
+  if (!addr || typeof addr === "string") throw new Error("no listener");
+  const answers = ["m", "service", `http://127.0.0.1:${addr.port}`, "local-asr", "n", "", "y"];
   const originalTTY = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
   const exit = process.exitCode;
   const log = vi.spyOn(console, "log").mockImplementation(() => {});
@@ -804,9 +755,8 @@ it("cancels management probes on Ctrl+C without switching providers", async () =
   const count = process.listenerCount("SIGINT");
   try {
     Object.defineProperty(process.stdin, "isTTY", { configurable: true, value: true });
-    command = "setTimeout(() => process.stdout.write(" + JSON.stringify(success) + "), 600)";
     const done = setupCredentials(undefined, undefined, async () => answers.shift() ?? "", { asr: true });
-    await vi.waitFor(() => expect(child).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(requests).toBe(1));
     process.emit("SIGINT");
     await done;
     expect(readSelection(deriveAsrPaths())).toBeUndefined();
@@ -815,6 +765,8 @@ it("cancels management probes on Ctrl+C without switching providers", async () =
   } finally {
     const { unlinkProvider } = await import("../src/asr/management.js");
     unlinkProvider();
+    slowServer.closeAllConnections();
+    slowServer.close();
     log.mockRestore();
     error.mockRestore();
     process.exitCode = exit;
@@ -1010,10 +962,11 @@ const human = { lan: "zh-Hans", subtitle_url: "track-A" };
 const alternate = { lan: "zh", subtitle_url: "track-B" };
 const eligible = { body: [{ from: 1, to: 2, content: "字幕内容" }] };
 
-it("requires explicit opt-in through setup and respects refusal even with a cached ASR track", async () => {
+it("requires explicit opt-in through setup, downgrades legacy local-first on read, and rejects local-first in setup", async () => {
   const { deriveAsrPaths, writeAsrState } = await import("../src/asr/state.js");
-  const { getVideoSubtitle } = await import("../src/bilibili/client.js");
-  writeAsrState(deriveAsrPaths().stateFile, "tiny");
+  const { choosePreset } = await import("../src/cli-asr.js");
+  const paths = deriveAsrPaths();
+  writeAsrState(paths.stateFile, "tiny");
   expect(await setPreset("smart", "n")).toBe("on-demand");
   expect(await transcript({})).toMatchObject({ code: "SUBTITLE_UNAVAILABLE" });
   expect(await setPreset("smart")).toBe("smart");
@@ -1022,19 +975,31 @@ it("requires explicit opt-in through setup and respects refusal even with a cach
   expect(await transcript({ fallback_to_asr: false })).toMatchObject({ code: "SUBTITLE_UNAVAILABLE" });
   expect(await transcript({ fallback_to_asr: false, fallback_to_description: true })).toMatchObject({ data_source: "description" });
   expect(await transcript({ fallback_to_asr: false, fallback_to_description: true, query: "API" })).toMatchObject({ code: "SUBTITLE_UNAVAILABLE" });
-  expect(await setPreset("local-first")).toBe("local-first");
-  vi.mocked(getVideoSubtitle).mockClear();
-  expect(await transcript({})).toMatchObject({ data_source: "asr" });
   expect(await transcript({ force_asr: true, fallback_to_asr: false })).toMatchObject({ data_source: "asr" });
-  expect(getVideoSubtitle).not.toHaveBeenCalled();
-  expect(await transcript({ fallback_to_asr: false })).toMatchObject({ code: "SUBTITLE_UNAVAILABLE" });
   expect(await transcript({}, undefined, "get_video_info")).toMatchObject({ data_source: "description" });
+
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  try {
+    await expect(choosePreset(async () => "local-first")).rejects.toThrow("未知模式");
+    expect(log.mock.calls.flat().join("\n")).not.toContain("local-first");
+  } finally {
+    log.mockRestore();
+  }
+
+  fs.writeFileSync(paths.root + ".policy.json", '"local-first"', { mode: 0o600 });
+  upstream.tracks = [human];
+  upstream.content.mockResolvedValue(eligible);
+  expect(await transcript({})).toMatchObject({ data_source: "subtitle", transcript: "字幕内容" });
+
+  const { sessionTranscriptCache } = await import("../src/bilibili/session-transcript-cache.js");
+  sessionTranscriptCache.clear();
   expect(await setPreset("on-demand")).toBe("on-demand");
+  upstream.tracks = [];
   expect(await transcript({})).toMatchObject({ code: "SUBTITLE_UNAVAILABLE" });
   expect(child).toHaveBeenCalledOnce();
 });
 
-it("rechecks Smart subtitles before an ASR cache hit and never expands uncertainty or empty matches", async () => {
+it("rechecks Smart subtitles before an ASR cache hit and falls back cleanly when >3 tracks are capped", async () => {
   const { deriveAsrPaths, writeAsrState } = await import("../src/asr/state.js");
   writeAsrState(deriveAsrPaths().stateFile, "base");
   expect(await setPreset("smart")).toBe("smart");
@@ -1046,11 +1011,19 @@ it("rechecks Smart subtitles before an ASR cache hit and never expands uncertain
   });
   expect(await transcript({})).toMatchObject({ data_source: "subtitle", transcript: "字幕内容" });
   expect(upstream.content).toHaveBeenCalledTimes(2);
-  expect(await setPreset("local-first")).toBe("local-first");
-  expect(await transcript({ force_asr: false })).toMatchObject({ data_source: "subtitle" });
-  expect(await transcript({ fallback_to_asr: true })).toMatchObject({ data_source: "subtitle" });
-  expect(await transcript({})).toMatchObject({ data_source: "asr" });
-  expect(playback).toHaveBeenCalledOnce();
+
+  const { sessionTranscriptCache } = await import("../src/bilibili/session-transcript-cache.js");
+  sessionTranscriptCache.clear();
+  upstream.tracks = [
+    { lan: "zh-Hans", subtitle_url: "cap-1" },
+    { lan: "zh-CN", subtitle_url: "cap-2" },
+    { lan: "zh-Hant", subtitle_url: "cap-3" },
+    { lan: "en", subtitle_url: "cap-4" },
+  ];
+  upstream.content.mockClear();
+  upstream.content.mockResolvedValue({ body: [] });
+  expect(await transcript({})).toMatchObject({ data_source: "asr", transcript: "中文 API" });
+  expect(upstream.content).toHaveBeenCalledTimes(3);
 });
 
 it("uses Smart only after the last eligible track and never for HTTP or login errors", async () => {
@@ -1076,12 +1049,15 @@ it("blocks excess automatic work before migration, audio or temp files and retai
   const { stateFile } = deriveAsrPaths();
   fs.rmSync(stateFile, { force: true });
   upstream.duration = 121;
-  expect(await setPreset("local-first")).toBe("local-first");
+  expect(await setPreset("smart")).toBe("smart");
   expect(await transcript({})).toMatchObject({ code: "ASR_NOT_READY" });
   writeAsrState(stateFile, "small", { executionProfile: ASR_CUDA_EXECUTION_PROFILE, profile: "mandarin" });
   const over = await transcript({});
   expect(over).toMatchObject({ code: "ASR_BUDGET_EXCEEDED", user_action_required: true });
-  for (const hint of ["force_asr", "start_seconds", "get_video_info"]) expect(over.next_steps_zh.join(" ")).toContain(hint);
+  for (const hint of ["fallback_to_asr: true", "start_seconds", "get_video_info"]) {
+    expect(over.next_steps_zh.join(" ")).toContain(hint);
+  }
+  expect(JSON.stringify(over)).not.toContain("force_asr");
   expect(playback).not.toHaveBeenCalled();
   expect(verifyInstalledDeviceReadiness).not.toHaveBeenCalled();
   expect(child).not.toHaveBeenCalled();
@@ -1207,7 +1183,7 @@ it("charges actual padded work on an import, including one-sided ranges, with wh
   const directory = fixtureModel(path.join(home, "range-import"), "base");
   await importModel(directory, "cpu");
   try {
-    expect(await setPreset("local-first")).toBe("local-first");
+    expect(await setPreset("smart")).toBe("smart");
     upstream.duration = 7201;
     expect(await transcript({ force_asr: true, end_seconds: 1 })).toMatchObject({ code: "ASR_LIMIT_EXCEEDED" });
     upstream.duration = 7200;

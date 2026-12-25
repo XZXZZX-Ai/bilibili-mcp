@@ -3295,11 +3295,10 @@ describe("runAsrInstallation device readiness", () => {
     }
   });
 
-  it("retains an unclaimed runtime and same-name foreign files after a successful install", async () => {
+  it("prunes displaced .venv-backup-* while retaining same-name foreign model files after a successful install", async () => {
     const root = readyInstall("tiny");
     const paths = deriveAsrPaths(root);
-    const extra = "unowned.txt";
-    fs.writeFileSync(path.join(paths.venv, extra), "keep");
+    fs.writeFileSync(path.join(paths.venv, "unowned.txt"), "old-runtime");
     fs.unlinkSync(paths.stateFile);
     const spawnFn = mockInstallerSpawn(async (_file, args) => {
       materializeMockVenv(args);
@@ -3307,13 +3306,14 @@ describe("runAsrInstallation device readiness", () => {
     });
     try {
       expect((await runAsrInstallation({ asrBase: root, spawnFn })).success).toBe(true);
-      const backup = fs.readdirSync(root).find(name => name.startsWith(".venv-backup-"));
-      expect(backup).toBeDefined();
-      expect(fs.readFileSync(path.join(root, backup!, extra), "utf8")).toBe("keep");
+      expect(fs.readdirSync(root).filter(name => name.startsWith(".venv-backup-"))).toEqual([]);
       expect((await runAsrInstallation({ asrBase: root, modelKey: "tiny", spawnFn })).success).toBe(true);
+      expect(fs.readdirSync(root).filter(name => name.startsWith(".venv-backup-"))).toEqual([]);
       fs.writeFileSync(path.join(paths.model, "model.bin"), "not owned");
       expect((await runAsrInstallation({ asrBase: root, spawnFn })).success).toBe(true);
+      expect(fs.readdirSync(root).filter(name => name.startsWith(".venv-backup-"))).toEqual([]);
       const previous = fs.readdirSync(root).filter(name => name.startsWith(".models-backup-"));
+      expect(previous.length).toBeGreaterThan(0);
       expect(previous.map(dir => fs.readFileSync(path.join(root, dir, "model.bin"), "utf8"))).toContain("not owned");
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
@@ -3558,20 +3558,83 @@ describe("runAsrInstallation device readiness", () => {
     }
   });
 
-  it("keeps user additions inside a previously ready managed runtime", async () => {
+  it("auto-prunes obsolete .venv-backup-* directories strictly inside the managed ASR root after publication", async () => {
     const root = readyInstall();
-    fs.writeFileSync(path.join(root, "venv", "keep.me"), "external");
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "asr-outside-venv-backup-"));
+    const outsideKeep = path.join(outside, "external.txt");
+    fs.writeFileSync(outsideKeep, "must-survive");
+    const staleBackup = path.join(root, ".venv-backup-legacy-residue");
+    fs.mkdirSync(staleBackup, { recursive: true });
+    fs.writeFileSync(path.join(staleBackup, "old.txt"), "stale");
+    const siblingOutside = path.join(path.dirname(root), `.venv-backup-sibling-${path.basename(root)}`);
+    fs.mkdirSync(siblingOutside, { recursive: true });
+    fs.writeFileSync(path.join(siblingOutside, "sibling.txt"), "keep-sibling");
+    fs.symlinkSync(outside, path.join(root, ".venv-backup-link"), "junction");
+
     const spawnFn = mockInstallerSpawn(async (_file, args) => {
       materializeMockVenv(args);
       return { code: 0, stdout: "VERIFIED\n", stderr: "" };
     });
     try {
+      const failed = await runAsrInstallation({
+        asrBase: root,
+        devicePreference: "cpu",
+        spawnFn: mockInstallerSpawn(async (_file, args) => {
+          materializeMockVenv(args);
+          if (args.includes("venv") || args.includes("pip")) {
+            return { code: 0, stdout: "", stderr: "" };
+          }
+          return { code: 23, stdout: "FAILED:model_probe_failed\n", stderr: "" };
+        }),
+      });
+      expect(failed.success).toBe(false);
+      expect(fs.existsSync(staleBackup)).toBe(true);
+
       expect((await runAsrInstallation({ asrBase: root, spawnFn })).success).toBe(true);
-      const previous = fs.readdirSync(root).find(name => name.startsWith(".venv-backup-"));
-      expect(previous).toBeDefined();
-      expect(fs.readFileSync(path.join(root, previous!, "keep.me"), "utf8")).toBe("external");
+      expect(fs.existsSync(staleBackup)).toBe(false);
+      expect(fs.readdirSync(root).filter(name => name.startsWith(".venv-backup-") && name !== ".venv-backup-link")).toEqual([]);
+      expect(fs.readFileSync(outsideKeep, "utf8")).toBe("must-survive");
+      expect(fs.readFileSync(path.join(siblingOutside, "sibling.txt"), "utf8")).toBe("keep-sibling");
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
+      fs.rmSync(outside, { recursive: true, force: true });
+      fs.rmSync(siblingOutside, { recursive: true, force: true });
+    }
+  });
+
+  it("reports success when post-publication .venv-backup-* cleanup fails", async () => {
+    const root = readyInstall("tiny");
+    const spawnFn = mockInstallerSpawn((_file: string, args: string[]) => {
+      materializeMockVenv(args);
+      if (args.includes("venv") || args.includes("pip")) {
+        return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+      }
+      return Promise.resolve({ code: 0, stdout: "VERIFIED\n", stderr: "" });
+    });
+    let pruneAttempted = false;
+    const originalRmSync = fs.rmSync.bind(fs);
+    const rmSpy = vi.spyOn(fs, "rmSync").mockImplementation((candidate, options) => {
+      if (String(candidate).includes(".venv-backup-")) {
+        pruneAttempted = true;
+        throw new Error("venv backup cleanup denied");
+      }
+      return originalRmSync(candidate, options);
+    });
+    try {
+      const result = await runAsrInstallation({
+        asrBase: root,
+        devicePreference: "cpu",
+        spawnFn,
+      });
+      expect(pruneAttempted).toBe(true);
+      expect(result).toMatchObject({ success: true, executionProfile: CPU_PROFILE });
+      expect(readAsrState(path.join(root, "state.json"))).toMatchObject({
+        kind: "ready",
+        executionProfile: CPU_PROFILE,
+      });
+    } finally {
+      rmSpy.mockRestore();
+      originalRmSync(root, { recursive: true, force: true });
     }
   });
 

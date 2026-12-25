@@ -1,18 +1,20 @@
 import os from "node:os";
 import { AsrReadinessError, detectedNvidia, runAsrPreflight, supportsMandarin } from "./asr/installer.js";
-import { connectService, connectNano, discoverModels, importModel, removeManagedModel, testProvider, unlinkProvider } from "./asr/management.js";
+import { connectService, discoverModels, importModel, removeManagedModel, testProvider, unlinkProvider } from "./asr/management.js";
 import { activeAsrSummary } from "./asr/provider.js";
 import { hasRuntime, readPreset, savePreset } from "./asr/selection.js";
-import { deriveAsrPaths, readAsrState, type AsrDevicePreference, type AsrModelKey, type LocalAsrSummary } from "./asr/state.js";
+import {
+  deriveAsrPaths, readAsrState, RETIRED_FUNASR_GUIDANCE_EN, RETIRED_FUNASR_GUIDANCE_ZH,
+  type AsrDevicePreference, type AsrModelKey, type LocalAsrSummary,
+} from "./asr/state.js";
 
 export async function choosePreset(ask: (question: string) => Promise<string>) {
   console.log(`当前模式 ${readPreset()}，只影响 get_video_transcript。设置会保留到下一次更改。`);
   console.log("on-demand 按需转录（默认），仅在请求明确授权时识别。");
   console.log("smart 智能获取（推荐），先读字幕，仅在确认没有可用字幕时自动转录。");
-  console.log("local-first 本地转录优先，有字幕也会先尝试本地识别。");
   const choice = (await ask("输入模式名称，回车保持不变 > ")).trim().toLowerCase();
   if (!choice) return;
-  if (choice !== "on-demand" && choice !== "smart" && choice !== "local-first") throw new Error("未知模式。");
+  if (choice !== "on-demand" && choice !== "smart") throw new Error("未知模式。");
   if (choice !== "on-demand") {
     console.log("自动转录可能下载整段音频，交给当前或以后切换的本机模型或可信本机服务。");
     console.log("识别预算 120 秒，没有足够测速记录时，最多处理 120 秒音频。不会自动安装。");
@@ -65,10 +67,11 @@ export async function manageAsr(
   const managed = readAsrState(paths.stateFile);
   console.log(`当前模型 ${current.model ?? "无"} / ${current.device ?? "未验证"} / ${current.status}`);
   if (current.provider === "local_service") console.log("用户本机服务，时间精度依响应而定。诊断只检查配置。");
-  else if (current.provider === "funasr") console.log("用户环境，30 秒固定窗口，仅返回文本。解除关联将保留环境和权重。");
-  else console.log(current.ownership === "imported" ? "用户导入，语音分段，移除只会解除关联。" : "项目托管，语音分段。");
+  else if (current.retired_provider === "funasr") {
+    console.log(RETIRED_FUNASR_GUIDANCE_ZH);
+    console.log(RETIRED_FUNASR_GUIDANCE_EN);
+  } else console.log(current.ownership === "imported" ? "用户导入，语音分段，移除只会解除关联。" : "项目托管，语音分段。");
   console.log("service 连接可信本机转录服务 · unlink 断开并保留服务");
-  console.log("nano 连接现有 Fun-ASR-Nano-2512 环境（原始 model.pt）");
   console.log("find 自动发现 · import 导入目录 · managed 切回托管 · test 本地试跑 · doctor 诊断");
   console.log("repair 修复托管安装 · unlink 解除关联 · remove 移除托管权重 · 回车退出");
   const action = (await ask("管理操作 > ")).trim().toLowerCase();
@@ -91,19 +94,9 @@ export async function manageAsr(
     return;
   }
   if (action === "nano") {
-    const python = (await ask("受信任的 Python 可执行文件绝对路径 > ")).trim();
-    const directory = (await ask("原始模型目录绝对路径，不支持 ONNX > ")).trim();
-    const device = preference === "auto" ? (await ask("选择已配置的设备 cpu 或 cuda > ")).trim() : preference;
-    if (device !== "cpu" && device !== "cuda") return;
-    if (await ask("试跑会执行该解释器及其已安装的包，不安装或升级。信任并继续请输入 y > ") !== "y") return;
-    try {
-      await connectNano({ kind: "funasr", python, directory, device }, signal);
-    } catch (error) {
-      console.error("请检查原始权重及 FunASR、PyTorch、PyAV、NumPy、设备兼容性和 4 GiB 进程上限。未自动修复。");
-      throw error;
-    }
-    console.log("已连接本机 Nano，30 秒固定窗口，不支持精确定位。");
-    return;
+    console.error(RETIRED_FUNASR_GUIDANCE_ZH);
+    console.error(RETIRED_FUNASR_GUIDANCE_EN);
+    throw new Error(RETIRED_FUNASR_GUIDANCE_ZH);
   }
   if (action === "doctor") {
     console.log(JSON.stringify(current));

@@ -30,6 +30,8 @@ import {
   readAsrState,
   deriveAsrPaths,
   resolveDevicePreference,
+  RETIRED_FUNASR_GUIDANCE_EN,
+  RETIRED_FUNASR_GUIDANCE_ZH,
   type AsrDevicePreference,
   type AsrFailureCategory,
   type LocalAsrSummary,
@@ -374,6 +376,17 @@ export function buildDoctorStatus(
   const shadowedSources = credentialManager.getShadowedSources();
   const preset = readPreset(asrPaths);
 
+  const asrSummary = activeAsrSummary(readAsrStateFn, asrPaths);
+  const nextSteps = isReady
+    ? []
+    : [
+        "Run: npx -y @xzxzzx/bilibili-mcp@latest setup",
+        "Then run: npx -y @xzxzzx/bilibili-mcp@latest check",
+      ];
+  if (asrSummary.retired_provider === "funasr") {
+    nextSteps.push(RETIRED_FUNASR_GUIDANCE_EN, RETIRED_FUNASR_GUIDANCE_ZH);
+  }
+
   return {
     package_name: "@xzxzzx/bilibili-mcp",
     version: packageJson.version,
@@ -388,14 +401,9 @@ export function buildDoctorStatus(
       loadable,
       shadowed_sources: shadowedSources,
     },
-    asr: { ...activeAsrSummary(readAsrStateFn, asrPaths), ...(preset !== "on-demand" && { preset }) },
+    asr: { ...asrSummary, ...(preset !== "on-demand" && { preset }) },
     status: isReady ? "locally_ready" : "needs_credentials",
-    next_steps: isReady
-      ? []
-      : [
-          "Run: npx -y @xzxzzx/bilibili-mcp@latest setup",
-          "Then run: npx -y @xzxzzx/bilibili-mcp@latest check",
-        ],
+    next_steps: nextSteps,
   };
 }
 
@@ -653,7 +661,10 @@ export async function setupCredentials(
       console.log("ASR 语音识别（可选）：安装本地 faster-whisper 模型，");
       console.log("用于后续在没有 CC/AI 字幕时提供本地语音识别。setup 会用程序生成的短 WAV 验证设备，不访问 Bilibili。");
     }
-    if (asrState.status !== "not_installed") {
+    if (asrState.retired_provider === "funasr") {
+      console.log(RETIRED_FUNASR_GUIDANCE_ZH);
+      console.log(RETIRED_FUNASR_GUIDANCE_EN);
+    } else if (asrState.status !== "not_installed") {
       console.log("检测到已有 ASR，但安装不完整或设备尚未验证，需要修复或重新验证。");
     }
   }

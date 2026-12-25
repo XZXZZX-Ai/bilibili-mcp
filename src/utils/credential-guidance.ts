@@ -1,4 +1,8 @@
-import type { LocalAsrSummary } from "../asr/state.js";
+import {
+  RETIRED_FUNASR_GUIDANCE_EN,
+  RETIRED_FUNASR_GUIDANCE_ZH,
+  type LocalAsrSummary,
+} from "../asr/state.js";
 import { activeAsrSummary } from "../asr/provider.js";
 import { credentialManager, type CredentialSource } from "./credentials.js";
 
@@ -124,6 +128,10 @@ export async function buildCredentialStatus(
     nextStepsZh.unshift(
       "检测到凭据遮蔽（Credential Shadowing）。MCP 进程的环境变量或项目 .env 中的凭据覆盖了 global_config 登录。请更新或移除覆盖它的凭据，再重新检查。",
     );
+  }
+  if (asr.retired_provider === "funasr") {
+    nextStepsEn.push(RETIRED_FUNASR_GUIDANCE_EN);
+    nextStepsZh.push(RETIRED_FUNASR_GUIDANCE_ZH);
   }
 
   return {

@@ -33,6 +33,19 @@ export const ASR_FAILURE_CATEGORIES = [
 
 export type AsrFailureCategory = (typeof ASR_FAILURE_CATEGORIES)[number];
 
+export const RETIRED_FUNASR_GUIDANCE_EN =
+  "The legacy Fun-ASR-Nano private Python adapter has been retired. Run `npx -y @xzxzzx/bilibili-mcp@latest setup --asr` to connect a loopback OpenAI-compatible /v1/audio/transcriptions service or switch to a managed local provider.";
+export const RETIRED_FUNASR_GUIDANCE_ZH =
+  "旧版 Fun-ASR-Nano 私有 Python 适配器已退役。请运行 `npx -y @xzxzzx/bilibili-mcp@latest setup --asr` 改连本机回环 OpenAI 兼容服务（/v1/audio/transcriptions）或切换到项目托管的本地模型。";
+
+export function isRetiredFunAsrRecord(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  return ("kind" in value && value.kind === "funasr") ||
+    ("provider" in value && value.provider === "funasr") ||
+    ("model" in value && typeof value.model === "string" && /fun-?asr-?nano/i.test(value.model)) ||
+    ("runtime" in value && typeof value.runtime === "string" && /funasr/i.test(value.runtime));
+}
+
 export const ASR_MODEL_SPECS = [
   {
     key: "tiny",
@@ -92,6 +105,7 @@ export type AsrStateKind = "not_installed" | "incomplete" | "ready";
 
 export interface AsrState {
   profile?: "mandarin";
+  retiredProvider?: "funasr";
   kind: AsrStateKind;
   version?: number;
   runtime?: string;
@@ -107,10 +121,12 @@ export interface AsrState {
 export interface LocalAsrSummary {
   profile?: "mandarin";
   ownership?: "imported" | "user";
-  provider?: "funasr" | "local_service";
-  timing?: "fixed_window";
+  provider?: "local_service";
+  retired_provider?: "funasr";
+  guidance_en?: string;
+  guidance_zh?: string;
   status: AsrStateKind;
-  model: AsrModelKey | "Fun-ASR-Nano-2512" | "local-service" | null;
+  model: AsrModelKey | "local-service" | null;
   device: AsrExecutionProfile["device"] | null;
   compute_type: AsrExecutionProfile["computeType"] | null;
   device_readiness: AsrDeviceReadiness;
@@ -248,6 +264,10 @@ export function readAsrState(
     return { kind: "incomplete" };
   }
 
+  if (isRetiredFunAsrRecord(parsed)) {
+    return { kind: "incomplete", retiredProvider: "funasr" };
+  }
+
   if (
     parsed.kind !== "ready" ||
     typeof parsed.version !== "number" ||
@@ -363,6 +383,20 @@ export function buildLocalAsrSummary(
   paths = deriveAsrPaths(),
 ): LocalAsrSummary {
   const state = readState(paths.stateFile);
+  if (state.retiredProvider === "funasr") {
+    return {
+      retired_provider: "funasr",
+      status: "incomplete",
+      model: null,
+      device: null,
+      compute_type: null,
+      device_readiness: "not_ready",
+      migration_status: null,
+      failure_category: null,
+      guidance_en: RETIRED_FUNASR_GUIDANCE_EN,
+      guidance_zh: RETIRED_FUNASR_GUIDANCE_ZH,
+    };
+  }
   const executionProfile = state.kind === "ready" && state.executionProfile !== undefined
     ? resolveExecutionProfile(state.executionProfile.device, state.executionProfile.computeType)
     : undefined;

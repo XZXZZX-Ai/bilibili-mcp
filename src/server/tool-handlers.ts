@@ -210,6 +210,7 @@ export async function handleToolCall(
               credentialsConfigured: credentialManager.getCredentialSource() !== "none",
               asrStatus: asr.status,
               asrDeviceReadiness: asr.device_readiness,
+              ...(asr.retired_provider && { asrRetiredProvider: asr.retired_provider }),
               excludeAiSubtitles,
               fallbackToDescriptionAvailable: !fallbackToDescription && !includeTimestamps &&
                 startSeconds === undefined && endSeconds === undefined && searchOptions === undefined,

@@ -587,6 +587,21 @@ describe("structured MCP error categories", () => {
     expect(JSON.stringify(payload)).not.toMatch(/SESSDATA|bili_jct|DedeUserID|token=|audio\.m4s/i);
   });
 
+  it("recommends fallback_to_asr: true or a narrower interval rather than force_asr: true on ASR_BUDGET_EXCEEDED", () => {
+    const payload = buildStructuredErrorPayload(
+      new AsrError("ASR_BUDGET_EXCEEDED", "Automatic recognition exceeds the local budget."),
+    );
+    expectStructuredError(payload, "ASR_BUDGET_EXCEEDED", {
+      retryable: false,
+      userActionRequired: true,
+    });
+    expect(payload.next_steps_en.join(" ")).toContain("fallback_to_asr: true");
+    expect(payload.next_steps_en.join(" ")).toMatch(/start_seconds.*end_seconds/);
+    expect(payload.next_steps_zh.join(" ")).toContain("fallback_to_asr: true");
+    expect(payload.next_steps_zh.join(" ")).toMatch(/start_seconds.*end_seconds/);
+    expect(JSON.stringify(payload)).not.toContain("force_asr");
+  });
+
   it("maps handler validation errors to VALIDATION_ERROR", async () => {
     const handler = getCallToolHandler();
     const response = await handler({

@@ -35,13 +35,27 @@ it("never admits a larger interval when the smaller interval already exceeds the
     }), { numRuns: 100 });
 });
 
-it.each(["on-demand", "smart", "local-first"] as const)("honors explicit choices under %s", preset => {
+it.each(["on-demand", "smart"] as const)("honors explicit choices under %s", preset => {
   expect(recognitionPlan(preset)).toBe(preset);
   expect(recognitionPlan(preset, false)).toBe("on-demand");
   expect(recognitionPlan(preset, true)).toBe("fallback");
   expect(recognitionPlan(preset, false, true)).toBe("force");
   expect(recognitionPlan(preset, true, false)).toBe("fallback");
-  expect(recognitionPlan(preset, undefined, false)).toBe(preset === "local-first" ? "smart" : preset);
+  expect(recognitionPlan(preset, undefined, false)).toBe(preset);
+});
+
+it("safely downgrades legacy local-first to smart on read and refuses saving local-first", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-legacy-preset-"));
+  const paths = deriveAsrPaths(path.join(dir, "asr"));
+  const file = paths.root + ".policy.json";
+  try {
+    fs.writeFileSync(file, '"local-first"', { mode: 0o600 });
+    expect(readPreset(paths)).toBe("smart");
+    expect(() => savePreset("local-first" as never, paths)).toThrow();
+    expect(fs.readFileSync(file, "utf8")).toBe('"local-first"');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 it("fails closed on malformed, oversized, shared or untrusted local permissions", () => {
@@ -60,7 +74,7 @@ it("fails closed on malformed, oversized, shared or untrusted local permissions"
     expect(readPreset(paths)).toBe("smart");
     fs.linkSync(file, path.join(dir, "alias"));
     expect(readPreset(paths)).toBe("on-demand");
-    expect(() => savePreset("local-first", paths)).toThrow();
+    expect(() => savePreset("on-demand", paths)).toThrow();
     expect(fs.readFileSync(file, "utf8")).toBe('"smart"');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

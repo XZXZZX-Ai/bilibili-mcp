@@ -139,7 +139,7 @@ export class SessionTranscriptCache {
     load: LoadTrack,
     signal?: AbortSignal,
     onProgress?: AsrProgressObserver,
-    { automatic, range }: { automatic?: "smart" | "local-first"; range?: RecognitionRange } = {},
+    { automatic, range }: { automatic?: "smart"; range?: RecognitionRange } = {},
   ): Promise<TranscriptResolution> {
     throwIfAborted(signal);
     const cached = this.get(key, range);

@@ -40,6 +40,13 @@ beforeAll(async () => {
 
 afterEach(() => {
   requests.length = 0;
+  vi.stubEnv("BILIBILI_ASR_SERVICE_KEY", secret);
+  vi.stubEnv("BILIBILI_SESSDATA", "fixture-session");
+  vi.stubEnv("BILIBILI_BILI_JCT", "");
+  vi.stubEnv("BILIBILI_DEDEUSERID", "");
+  vi.stubEnv("HTTP_PROXY", "");
+  vi.stubEnv("NODE_USE_ENV_PROXY", "");
+  vi.stubEnv("NO_PROXY", "");
   vi.restoreAllMocks();
 });
 
@@ -132,39 +139,258 @@ it("accepts IPv6 loopback without authentication and labels text without inventi
   }
 });
 
-it("rejects invalid times, key echoes, parse failures and streamed overflow with sanitized errors", async () => {
+it("rejects invalid times, configured secret echoes, parse failures and streamed overflow with sanitized errors", async () => {
   const { transcribeService } = await import("../src/asr/service.js");
+  vi.stubEnv("BILIBILI_BILI_JCT", "fixture-csrf-token");
+  vi.stubEnv("BILIBILI_DEDEUSERID", "987654321");
   const first = timed.segments[0];
   const malformed = [
     { segments: [null] }, { segments: "bad", text: "no downgrade" },
+    { segments: {}, text: "no downgrade" }, { segments: 123, text: "no downgrade" },
+    { segments: false, text: "no downgrade" },
+    { segments: null, text: "" }, { segments: null, text: "   " }, { segments: null },
     { segments: [first, { ...first, start: 0.1 }] }, { segments: [{ ...first, text: 12 }] },
-    ...[[-1, 0], [1, 1], [2, 1], ["1", 2], [0, 8]].map(([start, end]) => ({ segments: [{ start, end, text: "x" }] })),
-    { segments: [{ ...first, text: "OK" }, { ...first, start: 2, end: 3, text: "SESSDATA=fixture" }] },
-    { segments: [{ ...first, text: "OK" }, { ...first, start: 2, end: 3, text: "Bearer value" }] },
-    { segments: [{ ...first, text: "Bearer" }, { ...first, start: 2, end: 3, text: "value" }] },
-    { text: "SESSDATA=fixture" }, { text: "Cookie: private=1" }, { segments: [{ ...first, text: "Authorization: value" }] },
-    { text: "Bearer " + secret }, { segments: [{ ...first, text: secret }] }, { text: " " },
+    ...[[-1, 0], [-0.01, 1], [1, 1], [2, 1], ["1", 2], [0, 6.01], [0, 8]].map(([start, end]) => ({ segments: [{ start, end, text: "x" }] })),
+    { segments: [{ ...first, text: "OK" }, { ...first, start: 2, end: 3, text: "SESSDATA=fixture-session" }] },
+    { segments: [{ ...first, text: "OK" }, { ...first, start: 2, end: 3, text: "bili_jct=fixture-csrf-token" }] },
+    { segments: [{ ...first, text: secret.slice(0, 7) }, { ...first, start: 2, end: 3, text: secret.slice(7) }] },
+    { text: "SESSDATA=fixture-session" }, { text: "fixture-csrf-token" }, { text: "DedeUserID=987654321" },
+    { text: "Bearer " + secret }, { segments: [{ ...first, text: secret }] },
+    { text: "leaked " + secret, segments: [first] }, { text: " " },
     { text: "a".repeat(500001) }, { segments: Array(10001).fill(first) },
   ];
-  for (const input of [...malformed.map(x => JSON.stringify(x)), "incomplete", "x".repeat(2 * 1024 * 1024 + 1)]) {
+  const payloads = [...malformed.map(x => JSON.stringify(x)), "incomplete", "x".repeat(2 * 1024 * 1024 + 1)];
+  expect(payloads.length).toBeGreaterThan(0);
+  for (const input of payloads) {
     respond = res => { res.write(input.slice(0, 1)); res.end(input.slice(1)); };
     const error = await transcribeService(service, file, 4).then(() => null, err => err);
     expect(error).toMatchObject({ code: "ASR_OUTPUT_INVALID" });
-    expect(String(error)).not.toContain(secret);
+    const serialized = String(error);
+    expect(serialized).not.toContain(secret);
+    expect(serialized).not.toContain("fixture-session");
+    expect(serialized).not.toContain("fixture-csrf-token");
+    expect(serialized).not.toContain("987654321");
   }
 });
 
-it.each(["api_token", "OPENAI_API_KEY", "BILIBILI_ASR_SERVICE_KEY"])(
-  "rejects credential assignments in service text and configuration (%s)", async field => {
-    const { parseService } = await import("../src/asr/service-config.js");
-    const { transcribeService } = await import("../src/asr/service.js");
-    const assignment = field + ":private-fixture";
-    respond = res => res.end(JSON.stringify({ text: assignment }));
-    const error = await transcribeService(service, file, 4).then(() => null, err => err);
-    expect.soft(error).toMatchObject({ code: "ASR_OUTPUT_INVALID" });
-    expect(parseService({ ...service, model: assignment, useKey: false })).toBeUndefined();
-  },
-);
+it("tolerates segment end rounding up to +2 s over duration and rejects > +2 s", async () => {
+  const { transcribeService } = await import("../src/asr/service.js");
+  for (const end of [4.25, 5.99, 6]) {
+    respond = res => res.end(JSON.stringify({ segments: [{ start: 0.5, end, text: "rounded" }] }));
+    const result = await transcribeService(service, file, 4);
+    expect(result).toMatchObject({
+      segments: [{ from: 0.5, to: end, content: "rounded" }],
+      asr: { timing: "speech_segment" },
+    });
+  }
+  respond = res => res.end(JSON.stringify({ segments: [{ start: 0.5, end: 6.001, text: "too far" }] }));
+  await expect(transcribeService(service, file, 4)).rejects.toMatchObject({ code: "ASR_OUTPUT_INVALID" });
+
+  respond = res => res.end(JSON.stringify({ segments: [{ start: 0, end: 1, text: "ok" }] }));
+  for (const invalidDuration of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+    await expect(transcribeService(service, file, invalidDuration)).rejects.toMatchObject({ code: "ASR_OUTPUT_INVALID" });
+  }
+
+  await fc.assert(fc.asyncProperty(
+    fc.integer({ min: 1, max: 3600 }),
+    fc.integer({ min: 1, max: 200 }),
+    async (duration, extraHundredths) => {
+      const end = duration + extraHundredths / 100;
+      respond = res => res.end(JSON.stringify({ segments: [{ start: 0, end, text: "ok" }] }));
+      const accepted = await transcribeService(service, file, duration);
+      expect(accepted.segments).toEqual([{ from: 0, to: end, content: "ok" }]);
+    },
+  ), { numRuns: 15 });
+
+  await fc.assert(fc.asyncProperty(
+    fc.integer({ min: 1, max: 3600 }),
+    fc.integer({ min: 201, max: 1000 }),
+    async (duration, extraHundredths) => {
+      const end = duration + extraHundredths / 100;
+      respond = res => res.end(JSON.stringify({ segments: [{ start: 0, end, text: "over" }] }));
+      await expect(transcribeService(service, file, duration)).rejects.toMatchObject({ code: "ASR_OUTPUT_INVALID" });
+    },
+  ), { numRuns: 15 });
+});
+
+it("treats segments: null as untimed text while keeping empty non-probe text rejected", async () => {
+  const { transcribeService } = await import("../src/asr/service.js");
+  respond = res => res.end(JSON.stringify({ text: "纯文本结果", segments: null }));
+  const result = await transcribeService(service, file, 4);
+  expect(result).toMatchObject({
+    segments: [],
+    text: "纯文本结果",
+    asr: { timing: "untimed" },
+  });
+
+  respond = res => res.end(JSON.stringify({ text: "", segments: null }));
+  const probeResult = await transcribeService(service, Buffer.from("RIFF"), 1);
+  expect(probeResult).toMatchObject({
+    segments: [],
+    text: "",
+    asr: { timing: "untimed" },
+  });
+
+  await expect(transcribeService(service, file, 4)).rejects.toMatchObject({ code: "ASR_OUTPUT_INVALID" });
+});
+
+it("allows generic technical credential prose while rejecting configured secrets and unconfigured empties never false-positive", async () => {
+  const { exposesCredential, parseService } = await import("../src/asr/service-config.js");
+  const { transcribeService } = await import("../src/asr/service.js");
+  vi.stubEnv("BILIBILI_BILI_JCT", "fixture-csrf-token");
+  vi.stubEnv("BILIBILI_DEDEUSERID", "987654321");
+
+  const technicalTranscripts = [
+    { text: "在请求头添加 Authorization: Bearer demo-token 和 api_key=sk-example" },
+    { text: "Cookie: theme=dark; Set-Cookie: sid=demo; api_token:private-fixture", segments: null },
+    { text: "配置 OPENAI_API_KEY:demo 或 BILIBILI_ASR_SERVICE_KEY:placeholder" },
+    { text: "示例 SESSDATA=example_cookie bili_jct=demo_csrf DedeUserID=12345 编号 987654321" },
+    { segments: [{ start: 0.5, end: 1.5, text: "Bearer" }, { start: 1.5, end: 2.5, text: "token" }] },
+  ];
+  expect(technicalTranscripts.length).toBe(5);
+  for (const payload of technicalTranscripts) {
+    respond = res => res.end(JSON.stringify(payload));
+    const result = await transcribeService(service, file, 4);
+    expect(result.asr.provider).toBe("local_service");
+  }
+
+  for (const field of ["api_token", "OPENAI_API_KEY", "BILIBILI_ASR_SERVICE_KEY"]) {
+    expect(parseService({ ...service, model: field + ":private-fixture", useKey: false })).toBeUndefined();
+  }
+
+  vi.stubEnv("BILIBILI_ASR_SERVICE_KEY", "");
+  vi.stubEnv("BILIBILI_SESSDATA", "");
+  vi.stubEnv("BILIBILI_BILI_JCT", "");
+  vi.stubEnv("BILIBILI_DEDEUSERID", "");
+  respond = res => res.end(JSON.stringify({ text: "Bearer token api_key=123 authorization: basic cookie=foo" }));
+  const noSecretResult = await transcribeService({ ...service, useKey: false }, file, 4);
+  expect(noSecretResult).toMatchObject({
+    segments: [],
+    text: "Bearer token api_key=123 authorization: basic cookie=foo",
+    asr: { timing: "untimed" },
+  });
+
+  fc.assert(fc.property(fc.string(), (sample) => {
+    expect(exposesCredential(sample, undefined)).toBe(false);
+    expect(exposesCredential(sample, "")).toBe(false);
+    expect(exposesCredential(sample, "   ")).toBe(false);
+  }), { numRuns: 30 });
+
+  fc.assert(fc.property(
+    fc.string({ minLength: 0, maxLength: 20 }),
+    fc.string({ minLength: 4, maxLength: 24 }).filter(value => value.trim().length >= 4),
+    fc.string({ minLength: 0, maxLength: 20 }),
+    (prefix, configured, suffix) => {
+      expect(exposesCredential(prefix + configured + suffix, configured)).toBe(true);
+    },
+  ), { numRuns: 30 });
+});
+
+it("falls back from 127.0.0.1 to [::1] for localhost on ECONNREFUSED without proxy escape or explicit-IP fallback", async () => {
+  const { parseService } = await import("../src/asr/service-config.js");
+  const { transcribeService } = await import("../src/asr/service.js");
+  expect(parseService({ ...service, endpoint: "http://localhost:8080/v1/audio/transcriptions" })).toMatchObject({
+    endpoint: "http://localhost:8080",
+  });
+
+  const ipv6Requests: { path: string; headers: http.IncomingHttpHeaders; body: string }[] = [];
+  let ipv6Respond = (res: http.ServerResponse) => {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ text: "来自 IPv6 localhost", segments: null }));
+  };
+  const ipv6Only = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    ipv6Requests.push({ path: req.url!, headers: req.headers, body: Buffer.concat(chunks).toString() });
+    ipv6Respond(res);
+  });
+  const proxy = http.createServer((_req, res) => { res.end("unexpected"); });
+  const forwarded = vi.fn();
+  proxy.on("request", forwarded);
+  ipv6Only.listen(0, "::1");
+  proxy.listen(0, "127.0.0.1");
+  await Promise.all([once(ipv6Only, "listening"), once(proxy, "listening")]);
+  const ipv6Address = ipv6Only.address();
+  if (!ipv6Address || typeof ipv6Address === "string") throw new Error("ipv6 fixture did not bind");
+  const ipv6Port = ipv6Address.port;
+  try {
+    vi.stubEnv("HTTP_PROXY", url(proxy));
+    vi.stubEnv("NODE_USE_ENV_PROXY", "1");
+    vi.stubEnv("NO_PROXY", "");
+
+    const result = await transcribeService({ ...service, endpoint: "http://localhost:" + ipv6Port }, file, 4);
+    expect(result).toMatchObject({
+      segments: [],
+      text: "来自 IPv6 localhost",
+      asr: { timing: "untimed" },
+    });
+    expect(ipv6Requests).toHaveLength(1);
+    expect(ipv6Requests[0].path).toBe("/v1/audio/transcriptions");
+    expect(ipv6Requests[0].headers.authorization).toBe("Bearer " + secret);
+    expect(ipv6Requests[0].headers.host).toBe("[::1]:" + ipv6Port);
+    expect(ipv6Requests[0].body).toContain("test-audio");
+    expect(forwarded).not.toHaveBeenCalled();
+
+    ipv6Requests.length = 0;
+    await expect(
+      transcribeService({ ...service, endpoint: "http://127.0.0.1:" + ipv6Port }, file, 4),
+    ).rejects.toMatchObject({ code: "ASR_TRANSCRIPTION_FAILED" });
+    expect(ipv6Requests).toHaveLength(0);
+
+    const aborted = new AbortController();
+    aborted.abort();
+    await expect(
+      transcribeService({ ...service, endpoint: "http://localhost:" + ipv6Port }, file, 4, { signal: aborted.signal }),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(ipv6Requests).toHaveLength(0);
+
+    ipv6Respond = (res) => {
+      res.writeHead(307, { location: url(proxy) });
+      res.end(secret);
+    };
+    await expect(
+      transcribeService({ ...service, endpoint: "http://localhost:" + ipv6Port }, file, 4),
+    ).rejects.toMatchObject({ code: "ASR_TRANSCRIPTION_FAILED" });
+    expect(ipv6Requests).toHaveLength(1);
+    expect(forwarded).not.toHaveBeenCalled();
+
+    ipv6Requests.length = 0;
+    ipv6Respond = () => {};
+    await expect(
+      transcribeService({ ...service, endpoint: "http://localhost:" + ipv6Port }, file, 4, { timeoutMs: 80 }),
+    ).rejects.toMatchObject({ code: "ASR_TRANSCRIPTION_TIMEOUT" });
+    expect(ipv6Requests).toHaveLength(1);
+
+    ipv6Requests.length = 0;
+    const ipv4Reject = http.createServer((_req, res) => {
+      res.writeHead(307, { location: url(proxy) });
+      res.end(secret);
+    });
+    ipv4Reject.listen(ipv6Port, "127.0.0.1");
+    await once(ipv4Reject, "listening");
+    try {
+      await expect(
+        transcribeService({ ...service, endpoint: "http://localhost:" + ipv6Port }, file, 4),
+      ).rejects.toMatchObject({ code: "ASR_TRANSCRIPTION_FAILED" });
+      expect(ipv6Requests).toHaveLength(0);
+      expect(forwarded).not.toHaveBeenCalled();
+    } finally {
+      ipv4Reject.closeAllConnections();
+      await new Promise<void>(resolve => ipv4Reject.close(() => resolve()));
+    }
+  } finally {
+    ipv6Only.closeAllConnections();
+    proxy.closeAllConnections();
+    await Promise.all([
+      new Promise<void>(resolve => ipv6Only.close(() => resolve())),
+      new Promise<void>(resolve => proxy.close(() => resolve())),
+    ]);
+  }
+
+  await expect(
+    transcribeService({ ...service, endpoint: "http://localhost:" + ipv6Port }, file, 4),
+  ).rejects.toMatchObject({ code: "ASR_TRANSCRIPTION_FAILED" });
+}, 15_000);
 
 it("cancels or times out an unresponsive local service", async () => {
   const { transcribeService } = await import("../src/asr/service.js");

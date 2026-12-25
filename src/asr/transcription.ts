@@ -32,6 +32,7 @@ import {
   verifyInstalledDeviceReadiness,
 } from "./installer.js";
 import {
+  RETIRED_FUNASR_GUIDANCE_EN,
   resolveExecutionProfile,
   venvPythonExe,
   writeAsrState,
@@ -40,12 +41,11 @@ import {
   type AsrFailureCategory,
   type AsrState,
 } from "./state.js";
-import { readPreset, verifyNano, verifyWeights, type NanoEnvironment } from "./selection.js";
+import { readPreset, verifyWeights } from "./selection.js";
 import { AUTOMATIC_RECOGNITION_MS, RecognitionBudget } from "./policy.js";
 import { serviceKey } from "./service-config.js";
 import { transcribeService } from "./service.js";
 import { CLASSIC_WHISPER_SCRIPT, recognitionWindow, WHISPER_SAMPLE_RATE, WINDOWED_WHISPER_SCRIPT, type RecognitionRange } from "./whisper.js";
-import { NANO_SCRIPT } from "./nano.js";
 import { providerIdentity, readAsrProvider, type AsrProvenance, type AsrProvider } from "./provider.js";
 import { ASR_PROGRESS_INTERVAL_MS, type AsrProgressObserver } from "./progress.js";
 
@@ -143,7 +143,7 @@ type FetchFn = (
 
 export interface AsrTranscriptionDependencies {
   provider?: AsrProvider;
-  automatic?: "smart" | "local-first";
+  automatic?: "smart";
   onMigrated?: (identity: string) => void;
   getPlayback?: (
     bvid: string,
@@ -675,17 +675,8 @@ export async function runManagedAsrRuntime(
   ], { ...options, durationSeconds: window.seconds, window });
 }
 
-export function runNano(
-  config: NanoEnvironment, audioPath: string, options: RuntimeOptions, probe = false,
-) {
-  return runPython(config.python, [
-    "-IB", "-c", PYTHON_LIMITS + NANO_SCRIPT, config.directory, audioPath,
-    config.device, "30", probe ? "probe" : "transcribe",
-  ], { ...options, window: recognitionWindow(undefined, probe ? 1 : options.durationSeconds ?? 0) }, path.dirname(audioPath));
-}
-
 function runPython(
-  pythonExecutable: string, args: string[], options: RuntimeOptions, scratch?: string,
+  pythonExecutable: string, args: string[], options: RuntimeOptions,
 ): Promise<AsrTranscriptionResult> {
   return new Promise((resolve, reject) => {
     const signal = getOperationSignal(options.signal);
@@ -701,16 +692,10 @@ function runPython(
       const seconds = Math.min(MAX_ASR_DURATION_SECONDS, options.maxAudioSeconds);
       env.ASR_INPUT_SAMPLE_BUDGET = String(Math.floor(seconds * WHISPER_SAMPLE_RATE));
     }
-    if (scratch) Object.assign(env, {
-      HOME: scratch, USERPROFILE: scratch, TEMP: scratch, TMP: scratch, TMPDIR: scratch,
-      HF_HOME: scratch, HF_HUB_DISABLE_TELEMETRY: "1", XDG_CACHE_HOME: scratch, TORCH_HOME: scratch,
-      TORCH_FORCE_WEIGHTS_ONLY_LOAD: "1", MODELSCOPE_CACHE: scratch, CUDA_CACHE_PATH: scratch,
-    });
     const child = spawnFn(
       pythonExecutable, args,
       {
         env,
-        cwd: scratch,
         shell: false,
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
@@ -791,10 +776,6 @@ function runPython(
       }
       if (overflowed) {
         finishReject(new AsrError("ASR_OUTPUT_INVALID", "Managed ASR output exceeded its limit."));
-        return;
-      }
-      if (scratch && (code === 41 || code === 42)) {
-        finishReject(new AsrError("ASR_NOT_READY", "FunASR dependencies or requested device unavailable."));
         return;
       }
       if (code === 46 && options.maxAudioSeconds !== undefined) {
@@ -1043,6 +1024,9 @@ export async function transcribeVideoPart(
     throwIfAborted(signal);
     const readProvider = () => readAsrProvider(dependencies.getPaths?.(), dependencies.getState);
     const provider = dependencies.provider ?? readProvider();
+    if (provider.kind === "retired_funasr") {
+      throw new AsrError("ASR_NOT_READY", RETIRED_FUNASR_GUIDANCE_EN, false, "retired_funasr");
+    }
     const { range } = request;
     if (range && provider.kind !== "faster-whisper") {
       throw new AsrError("ASR_RANGE_UNSUPPORTED", "This provider cannot limit recognition to a range.");
@@ -1070,15 +1054,6 @@ export async function transcribeVideoPart(
         onProgress?.({ stage: "transcribing", segmentCount: 0, endSeconds: 0, durationSeconds: request.durationSeconds });
         return transcribeService(provider, file, request.durationSeconds, { signal, timeoutMs });
       };
-    } else if (provider.kind === "funasr") {
-      verifyExternal = () => verifyNano(provider, signal);
-      const asr: AsrProvenance = {
-        provider: "funasr", ownership: "user", model: "Fun-ASR-Nano-2512",
-        device: provider.device, timing: "fixed_window", window_seconds: 30,
-      };
-      recognize = async (file) => ({
-        ...await runNano(provider, file, { signal, timeoutMs, maxAudioSeconds, onProgress, durationSeconds: request.durationSeconds }), asr,
-      });
     } else {
       const { paths, state } = provider;
       if (state.kind !== "ready" || !state.modelKey) {

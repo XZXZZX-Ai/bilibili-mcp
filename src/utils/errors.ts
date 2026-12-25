@@ -165,6 +165,7 @@ export class AsrError extends Error {
     public code: AsrErrorCode,
     message: string,
     public retryable: boolean = false,
+    public reason?: "retired_funasr",
   ) {
     super(message);
     this.name = "AsrError";

@@ -29,8 +29,8 @@ describe("MCP tool list baseline", () => {
   beforeAll(async () => {
     toolsResult = await getListToolsResult();
   });
-  it("fits the tool budget and declares read-only annotations for every tool", () => {
-    expect(Buffer.byteLength(JSON.stringify(toolsResult.tools))).toBeLessThanOrEqual(16_000);
+  it("fits the tool budget with comfortable headroom (<= 14,800 bytes) and declares read-only annotations for every tool", () => {
+    expect(Buffer.byteLength(JSON.stringify(toolsResult.tools), "utf8")).toBeLessThanOrEqual(14_800);
     expect(toolsResult.tools).toHaveLength(12);
     for (const { name, annotations } of toolsResult.tools) {
       expect(annotations, name).toEqual({
@@ -514,8 +514,7 @@ describe("MCP tool list baseline", () => {
             type: "string",
             minLength: 1,
             maxLength: 100,
-            description:
-              "Nonblank Video keyword after trimming.",
+            description: "Video keyword.",
           },
           limit: {
             type: "integer",
@@ -576,8 +575,7 @@ describe("MCP tool list baseline", () => {
             type: "string",
             minLength: 1,
             maxLength: 100,
-            description:
-              "Nonblank Creator keyword after trimming.",
+            description: "Creator keyword.",
           },
           limit: {
             type: "integer",
@@ -661,8 +659,7 @@ describe("MCP tool list baseline", () => {
             minLength: 1,
             maxLength: 256,
             pattern: "^[A-Za-z0-9_-]+$",
-            description:
-              "Opaque next_cursor from the previous call. Omit initially.",
+            description: "Prior next_cursor.",
           },
         },
         required: [],
@@ -733,29 +730,25 @@ describe("MCP tool list baseline", () => {
             type: "integer",
             minimum: 1,
             maximum: Number.MAX_SAFE_INTEGER,
-            description:
-              "Numeric Creator mid.",
+            description: "Creator mid.",
           },
           section: {
             type: "string",
             enum: ["overview", "videos", "collections", "series", "dynamics"],
-            description:
-              "Creator profile, Videos, containers or members, or Dynamics.",
+            description: "Target section.",
           },
           container_id: {
             type: "integer",
             minimum: 1,
             maximum: Number.MAX_SAFE_INTEGER,
-            description:
-              "Only for collections or series. Omit to list containers.",
+            description: "Collection/Series ID.",
           },
           cursor: {
             type: "string",
             minLength: 1,
             maxLength: 256,
             pattern: "^[A-Za-z0-9_-]+$",
-            description:
-              "Opaque next_cursor for the same Creator, section and container. Omit initially and for overview.",
+            description: "Prior next_cursor (not overview).",
           },
         },
         required: ["mid", "section"],
