@@ -1,8 +1,9 @@
 // 字幕处理逻辑
 import { CREDENTIAL_EXPIRED_RECOVERY_EN } from "../utils/credential-guidance.js";
-import { getVideoSubtitle, getSubtitleContent, checkLoginStatus, matchPartIdentity, resolvePartCid } from "./client.js";
+import { getPlayerData, getVideoSubtitle, getSubtitleContent, checkLoginStatus, matchPartIdentity, resolvePartCid } from "./client.js";
+import { biasingCacheIdentity, buildContextualBiasingPrompt } from "../asr/biasing.js";
 import type { AsrProgressObserver } from "../asr/progress.js";
-import { providerIdentity, readAsrProvider } from "../asr/provider.js";
+import { providerBiasingCapability, providerIdentity, readAsrProvider, type AsrProvider } from "../asr/provider.js";
 import { readPreset } from "../asr/selection.js";
 import { recognitionPlan } from "../asr/policy.js";
 import { transcribeVideoPart } from "../asr/transcription.js";
@@ -34,6 +35,7 @@ import { boundedRemoteText } from "../utils/bounded-text.js";
 import { assessAiSubtitleIntegrity, extendsBeyondVideoDuration, trustedPartDurationSeconds } from "./subtitle-integrity.js";
 import type {
   BilibiliSubtitleItem,
+  ChapterInfo,
   SubtitleVerification,
   PartInfo,
   SubtitleBodyItem,
@@ -299,6 +301,37 @@ async function readPart(
   return part;
 }
 
+async function readPartChaptersSafe(
+  scope: CredentialScope,
+  bvid: string,
+  cid: number,
+  signal: AbortSignal | undefined,
+): Promise<readonly ChapterInfo[]> {
+  const cached = sessionTranscriptCache.getChapters(scope, bvid, cid);
+  if (cached !== undefined) return cached;
+  try {
+    if (typeof getPlayerData !== "function") return [];
+    throwIfAborted(signal);
+    const playerData = await runWithOperationSignal(signal, () => getPlayerData(bvid, cid));
+    throwIfAborted(signal);
+    ensureCredentialScope(scope);
+    const viewPoints = playerData?.view_points;
+    const chapters: ChapterInfo[] = Array.isArray(viewPoints)
+      ? viewPoints.map((vp) => ({
+          title: boundedRemoteText(vp.content || vp.title, 500),
+          start_seconds: vp.from,
+          end_seconds: vp.to,
+        }))
+      : [];
+    sessionTranscriptCache.setChapters(scope, bvid, cid, chapters);
+    return chapters;
+  } catch (error) {
+    if (signal?.aborted) throw createAbortError();
+    if (error instanceof Error && error.name === "AbortError") throw error;
+    return [];
+  }
+}
+
 function subtitleKey(
   scope: CredentialScope,
   bvid: string,
@@ -413,6 +446,7 @@ export async function getVideoTranscriptData(
   const title = boundedRemoteText(videoData.title, 512);
   const description = boundedRemoteText(videoData.desc, 20_000);
   const resolvedPage = page ?? matchPartIdentity(videoData.cid, pages, videoData.title).page;
+  const partTitle = matchPartIdentity(cid, pages, videoData.title).title;
   const sourceUrl = buildTranscriptSourceUrl(bvid, pages, resolvedPage);
 
   const requireSpeechTiming = () => {
@@ -507,17 +541,41 @@ export async function getVideoTranscriptData(
   };
 
   const key = subtitleKey(scope, bvid, cid, preferredLang, excludeAiSubtitles);
-  const recognitionKey = (identity: string) => JSON.stringify([key, "asr", identity]);
+  const recognitionKey = (identity: string, biasingId: string) =>
+    JSON.stringify([key, "asr", identity, biasingId]);
   const durationSeconds = trustedPartDurationSeconds(cid, pages, videoData);
   const range = durationSeconds !== undefined && (startSeconds !== undefined || endSeconds !== undefined)
     ? { start_seconds: startSeconds ?? 0, end_seconds: Math.min(endSeconds ?? durationSeconds, durationSeconds) }
     : undefined;
+  const computeBiasing = (provider: AsrProvider, chapters: readonly ChapterInfo[] | undefined) => {
+    const capability = providerBiasingCapability(provider);
+    const prompt = capability === "none"
+      ? undefined
+      : buildContextualBiasingPrompt({
+          videoTitle: title,
+          partTitle,
+          chapters,
+          range,
+        });
+    return {
+      prompt,
+      id: biasingCacheIdentity(capability, prompt),
+    };
+  };
   const pastEnd = range && range.start_seconds > range.end_seconds;
   let reason = "ASR was explicitly requested with force_asr: true";
   if (plan !== "force") {
     if (plan === "fallback" && preset === "on-demand" && !pastEnd) {
+      const earlyProvider = readAsrProvider();
+      const earlyBiasing = computeBiasing(
+        earlyProvider,
+        sessionTranscriptCache.getChapters(scope, bvid, cid),
+      );
       const cached = sessionTranscriptCache.get(key)
-        ?? sessionTranscriptCache.get(recognitionKey(providerIdentity(readAsrProvider())), range);
+        ?? sessionTranscriptCache.get(
+          recognitionKey(providerIdentity(earlyProvider), earlyBiasing.id),
+          range,
+        );
       if (cached && (!(wantsTimedOutput || wantsSearch) ||
           cached.dataSource !== "asr" || cached.asr?.timing === "speech_segment")) return buildSegmentResult(cached);
     }
@@ -538,7 +596,12 @@ export async function getVideoTranscriptData(
   if (automatic && readPreset() !== automatic) throw createAbortError();
   if (pastEnd) throw new ValidationError("start_seconds exceeds the selected Part duration.");
   const provider = readAsrProvider();
-  const asrKey = recognitionKey(providerIdentity(provider));
+  const chapters = providerBiasingCapability(provider) !== "none" || automatic !== undefined
+    ? await readPartChaptersSafe(scope, bvid, cid, signal)
+    : undefined;
+  ensureCredentialScope(scope);
+  const biasing = computeBiasing(provider, chapters);
+  const asrKey = recognitionKey(providerIdentity(provider), biasing.id);
   const cached = sessionTranscriptCache.get(asrKey, range);
   if (cached) return buildSegmentResult(cached);
   if (provider.kind === "service" && provider.format === "json") {
@@ -554,8 +617,19 @@ export async function getVideoTranscriptData(
         );
       }
       const asr = await transcribeVideoPart(
-        { bvid, cid, durationSeconds, range },
-        { provider, automatic, onMigrated: (identity) => rekey(recognitionKey(identity)) },
+        {
+          bvid,
+          cid,
+          durationSeconds,
+          ...(range && { range }),
+          ...(biasing.prompt && { biasingPrompt: biasing.prompt }),
+          ...(chapters && chapters.length > 0 && { chapters }),
+        },
+        {
+          provider,
+          automatic,
+          onMigrated: (identity) => rekey(recognitionKey(identity, biasing.id)),
+        },
         sharedSignal, report,
       );
       if (!asr) {

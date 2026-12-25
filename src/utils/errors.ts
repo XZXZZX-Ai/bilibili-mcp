@@ -160,12 +160,28 @@ export type AsrErrorCode =
   | "ASR_RANGE_UNSUPPORTED"
   | "ASR_OUTPUT_INVALID";
 
+export interface AsrBudgetDetails {
+  readonly budget_seconds: number;
+  readonly requested_seconds: number;
+  readonly active_speech_seconds?: number;
+  readonly suggested_chapters?: ReadonlyArray<{
+    readonly title: string;
+    readonly start_seconds: number;
+    readonly end_seconds: number;
+  }>;
+  readonly suggested_ranges?: ReadonlyArray<{
+    readonly start_seconds: number;
+    readonly end_seconds: number;
+  }>;
+}
+
 export class AsrError extends Error {
   constructor(
     public code: AsrErrorCode,
     message: string,
     public retryable: boolean = false,
     public reason?: "retired_funasr",
+    public details?: AsrBudgetDetails,
   ) {
     super(message);
     this.name = "AsrError";

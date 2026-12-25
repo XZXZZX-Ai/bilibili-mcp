@@ -1263,10 +1263,128 @@ time.sleep(5)
   it("exports WHISPER_WORKER_SCRIPT with keyframe seek, Silero VAD, stdin EOF exit, and jitter constants", () => {
     expect(WHISPER_WORKER_SCRIPT).toContain("backward=True");
     expect(WHISPER_WORKER_SCRIPT).toContain("vad_filter=True");
+    expect(WHISPER_WORKER_SCRIPT).toContain("get_speech_timestamps");
     expect(WHISPER_WORKER_SCRIPT).toContain("os._exit(0)");
     expect(WHISPER_WORKER_SCRIPT).toContain("initial_prompt");
     expect(WHISPER_WORKER_SCRIPT).toContain(String(SEEK_PREROLL_SECONDS));
     expect(WHISPER_WORKER_SCRIPT).toContain(String(MAX_PTS_JITTER_SAMPLES));
+  });
+
+  it("enforces Silero VAD active speech budget before Whisper inference, emits empty_speech without hallucination, and flags repetition_loop without mutating cues", async () => {
+    const vadPreamble =
+      buildFakeWhisperPreamble({ totalSeconds: 20 }) +
+      `
+_vad_state = {"transcribe_calls": 0, "mode": "silent"}
+class _VadOptions:
+    def __init__(self, min_silence_duration_ms=500):
+        assert min_silence_duration_ms == 500
+        self.min_silence_duration_ms = min_silence_duration_ms
+
+def _get_speech_timestamps(audio, vad_options=None, min_silence_duration_ms=None):
+    assert vad_options is not None or min_silence_duration_ms == 500
+    path = _fstate.get("last_audio_path", "")
+    if path == "silent.m4a":
+        return []
+    if path == "heavy.m4a":
+        return [{"start": 0, "end": 12 * ${WHISPER_SAMPLE_RATE}}]
+    return [{"start": 16000, "end": 4 * ${WHISPER_SAMPLE_RATE}}, {"start": 8 * ${WHISPER_SAMPLE_RATE}, "end": 10 * ${WHISPER_SAMPLE_RATE}}]
+
+_sys.modules["faster_whisper.vad"] = _NS(
+    get_speech_timestamps=_get_speech_timestamps,
+    VadOptions=_VadOptions,
+)
+
+def _counting_transcribe(self, data, **kw):
+    _vad_state["transcribe_calls"] += 1
+    path = _fstate.get("last_audio_path", "")
+    if path == "loop.m4a":
+        segs = [
+            _NS(text="请点赞投币", start=0.0, end=1.0),
+            _NS(text="请点赞投币", start=1.0, end=2.0),
+            _NS(text="请点赞投币", start=2.0, end=3.0),
+            _NS(text="请点赞投币", start=3.0, end=4.0),
+        ]
+        return segs, _NS(language="zh")
+    return [_NS(text=f"calls={_vad_state['transcribe_calls']}|prompt={kw.get('initial_prompt')}", start=0.25, end=2.0)], _NS(language="zh")
+
+_WhisperModel.transcribe = _counting_transcribe
+`;
+
+    const worker = trackWorker(
+      new EphemeralAsrWorker({
+        idleTtlMs: 30_000,
+        pythonLimitsPrefix: "",
+        scriptBuilder: () => vadPreamble + WHISPER_WORKER_SCRIPT,
+        spawnFn(command, args, options) {
+          const patched = [...(args ?? [])];
+          patched[0] = "-IBS";
+          return spawn(command, patched, options);
+        },
+      }),
+    );
+    const spec = makeSpec();
+
+    const r1 = await worker.reserve(spec);
+    const pid = worker.getActivePid()!;
+    const silentOut = await r1.transcribe({
+      audioPath: "silent.m4a",
+      durationSeconds: 20,
+      maxActiveSpeechSeconds: 10,
+      timeoutMs: 10_000,
+    });
+    expect(silentOut.segments).toEqual([]);
+    expect(silentOut.language).toBeUndefined();
+    expect(silentOut.activeSpeechSeconds).toBe(0);
+    expect(silentOut.limitations).toEqual(["empty_speech"]);
+    await r1.release();
+    expect(worker.getState()).toBe("idle");
+    expect(worker.getActivePid()).toBe(pid);
+
+    const r2 = await worker.reserve(spec);
+    expect(r2.modelReused).toBe(true);
+    await expect(
+      r2.transcribe({
+        audioPath: "heavy.m4a",
+        durationSeconds: 20,
+        maxActiveSpeechSeconds: 10,
+        timeoutMs: 10_000,
+      }),
+    ).rejects.toMatchObject({ code: "ASR_BUDGET_EXCEEDED" });
+    await r2.release();
+    expect(worker.getState()).toBe("idle");
+    expect(worker.getActivePid()).toBe(pid);
+
+    const r3 = await worker.reserve(spec);
+    expect(r3.modelReused).toBe(true);
+    const normalOut = await r3.transcribe({
+      audioPath: "sparse.m4a",
+      durationSeconds: 20,
+      maxActiveSpeechSeconds: 10,
+      biasingPrompt: "Silero VAD",
+      timeoutMs: 10_000,
+    });
+    expect(normalOut.activeSpeechSeconds).toBe(5);
+    expect(normalOut.limitations).toBeUndefined();
+    expect(normalOut.segments).toEqual([
+      { from: 0.25, to: 2, content: "calls=1|prompt=Silero VAD" },
+    ]);
+    await r3.release();
+
+    const r4 = await worker.reserve(spec);
+    expect(r4.modelReused).toBe(true);
+    const loopOut = await r4.transcribe({
+      audioPath: "loop.m4a",
+      durationSeconds: 20,
+      timeoutMs: 10_000,
+    });
+    expect(loopOut.limitations).toEqual(["repetition_loop"]);
+    expect(loopOut.segments).toEqual([
+      { from: 0, to: 1, content: "请点赞投币" },
+      { from: 1, to: 2, content: "请点赞投币" },
+      { from: 2, to: 3, content: "请点赞投币" },
+      { from: 3, to: 4, content: "请点赞投币" },
+    ]);
+    await r4.release();
   });
 });
 

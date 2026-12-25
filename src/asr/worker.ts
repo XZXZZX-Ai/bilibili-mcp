@@ -16,6 +16,7 @@ import {
   MAX_ASR_STDOUT_BYTES,
   MAX_ASR_TRANSCRIPT_CHARS,
 } from "./limits.js";
+import { collectAsrLimitations, type AsrLimitation } from "./limitations.js";
 import type { AsrProgressObserver } from "./progress.js";
 import {
   recognitionWindow,
@@ -25,7 +26,7 @@ import {
 } from "./whisper.js";
 
 export type WorkerEngine = "faster-whisper" | "sherpa-onnx";
-export type AsrLimitation = "repetition_loop" | "empty_speech";
+export type { AsrLimitation };
 export type WorkerState = "stopped" | "starting" | "idle" | "reserved" | "busy";
 
 export const WORKER_ERROR_CODES = [
@@ -1665,14 +1666,19 @@ export class EphemeralAsrWorker {
             },
             { type: "asr-worker" },
           );
+          const activeSpeechSeconds =
+            frame.active_speech_seconds !== null ? frame.active_speech_seconds : undefined;
+          const limitations = collectAsrLimitations(segments, frame.limitations, {
+            activeSpeechSeconds,
+          });
           resolveJob({
             segments,
             ...(language !== undefined && { language }),
             processedSeconds: frame.samples / WHISPER_SAMPLE_RATE,
-            ...(frame.active_speech_seconds !== null && {
-              activeSpeechSeconds: frame.active_speech_seconds,
+            ...(activeSpeechSeconds !== undefined && {
+              activeSpeechSeconds,
             }),
-            ...(frame.limitations.length > 0 && { limitations: frame.limitations }),
+            ...(limitations.length > 0 && { limitations }),
             diagnostics: {
               modelReused,
               loadMs,

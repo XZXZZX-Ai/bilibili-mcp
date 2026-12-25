@@ -17,7 +17,7 @@ export async function choosePreset(ask: (question: string) => Promise<string>) {
   if (choice !== "on-demand" && choice !== "smart") throw new Error("未知模式。");
   if (choice !== "on-demand") {
     console.log("自动转录可能下载整段音频，交给当前或以后切换的本机模型或可信本机服务。");
-    console.log("识别预算 120 秒，没有足够测速记录时，最多处理 120 秒音频。不会自动安装。");
+    console.log("Smart 模式按设备档位执行稳定预算（CPU 120 秒，已验证 CUDA 或本地服务 600 秒）。不会自动安装。");
     if ((await ask("确认开启自动转录请输入 y > ")).trim().toLowerCase() !== "y") return;
   }
   savePreset(choice);

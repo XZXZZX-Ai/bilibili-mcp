@@ -600,6 +600,37 @@ describe("structured MCP error categories", () => {
     expect(payload.next_steps_zh.join(" ")).toContain("fallback_to_asr: true");
     expect(payload.next_steps_zh.join(" ")).toMatch(/start_seconds.*end_seconds/);
     expect(JSON.stringify(payload)).not.toContain("force_asr");
+
+    const chapterPayload = buildStructuredErrorPayload(
+      new AsrError("ASR_BUDGET_EXCEEDED", "Over Smart budget.", false, undefined, {
+        budget_seconds: 120,
+        requested_seconds: 900,
+        suggested_chapters: [{ title: "模型量化", start_seconds: 0, end_seconds: 90 }],
+      }),
+    );
+    expect(chapterPayload.details).toEqual({
+      budget_seconds: 120,
+      requested_seconds: 900,
+      suggested_chapters: [{ title: "模型量化", start_seconds: 0, end_seconds: 90 }],
+    });
+    expect(chapterPayload.next_steps_en.join(" ")).toContain("details.suggested_chapters");
+    expect(chapterPayload.next_steps_zh.join(" ")).toContain("details.suggested_chapters");
+    expect(JSON.stringify(chapterPayload)).not.toContain("force_asr");
+
+    const rangePayload = buildStructuredErrorPayload(
+      new AsrError("ASR_BUDGET_EXCEEDED", "Over Smart budget.", false, undefined, {
+        budget_seconds: 120,
+        requested_seconds: 900,
+        suggested_ranges: [
+          { start_seconds: 0, end_seconds: 110 },
+          { start_seconds: 110, end_seconds: 220 },
+        ],
+      }),
+    );
+    expect(rangePayload.details?.suggested_ranges).toHaveLength(2);
+    expect(rangePayload.next_steps_en.join(" ")).toContain("details.suggested_ranges");
+    expect(rangePayload.next_steps_zh.join(" ")).toContain("details.suggested_ranges");
+    expect(JSON.stringify(rangePayload)).not.toContain("force_asr");
   });
 
   it("maps handler validation errors to VALIDATION_ERROR", async () => {

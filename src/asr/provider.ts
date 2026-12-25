@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { AsrLimitation } from "./limitations.js";
 import type { RecognitionRange } from "./whisper.js";
 import {
   buildLocalAsrSummary, deriveAsrPaths, readAsrState, ASR_PINNED_RUNTIME,
@@ -12,6 +13,7 @@ import {
 import { serviceKey, type LocalService } from "./service-config.js";
 
 export type AsrProvider = WhisperProvider | LocalService | RetiredSelection;
+export type AsrBiasingCapability = "initial_prompt" | "prompt" | "hotwords" | "none";
 
 export interface WhisperProvider {
   kind: "faster-whisper";
@@ -26,16 +28,36 @@ export type AsrProvenance = {
   ownership: "user";
   model: string;
   timing: "speech_segment" | "untimed";
+  active_speech_seconds?: number;
+  limitations?: readonly AsrLimitation[];
 } | {
   provider: "faster-whisper";
   coverage?: RecognitionRange;
   processed_seconds?: number;
+  active_speech_seconds?: number;
+  limitations?: readonly AsrLimitation[];
   model_reused?: boolean;
   ownership?: "imported";
   model: string;
   device: AsrExecutionProfile["device"];
   timing: "speech_segment";
 };
+
+export function providerBiasingCapability(provider: AsrProvider): AsrBiasingCapability {
+  switch (provider.kind) {
+    case "faster-whisper":
+      return "initial_prompt";
+    case "service":
+      return "prompt";
+    case "retired_funasr":
+      return "none";
+    default: {
+      const _exhaustive: never = provider;
+      void _exhaustive;
+      return "none";
+    }
+  }
+}
 
 function importedState({ model, directory, device, fingerprints }: ImportedModel, paths: AsrPaths): AsrState {
   try {

@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mockGetVideoInfo = vi.fn();
 const mockGetVideoSubtitle = vi.fn();
+const mockGetPlayerData = vi.fn();
 const mockGetSubtitleContent = vi.fn();
 const mockCheckLoginStatus = vi.fn();
 const mockResolvePartCid = vi.fn();
@@ -21,6 +22,7 @@ vi.mock("../src/asr/transcription.js", () => ({
 vi.mock("../src/bilibili/client.js", () => ({
   getVideoInfo: (...args: unknown[]) => mockGetVideoInfo(...args),
   getVideoSubtitle: (...args: unknown[]) => mockGetVideoSubtitle(...args),
+  getPlayerData: (...args: unknown[]) => mockGetPlayerData(...args),
   getSubtitleContent: (...args: unknown[]) => mockGetSubtitleContent(...args),
   checkLoginStatus: (...args: unknown[]) => mockCheckLoginStatus(...args),
   resolvePartCid: (...args: unknown[]) => mockResolvePartCid(...args),
@@ -87,10 +89,13 @@ beforeEach(() => {
   sessionTranscriptCache.clear();
   mockGetVideoInfo.mockReset();
   mockGetVideoSubtitle.mockReset();
+  mockGetPlayerData.mockReset();
   mockGetSubtitleContent.mockReset();
   mockCheckLoginStatus.mockReset();
   mockResolvePartCid.mockReset();
   mockTranscribeVideoPart.mockReset();
+
+  mockGetPlayerData.mockResolvedValue({ view_points: [] });
 
   mockGetVideoInfo.mockResolvedValue({
     title: "Test Video",
@@ -484,6 +489,7 @@ describe("getVideoTranscriptData - explicit ASR fallback", () => {
       bvid: "BV1T6PQzQErF",
       cid: 12345,
       durationSeconds: 120,
+      biasingPrompt: "Test Video, Part 1",
     }, { provider: expect.objectContaining({ kind: "faster-whisper" }), onMigrated: expect.any(Function) }, expect.any(AbortSignal), expect.any(Function));
     expect(result).toMatchObject({
       data_source: "asr",
@@ -506,6 +512,7 @@ describe("getVideoTranscriptData - explicit ASR fallback", () => {
         bvid: "BV1T6PQzQErF",
         cid: 12345,
         durationSeconds: 120,
+        biasingPrompt: "Test Video, Part 1",
       },
       { provider: expect.objectContaining({ kind: "faster-whisper" }), onMigrated: expect.any(Function) },
       expect.any(AbortSignal),
@@ -593,6 +600,56 @@ describe("getVideoTranscriptData - explicit ASR fallback", () => {
     mockTranscribeVideoPart.mockRejectedValue(new Error("ASR not ready"));
 
     await expect(getTranscriptWithAsr({ fallbackToDescription: true })).rejects.toThrow("ASR not ready");
+  });
+
+  it("extracts range-matched Chapter biasing without descriptions/tags, partitions ASR cache by biasing identity, and degrades cleanly if chapters fail", async () => {
+    mockGetVideoSubtitle.mockResolvedValue(makeFakeSubtitles([]));
+    mockGetPlayerData.mockResolvedValue({
+      view_points: [
+        { content: "Silero VAD 原理", from: 0, to: 60 },
+        { content: "CUDA 推理加速", from: 60, to: 120 },
+      ],
+    });
+    mockTranscribeVideoPart
+      .mockResolvedValueOnce({
+        language: "zh",
+        segments: [{ from: 10, to: 20, content: "Range A" }],
+      })
+      .mockResolvedValueOnce({
+        language: "zh",
+        segments: [{ from: 10, to: 80, content: "Whole" }],
+      });
+
+    const firstRange = await getTranscriptWithAsr({ startSeconds: 10, endSeconds: 50, forceAsr: true });
+    expect(firstRange.transcript).toBe("Range A");
+    expect(mockTranscribeVideoPart.mock.calls[0]?.[0]).toMatchObject({
+      biasingPrompt: "Test Video, Part 1, Silero VAD 原理",
+    });
+    expect(mockTranscribeVideoPart.mock.calls[0]?.[0]?.biasingPrompt).not.toContain("Video description text");
+
+    const sameBiasingSubRange = await getTranscriptWithAsr({ startSeconds: 15, endSeconds: 30, forceAsr: true });
+    expect(sameBiasingSubRange.transcript).toBe("Range A");
+    expect(mockTranscribeVideoPart).toHaveBeenCalledTimes(1);
+
+    const wholePart = await getTranscriptWithAsr({ forceAsr: true });
+    expect(wholePart.transcript).toBe("Whole");
+    expect(mockTranscribeVideoPart).toHaveBeenCalledTimes(2);
+    expect(mockTranscribeVideoPart.mock.calls[1]?.[0]).toMatchObject({
+      biasingPrompt: "Test Video, Part 1, Silero VAD 原理, CUDA 推理加速",
+    });
+
+    sessionTranscriptCache.clear();
+    mockTranscribeVideoPart.mockClear();
+    mockGetPlayerData.mockRejectedValueOnce(new Error("chapters temporarily unavailable"));
+    mockTranscribeVideoPart.mockResolvedValueOnce({
+      language: "zh",
+      segments: [{ from: 0, to: 5, content: "Fallback without chapters" }],
+    });
+    const withoutChapters = await getTranscriptWithAsr({ forceAsr: true });
+    expect(withoutChapters.transcript).toBe("Fallback without chapters");
+    expect(mockTranscribeVideoPart.mock.calls[0]?.[0]).toMatchObject({
+      biasingPrompt: "Test Video, Part 1",
+    });
   });
 });
 

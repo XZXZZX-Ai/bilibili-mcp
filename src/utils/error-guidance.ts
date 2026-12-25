@@ -16,6 +16,7 @@ import {
   TimeoutError,
   UpstreamResponseError,
   UpstreamRiskControlError,
+  type AsrBudgetDetails,
   type UpstreamEndpointFamily,
   ValidationError,
 } from "./errors.js";
@@ -75,6 +76,11 @@ export interface StructuredErrorPayload {
     retry_after_seconds?: number;
     timeout_ms?: number;
     api_code?: string | number;
+    budget_seconds?: number;
+    requested_seconds?: number;
+    active_speech_seconds?: number;
+    suggested_chapters?: AsrBudgetDetails["suggested_chapters"];
+    suggested_ranges?: AsrBudgetDetails["suggested_ranges"];
   };
 }
 
@@ -265,15 +271,31 @@ export function buildStructuredErrorPayload(
         stepsZh: ["请检查 `doctor --json`，不要在 MCP 调用中切换模型，然后重试。"],
       },
       ASR_BUDGET_EXCEEDED: {
-        en: "The automatic local ASR budget is 120 seconds of recognition.",
-        zh: "本次自动转录超出预算。自动识别最多运行 120 秒，缺少测速记录时最多处理 120 秒音频。",
+        en: error.details?.budget_seconds !== undefined
+          ? error.details.active_speech_seconds !== undefined
+            ? `Detected active speech (${error.details.active_speech_seconds}s) exceeds the ${error.details.budget_seconds}-second Smart mode budget.`
+            : `Automatic local ASR exceeds the ${error.details.budget_seconds}-second Smart mode budget.`
+          : "Automatic local ASR exceeds the Smart mode budget.",
+        zh: error.details?.budget_seconds !== undefined
+          ? error.details.active_speech_seconds !== undefined
+            ? `检测到有效语音时长（${error.details.active_speech_seconds} 秒）超出 Smart 模式 ${error.details.budget_seconds} 秒预算。`
+            : `本次自动转录超出 Smart 模式 ${error.details.budget_seconds} 秒预算。`
+          : "本次自动转录超出 Smart 模式预算。",
         stepsEn: [
           "Ask the user before retrying get_video_transcript with fallback_to_asr: true. Hard limits still apply.",
-          "Request a narrower start_seconds / end_seconds interval with a compatible model, or use get_video_info for subtitles or description.",
+          error.details?.suggested_chapters?.length
+            ? "Request a narrower start_seconds / end_seconds interval from details.suggested_chapters, or use get_video_info for subtitles or description."
+            : error.details?.suggested_ranges?.length
+              ? "Request a narrower start_seconds / end_seconds interval from details.suggested_ranges, or use get_video_info for subtitles or description."
+              : "Request a narrower start_seconds / end_seconds interval with a compatible model, or use get_video_info for subtitles or description.",
         ],
         stepsZh: [
           "请先征得用户明确同意，再用 fallback_to_asr: true 重试 get_video_transcript。资源硬上限仍生效。",
-          "可用 start_seconds 和 end_seconds 缩小识别区间，或用 get_video_info 只读字幕或简介。",
+          error.details?.suggested_chapters?.length
+            ? "可从 details.suggested_chapters 中选择章节，用 start_seconds 和 end_seconds 缩小识别区间，或用 get_video_info 只读字幕或简介。"
+            : error.details?.suggested_ranges?.length
+              ? "可从 details.suggested_ranges 中选择分段，用 start_seconds 和 end_seconds 缩小识别区间，或用 get_video_info 只读字幕或简介。"
+              : "可用 start_seconds 和 end_seconds 缩小识别区间，或用 get_video_info 只读字幕或简介。",
         ],
       },
       ASR_RANGE_UNSUPPORTED: {
@@ -322,6 +344,7 @@ export function buildStructuredErrorPayload(
         error.code === "ASR_LIMIT_EXCEEDED" || error.code === "ASR_BUDGET_EXCEEDED",
       next_steps_en: selected.stepsEn,
       next_steps_zh: selected.stepsZh,
+      ...(error.details && { details: error.details }),
     });
   }
 

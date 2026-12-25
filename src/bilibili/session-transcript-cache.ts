@@ -7,7 +7,7 @@ import {
 } from "../security/operation-context.js";
 import { credentialManager, type CredentialScope } from "../utils/credentials.js";
 import type { resolvePartCid } from "./navigation.js";
-import type { SubtitleBodyItem, SubtitleVerification, VideoTranscriptData } from "./types.js";
+import type { ChapterInfo, SubtitleBodyItem, SubtitleVerification, VideoTranscriptData } from "./types.js";
 
 export type ResolvedPart = Awaited<ReturnType<typeof resolvePartCid>>;
 export type TranscriptTrack = {
@@ -72,12 +72,50 @@ function stripEphemeralAsrFields(track: TranscriptTrack): TranscriptTrack {
   return { ...track, asr: cachedAsr };
 }
 
+interface ChapterEntry {
+  chapters: readonly ChapterInfo[];
+  expiresAt: number;
+}
+
 export class SessionTranscriptCache {
   private entries = new Map<string, Entry>();
+  private chapters = new Map<string, ChapterEntry>();
   private flights = new Map<string, Flight>();
   private bytes = 0;
 
   constructor(private readonly now = Date.now) {}
+
+  private chapterKey(scope: CredentialScope, bvid: string, cid: number): string {
+    return JSON.stringify([scope.fingerprint, scope.revision, bvid, cid]);
+  }
+
+  getChapters(scope: CredentialScope, bvid: string, cid: number): readonly ChapterInfo[] | undefined {
+    const key = this.chapterKey(scope, bvid, cid);
+    const entry = this.chapters.get(key);
+    if (!entry) return undefined;
+    if (entry.expiresAt <= this.now()) {
+      this.chapters.delete(key);
+      return undefined;
+    }
+    this.chapters.delete(key);
+    this.chapters.set(key, entry);
+    return entry.chapters;
+  }
+
+  setChapters(scope: CredentialScope, bvid: string, cid: number, chapters: readonly ChapterInfo[]): void {
+    const key = this.chapterKey(scope, bvid, cid);
+    const now = this.now();
+    for (const [existingKey, existing] of this.chapters) {
+      if (existing.expiresAt <= now) this.chapters.delete(existingKey);
+    }
+    this.chapters.delete(key);
+    while (this.chapters.size >= MAX_ENTRIES) {
+      const oldest = this.chapters.keys().next().value;
+      if (oldest === undefined) break;
+      this.chapters.delete(oldest);
+    }
+    this.chapters.set(key, { chapters: [...chapters], expiresAt: now + TTL_MS });
+  }
 
   private delete(key: string, entry: Entry): void {
     this.entries.delete(key);
@@ -231,6 +269,7 @@ export class SessionTranscriptCache {
 
   clear(): void {
     this.entries.clear();
+    this.chapters.clear();
     this.bytes = 0;
     for (const flight of this.flights.values()) {
       const error = createAbortError();

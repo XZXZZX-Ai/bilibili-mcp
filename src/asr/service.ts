@@ -6,6 +6,8 @@ import { createAbortError, linkAbortSignal, throwIfAborted } from "../security/o
 import { sanitizeRemoteText } from "../utils/bounded-text.js";
 import { AsrError } from "../utils/errors.js";
 import type { SubtitleBodyItem } from "../bilibili/types.js";
+import { sanitizeContextualBiasingPrompt } from "./biasing.js";
+import { collectAsrLimitations } from "./limitations.js";
 import {
   ASR_TRANSCRIPTION_TIMEOUT_MS, MAX_ASR_AUDIO_BYTES, MAX_ASR_SEGMENTS, MAX_ASR_STDOUT_BYTES,
   MAX_ASR_TRANSCRIPT_CHARS,
@@ -190,7 +192,7 @@ async function sendAttempt(
 
 export async function transcribeService(
   input: LocalService, audio: string | Buffer, duration: number,
-  options: { signal?: AbortSignal; timeoutMs?: number } = {},
+  options: { signal?: AbortSignal; timeoutMs?: number; biasingPrompt?: string } = {},
 ) {
   const service = parseService(input);
   if (!service) throw new AsrError("ASR_NOT_READY", "Invalid local service configuration.");
@@ -202,12 +204,20 @@ export async function transcribeService(
   const boundary = randomUUID();
   const probe = Buffer.isBuffer(audio);
   const ext = probe ? "wav" : "m4a";
-  const header = Buffer.from([
+  const sanitizedPrompt = !probe ? sanitizeContextualBiasingPrompt(options.biasingPrompt) : undefined;
+  const safePrompt = sanitizedPrompt && !exposesCredential(sanitizedPrompt, key ?? process.env.BILIBILI_ASR_SERVICE_KEY)
+    ? sanitizedPrompt
+    : undefined;
+  const headerFields = [
     "--" + boundary, 'Content-Disposition: form-data; name="model"', "", service.model,
     "--" + boundary, 'Content-Disposition: form-data; name="response_format"', "", service.format,
+    ...(safePrompt
+      ? ["--" + boundary, 'Content-Disposition: form-data; name="prompt"', "", safePrompt]
+      : []),
     "--" + boundary, 'Content-Disposition: form-data; name="file"; filename="audio.' + ext + '"',
     "Content-Type: audio/" + (probe ? "wav" : "mp4"), "", "",
-  ].join("\r\n"));
+  ];
+  const header = Buffer.from(headerFields.join("\r\n"));
   const footer = Buffer.from("\r\n--" + boundary + "--\r\n");
   const controller = new AbortController();
   const detach = linkAbortSignal(options.signal, controller);
@@ -243,9 +253,21 @@ export async function transcribeService(
     }
     if (!payload) throw new AsrError("ASR_TRANSCRIPTION_FAILED", "Local service unavailable.", true);
     const { timing, ...result } = parseResponse(payload.body, payload.plain, duration, key ?? process.env.BILIBILI_ASR_SERVICE_KEY, probe);
+    const limitations = probe
+      ? []
+      : collectAsrLimitations(result.segments, undefined, {
+          text: "text" in result ? result.text : undefined,
+        });
     return {
       ...result,
-      asr: { provider: "local_service" as const, ownership: "user" as const, model: service.model, timing },
+      ...(limitations.length > 0 && { limitations }),
+      asr: {
+        provider: "local_service" as const,
+        ownership: "user" as const,
+        model: service.model,
+        timing,
+        ...(limitations.length > 0 && { limitations }),
+      },
     };
   } catch (error) {
     if (options.signal?.aborted) throw createAbortError();

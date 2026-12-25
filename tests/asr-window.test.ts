@@ -32,6 +32,8 @@ interface FakeStreamOptions {
   emptyStream?: boolean;
   assertSeekCalled?: boolean;
   assertMaxDecodedFrames?: number;
+  vadSpansSamples?: Array<[number, number]>;
+  assertExpectedPrompt?: string | null;
 }
 
 function buildFakePackages(opts: FakeStreamOptions = {}): string {
@@ -50,6 +52,8 @@ function buildFakePackages(opts: FakeStreamOptions = {}): string {
     emptyStream: opts.emptyStream ?? false,
     assertSeekCalled: opts.assertSeekCalled ?? false,
     assertMaxDecodedFrames: opts.assertMaxDecodedFrames ?? null,
+    vadSpansSamples: opts.vadSpansSamples === undefined ? null : opts.vadSpansSamples,
+    assertExpectedPrompt: opts.assertExpectedPrompt === undefined ? "__unset__" : opts.assertExpectedPrompt,
   });
 
   return `
@@ -180,6 +184,10 @@ class _WhisperModel:
         assert kw["compression_ratio_threshold"] == 2.4
         assert kw["log_prob_threshold"] == -1.0
         assert kw["no_speech_threshold"] == 0.6
+        if _cfg["assertExpectedPrompt"] != "__unset__":
+            assert kw.get("initial_prompt") == _cfg["assertExpectedPrompt"], f"prompt mismatch: {kw.get('initial_prompt')}"
+        if _cfg["vadSpansSamples"] is not None and len(_cfg["vadSpansSamples"]) == 0:
+            raise AssertionError("transcribe must not be called when VAD found zero speech")
         if _cfg["assertSeekCalled"]:
             assert len(_state["seeks"]) >= 1, f"expected seek to be called: {_state}"
         if _cfg["assertMaxDecodedFrames"] is not None:
@@ -194,6 +202,16 @@ class _WhisperModel:
         return segs, SimpleNamespace(language=_cfg["detectedLanguage"])
 
 sys.modules["faster_whisper"] = SimpleNamespace(WhisperModel=_WhisperModel)
+if _cfg["vadSpansSamples"] is not None:
+    class _VadOptions:
+        def __init__(self, min_silence_duration_ms=500):
+            assert min_silence_duration_ms == 500
+    sys.modules["faster_whisper.vad"] = SimpleNamespace(
+        VadOptions=_VadOptions,
+        get_speech_timestamps=lambda audio, vad_options=None, min_silence_duration_ms=None: [
+            {"start": s, "end": e} for s, e in _cfg["vadSpansSamples"]
+        ],
+    )
 `;
 }
 
@@ -203,6 +221,8 @@ function runFixture(
     range,
     durationSeconds,
     maxAudioSeconds,
+    maxActiveSpeechSeconds,
+    biasingPrompt,
     progress = [],
     progressEnds = [],
     progressTotals = new Set<number | undefined>(),
@@ -210,6 +230,8 @@ function runFixture(
     range?: RecognitionRange;
     durationSeconds?: number;
     maxAudioSeconds?: number;
+    maxActiveSpeechSeconds?: number;
+    biasingPrompt?: string;
     progress?: string[];
     progressEnds?: number[];
     progressTotals?: Set<number | undefined>;
@@ -221,6 +243,8 @@ function runFixture(
     durationSeconds: durationSeconds ?? opts.totalSeconds ?? 47,
     range,
     maxAudioSeconds,
+    maxActiveSpeechSeconds,
+    biasingPrompt,
     onProgress: (event) => {
       progress.push(event.stage);
       if (event.stage === "transcribing") {
@@ -391,6 +415,35 @@ it.skipIf(available.status !== 0)("rejects empty, short, or over-budget decoded 
   await expect(runFixture({ totalSeconds: 121 }, { durationSeconds: 120, maxAudioSeconds: 120 }))
     .rejects.toMatchObject({ code: "ASR_BUDGET_EXCEEDED" });
   expect((await runFixture({ totalSeconds: 120 }, { durationSeconds: 120, maxAudioSeconds: 120 })).processedSeconds).toBe(120);
+});
+
+it.skipIf(available.status !== 0)("skips Whisper hallucination on silent/BGM audio, enforces VAD active speech budget, and passes biasingPrompt in WHISPER_SCRIPT", async () => {
+  const silent = await runFixture(
+    { totalSeconds: 10, vadSpansSamples: [] },
+    { durationSeconds: 10, maxActiveSpeechSeconds: 5 },
+  );
+  expect(silent.segments).toEqual([]);
+  expect(silent.activeSpeechSeconds).toBe(0);
+  expect(silent.limitations).toEqual(["empty_speech"]);
+
+  await expect(
+    runFixture(
+      { totalSeconds: 10, vadSpansSamples: [[0, 8 * WHISPER_SAMPLE_RATE]] },
+      { durationSeconds: 10, maxActiveSpeechSeconds: 5 },
+    ),
+  ).rejects.toMatchObject({ code: "ASR_BUDGET_EXCEEDED" });
+
+  const biased = await runFixture(
+    {
+      totalSeconds: 10,
+      vadSpansSamples: [[0, 3 * WHISPER_SAMPLE_RATE]],
+      assertExpectedPrompt: "PyTorch CUDA",
+    },
+    { durationSeconds: 10, maxActiveSpeechSeconds: 5, biasingPrompt: "PyTorch CUDA" },
+  );
+  expect(biased.activeSpeechSeconds).toBe(3);
+  expect(biased.limitations).toBeUndefined();
+  expect(biased.segments).toHaveLength(2);
 });
 
 it("rejects a cue that overlaps the request but escapes the input window, or an impossible sample count", () => {

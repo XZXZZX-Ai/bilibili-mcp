@@ -29,15 +29,22 @@ vi.mock("../src/security/pinned-https.js", async (original) => ({
   pinnedHttpsFetch: media,
 }));
 const upstream = vi.hoisted(() => ({
-  duration: 60, tracks: [] as { lan: string; subtitle_url: string }[], content: vi.fn(), loggedIn: true,
+  duration: 60,
+  title: "Fixture",
+  partTitle: "Fixture",
+  viewPoints: [] as Array<{ content: string; from: number; to: number }>,
+  tracks: [] as { lan: string; subtitle_url: string }[],
+  content: vi.fn(),
+  loggedIn: true,
 }));
 vi.mock("../src/bilibili/client.js", () => ({
   resolvePartCid: async () => ({
-    cid: 7, videoData: { cid: 7, title: "Fixture", duration: upstream.duration },
-    pages: [{ page: 1, cid: 7, duration: upstream.duration, title: "Fixture" }],
+    cid: 7, videoData: { cid: 7, title: upstream.title, desc: "UNTRUSTED_DESCRIPTION_NEVER_BIAS", duration: upstream.duration },
+    pages: [{ page: 1, cid: 7, duration: upstream.duration, title: upstream.partTitle }],
   }),
-  matchPartIdentity: () => ({ page: 1, title: "Fixture" }),
+  matchPartIdentity: () => ({ page: 1, title: upstream.partTitle }),
   getVideoSubtitle: vi.fn(async () => ({ subtitle: { subtitles: upstream.tracks } })),
+  getPlayerData: vi.fn(async () => ({ view_points: upstream.viewPoints })),
   getSubtitleContent: upstream.content,
   checkLoginStatus: async () => ({ isLogin: upstream.loggedIn }),
 }));
@@ -56,6 +63,8 @@ let command = "";
 type WorkerMode = "ok" | "broken" | "exit2" | "hang";
 let workerMode: WorkerMode = "ok";
 let samplesOverride: number | null = null;
+let activeSpeechOverride: number | null = null;
+let limitationsOverride: string[] = [];
 type Cue = [number, number, string];
 const standard: Cue[] = [[2, 4, "中文 API"]];
 let cues = standard;
@@ -92,6 +101,8 @@ function syncWorkerControl() {
       duration: upstream.duration,
       mode: workerMode,
       samplesOverride,
+      activeSpeechOverride,
+      limitationsOverride,
     }),
   );
 }
@@ -167,8 +178,8 @@ rl.on("line", (raw) => {
         id: msg.id,
         count: ctrl.cues.length,
         samples,
-        active_speech_seconds: null,
-        limitations: [],
+        active_speech_seconds: ctrl.activeSpeechOverride,
+        limitations: ctrl.limitationsOverride,
         infer_ms: 5,
       },
     ];
@@ -235,12 +246,17 @@ afterEach(async () => {
   const workerAudioPaths = transcribeEvents().map((event) => event.audio_path);
   fs.rmSync(eventsFile, { force: true });
   upstream.duration = 60;
+  upstream.title = "Fixture";
+  upstream.partTitle = "Fixture";
+  upstream.viewPoints = [];
   upstream.loggedIn = true;
   upstream.tracks = [];
   upstream.content.mockReset();
   command = "";
   workerMode = "ok";
   samplesOverride = null;
+  activeSpeechOverride = null;
+  limitationsOverride = [];
   cues = standard;
   delay = 0;
   syncWorkerControl();
@@ -1307,28 +1323,80 @@ it("uses Smart only after the last eligible track and never for HTTP or login er
   expect(playback).toHaveBeenCalledOnce();
 });
 
-it("blocks excess automatic work before migration, audio or temp files and retains hard caps for force", async () => {
-  const { deriveAsrPaths, writeAsrState, ASR_CUDA_EXECUTION_PROFILE } = await import("../src/asr/state.js");
+it("blocks excess automatic work by stable device-tier caps with Chapter/range guidance and retains hard caps for force", async () => {
+  const { deriveAsrPaths, writeAsrState, ASR_CPU_EXECUTION_PROFILE, ASR_CUDA_EXECUTION_PROFILE } = await import("../src/asr/state.js");
   const { verifyInstalledDeviceReadiness } = await import("../src/asr/installer.js");
   const { stateFile } = deriveAsrPaths();
   fs.rmSync(stateFile, { force: true });
   upstream.duration = 121;
   expect(await setPreset("smart")).toBe("smart");
   expect(await transcript({})).toMatchObject({ code: "ASR_NOT_READY" });
-  writeAsrState(stateFile, "small", { executionProfile: ASR_CUDA_EXECUTION_PROFILE });
-  const over = await transcript({});
-  expect(over).toMatchObject({ code: "ASR_BUDGET_EXCEEDED", user_action_required: true });
+  writeAsrState(stateFile, "small", { executionProfile: ASR_CPU_EXECUTION_PROFILE });
+  const overCpu = await transcript({});
+  expect(overCpu).toMatchObject({
+    code: "ASR_BUDGET_EXCEEDED",
+    user_action_required: true,
+    details: {
+      budget_seconds: 120,
+      requested_seconds: 121,
+      suggested_ranges: [
+        { start_seconds: 0, end_seconds: 110 },
+        { start_seconds: 110, end_seconds: 121 },
+      ],
+    },
+  });
   for (const hint of ["fallback_to_asr: true", "start_seconds", "get_video_info"]) {
-    expect(over.next_steps_zh.join(" ")).toContain(hint);
+    expect(overCpu.next_steps_zh.join(" ")).toContain(hint);
   }
-  expect(JSON.stringify(over)).not.toContain("force_asr");
+  expect(JSON.stringify(overCpu)).not.toContain("force_asr");
   expect(playback).not.toHaveBeenCalled();
   expect(verifyInstalledDeviceReadiness).not.toHaveBeenCalled();
   expect(child).not.toHaveBeenCalled();
+
+  upstream.viewPoints = [
+    { content: "环境搭建 PyAV", from: 0, to: 60 },
+    { content: "CUDA 推理加速", from: 60, to: 121 },
+  ];
+  const { sessionTranscriptCache } = await import("../src/bilibili/session-transcript-cache.js");
+  sessionTranscriptCache.clear();
+  const overCpuWithChapters = await transcript({});
+  expect(overCpuWithChapters).toMatchObject({
+    code: "ASR_BUDGET_EXCEEDED",
+    details: {
+      budget_seconds: 120,
+      requested_seconds: 121,
+      suggested_chapters: [
+        { title: "环境搭建 PyAV", start_seconds: 0, end_seconds: 60 },
+        { title: "CUDA 推理加速", start_seconds: 60, end_seconds: 121 },
+      ],
+    },
+  });
+  expect(overCpuWithChapters.details.suggested_ranges).toBeUndefined();
+  expect(overCpuWithChapters.next_steps_en.join(" ")).toContain("details.suggested_chapters");
+  const chapterFollowUp = await transcript({ start_seconds: 0, end_seconds: 60 });
+  expect(chapterFollowUp).toMatchObject({ data_source: "asr", transcript: "中文 API" });
+  expect(transcribeEvents()[0].biasing_prompt).toBe("Fixture, 环境搭建 PyAV");
+
+  sessionTranscriptCache.clear();
+  upstream.viewPoints = [];
+  writeAsrState(stateFile, "small", { executionProfile: ASR_CUDA_EXECUTION_PROFILE });
+  upstream.duration = 601;
+  const overCuda = await transcript({});
+  expect(overCuda).toMatchObject({
+    code: "ASR_BUDGET_EXCEEDED",
+    details: {
+      budget_seconds: 600,
+      requested_seconds: 601,
+      suggested_ranges: [
+        { start_seconds: 0, end_seconds: 590 },
+        { start_seconds: 590, end_seconds: 601 },
+      ],
+    },
+  });
   upstream.duration = 7201;
   expect(await transcript({ force_asr: true })).toMatchObject({ code: "ASR_LIMIT_EXCEEDED" });
   upstream.duration = 121;
-  expect(await transcript({ fallback_to_asr: true })).toMatchObject({ data_source: "asr" });
+  expect(await transcript({})).toMatchObject({ data_source: "asr" });
   expect(playback).toHaveBeenCalledOnce();
 });
 
@@ -1349,28 +1417,24 @@ it("cancels Smart recognition if authorization is withdrawn during download", as
   expect(getAsrSessionStatus().workerPid).toBeUndefined();
 });
 
-it("uses the larger playback duration before downloading and records only successful, shared work", async () => {
-  const { deriveAsrPaths, writeAsrState, ASR_CUDA_EXECUTION_PROFILE } = await import("../src/asr/state.js");
-  const { RecognitionBudget } = await import("../src/asr/policy.js");
-  const record = vi.spyOn(RecognitionBudget.prototype, "record");
-  try {
-    writeAsrState(deriveAsrPaths().stateFile, "small", { executionProfile: ASR_CUDA_EXECUTION_PROFILE });
-    expect(await setPreset("smart")).toBe("smart");
-    upstream.duration = 120;
-    playback.mockResolvedValueOnce({ durationSeconds: 121, candidates: [{ url: "https://example.bilivideo.com/audio.m4s" }] });
-    expect(await transcript({})).toMatchObject({ code: "ASR_BUDGET_EXCEEDED" });
-    expect(media).not.toHaveBeenCalled();
-    expect(record).not.toHaveBeenCalled();
-    const pair = await Promise.all([transcript({}), transcript({})]);
-    expect(pair.map(item => item.data_source)).toEqual(["asr", "asr"]);
-    expect((await transcript({})).data_source).toBe("asr");
-    expect(child).toHaveBeenCalledOnce();
-    expect(child.mock.calls[0][2].env.ASR_INPUT_SAMPLE_BUDGET).toBeUndefined();
-    expect(transcribeEvents()[0].max_audio_samples).toBe(120 * 16000);
-    expect(record).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/^[0-9a-f]{64}$/), 120, expect.any(Number));
-  } finally {
-    record.mockRestore();
-  }
+it("uses the larger playback duration before downloading and enforces stable Smart budgets on shared work", async () => {
+  const { deriveAsrPaths, writeAsrState, ASR_CPU_EXECUTION_PROFILE } = await import("../src/asr/state.js");
+  writeAsrState(deriveAsrPaths().stateFile, "small", { executionProfile: ASR_CPU_EXECUTION_PROFILE });
+  expect(await setPreset("smart")).toBe("smart");
+  upstream.duration = 120;
+  playback.mockResolvedValueOnce({ durationSeconds: 121, candidates: [{ url: "https://example.bilivideo.com/audio.m4s" }] });
+  expect(await transcript({})).toMatchObject({
+    code: "ASR_BUDGET_EXCEEDED",
+    details: { budget_seconds: 120, requested_seconds: 121 },
+  });
+  expect(media).not.toHaveBeenCalled();
+  const pair = await Promise.all([transcript({}), transcript({})]);
+  expect(pair.map(item => item.data_source)).toEqual(["asr", "asr"]);
+  expect((await transcript({})).data_source).toBe("asr");
+  expect(child).toHaveBeenCalledOnce();
+  expect(child.mock.calls[0][2].env.ASR_INPUT_SAMPLE_BUDGET).toBeUndefined();
+  expect(transcribeEvents()[0].max_audio_samples).toBe(120 * 16000);
+  expect(transcribeEvents()[0].max_active_speech_samples).toBe(120 * 16000);
 });
 
 it("never lets an automatic waiter keep an uncapped explicit job alive", async () => {
@@ -1402,69 +1466,62 @@ function timedFixture(segments: Cue[], wait = 0) {
 
 it("keeps padded speech out of search context and shares only sufficient recognition coverage", async () => {
   const { deriveAsrPaths, writeAsrState } = await import("../src/asr/state.js");
-  const { RecognitionBudget } = await import("../src/asr/policy.js");
   const { getAsrSessionStatus } = await import("../src/asr/transcription.js");
-  const sample = vi.spyOn(RecognitionBudget.prototype, "record");
   upstream.duration = 7200;
   writeAsrState(deriveAsrPaths().stateFile, "small");
   const interval = { force_asr: true, start_seconds: 3600, end_seconds: 3900 };
-  try {
-    timedFixture([[3595, 3599, "pad-a"], [3598, 3600, "left"], [3603.25, 3605, "Actual API"],
-      [3900, 3902, "right"], [3902, 3904, "pad-b"]], 100);
-    const [found, fullText] = await Promise.all([
-      transcript({ ...interval, query: "api", context_segments: 2 }), transcript(interval),
-    ]);
-    expect(found.asr).toMatchObject({
-      coverage: { start_seconds: 3600, end_seconds: 3900 }, processed_seconds: 310, model_reused: false,
-    });
-    expect(found.matches).toEqual([expect.objectContaining({
-      content: "Actual API", start_seconds: 3603.25, timestamp_url: expect.stringContaining("t=3603"),
-    })]);
-    expect(found.matches[0].context).toContain("left");
-    expect(found.matches[0].context).toContain("right");
-    expect(JSON.stringify([found, fullText])).not.toContain("pad-");
-    expect(fullText.transcript).toBe("left\nActual API\nright");
-    expect(transcribeEvents()[0]).toMatchObject({ first_sample: 57520000, limit_sample: 62480000 });
-    expect(sample).toHaveBeenCalledExactlyOnceWith(expect.any(String), 310, expect.any(Number));
-    const subsetSearch = await transcript({ ...interval, start_seconds: 3602, end_seconds: 3610, query: ".*" });
-    expect(subsetSearch).toMatchObject({ total_matches: 0 });
-    expect("model_reused" in subsetSearch.asr).toBe(false);
-    const subsetRead = await transcript({ ...interval, start_seconds: 3604, end_seconds: 3604 });
-    expect(subsetRead.transcript).toBe("Actual API");
-    expect("model_reused" in subsetRead.asr).toBe(false);
-    expect(child).toHaveBeenCalledOnce();
-    expect(media).toHaveBeenCalledOnce();
-    expect(new Headers(media.mock.calls[0][1]?.headers).has("range")).toBe(false);
-    timedFixture([[3599, 3601, "wider"]]);
-    const wider = await transcript({ ...interval, start_seconds: 3599 });
-    expect(wider.transcript).toBe("wider");
-    expect(wider.asr.model_reused).toBe(true);
-    timedFixture([[3890, 3900, "overlap"]]);
-    const overlap = await transcript({ ...interval, start_seconds: 3890, end_seconds: 3920 });
-    expect(overlap.transcript).toBe("overlap");
-    expect(overlap.asr.model_reused).toBe(true);
-    timedFixture([[5000, 5002, "disjoint"]]);
-    const disjoint = await transcript({ ...interval, start_seconds: 5000, end_seconds: 5010 });
-    expect(disjoint.transcript).toBe("disjoint");
-    expect(disjoint.asr.model_reused).toBe(true);
-    expect(child).toHaveBeenCalledOnce();
-    expect(media).toHaveBeenCalledOnce();
-    expect(transcribeEvents()).toHaveLength(4);
-    timedFixture([[3603, 3605, "whole"]]);
-    const whole = await transcript({ force_asr: true });
-    expect(whole.asr.coverage).toBeUndefined();
-    expect(whole.asr.model_reused).toBe(true);
-    expect(whole.transcript).toBe("whole");
-    expect(getAsrSessionStatus().stagedKey).toBeUndefined();
-    const cachedFromWhole = await transcript(interval);
-    expect(cachedFromWhole.transcript).toBe("whole");
-    expect("model_reused" in cachedFromWhole.asr).toBe(false);
-    expect(child).toHaveBeenCalledOnce();
-    expect(media).toHaveBeenCalledOnce();
-    expect(transcribeEvents()).toHaveLength(5);
-  } finally {
-    sample.mockRestore();
-  }
+  timedFixture([[3595, 3599, "pad-a"], [3598, 3600, "left"], [3603.25, 3605, "Actual API"],
+    [3900, 3902, "right"], [3902, 3904, "pad-b"]], 100);
+  const [found, fullText] = await Promise.all([
+    transcript({ ...interval, query: "api", context_segments: 2 }), transcript(interval),
+  ]);
+  expect(found.asr).toMatchObject({
+    coverage: { start_seconds: 3600, end_seconds: 3900 }, processed_seconds: 310, model_reused: false,
+  });
+  expect(found.matches).toEqual([expect.objectContaining({
+    content: "Actual API", start_seconds: 3603.25, timestamp_url: expect.stringContaining("t=3603"),
+  })]);
+  expect(found.matches[0].context).toContain("left");
+  expect(found.matches[0].context).toContain("right");
+  expect(JSON.stringify([found, fullText])).not.toContain("pad-");
+  expect(fullText.transcript).toBe("left\nActual API\nright");
+  expect(transcribeEvents()[0]).toMatchObject({ first_sample: 57520000, limit_sample: 62480000 });
+  const subsetSearch = await transcript({ ...interval, start_seconds: 3602, end_seconds: 3610, query: ".*" });
+  expect(subsetSearch).toMatchObject({ total_matches: 0 });
+  expect("model_reused" in subsetSearch.asr).toBe(false);
+  const subsetRead = await transcript({ ...interval, start_seconds: 3604, end_seconds: 3604 });
+  expect(subsetRead.transcript).toBe("Actual API");
+  expect("model_reused" in subsetRead.asr).toBe(false);
+  expect(child).toHaveBeenCalledOnce();
+  expect(media).toHaveBeenCalledOnce();
+  expect(new Headers(media.mock.calls[0][1]?.headers).has("range")).toBe(false);
+  timedFixture([[3599, 3601, "wider"]]);
+  const wider = await transcript({ ...interval, start_seconds: 3599 });
+  expect(wider.transcript).toBe("wider");
+  expect(wider.asr.model_reused).toBe(true);
+  timedFixture([[3890, 3900, "overlap"]]);
+  const overlap = await transcript({ ...interval, start_seconds: 3890, end_seconds: 3920 });
+  expect(overlap.transcript).toBe("overlap");
+  expect(overlap.asr.model_reused).toBe(true);
+  timedFixture([[5000, 5002, "disjoint"]]);
+  const disjoint = await transcript({ ...interval, start_seconds: 5000, end_seconds: 5010 });
+  expect(disjoint.transcript).toBe("disjoint");
+  expect(disjoint.asr.model_reused).toBe(true);
+  expect(child).toHaveBeenCalledOnce();
+  expect(media).toHaveBeenCalledOnce();
+  expect(transcribeEvents()).toHaveLength(4);
+  timedFixture([[3603, 3605, "whole"]]);
+  const whole = await transcript({ force_asr: true });
+  expect(whole.asr.coverage).toBeUndefined();
+  expect(whole.asr.model_reused).toBe(true);
+  expect(whole.transcript).toBe("whole");
+  expect(getAsrSessionStatus().stagedKey).toBeUndefined();
+  const cachedFromWhole = await transcript(interval);
+  expect(cachedFromWhole.transcript).toBe("whole");
+  expect("model_reused" in cachedFromWhole.asr).toBe(false);
+  expect(child).toHaveBeenCalledOnce();
+  expect(media).toHaveBeenCalledOnce();
+  expect(transcribeEvents()).toHaveLength(5);
 });
 
 it("charges actual padded work on an import, including one-sided ranges, with whole-Part ceilings", async () => {
@@ -1523,27 +1580,115 @@ it("detaches cancelled readers of identical partial work and removes audio on fi
   expect(child).toHaveBeenCalledTimes(2);
 });
 
-it("does not cache incomplete audio and calibrates a retry from the samples actually recognized", async () => {
+it("does not cache incomplete audio and retries cleanly on the warm worker", async () => {
   const { deriveAsrPaths, writeAsrState } = await import("../src/asr/state.js");
-  const { RecognitionBudget } = await import("../src/asr/policy.js");
   writeAsrState(deriveAsrPaths().stateFile, "small");
-  const record = vi.spyOn(RecognitionBudget.prototype, "record");
+  const request = { force_asr: true, start_seconds: 36, end_seconds: 44 };
+  cues = [[36, 38, "API"]];
+  samplesOverride = 11 * 16000;
+  expect(await transcript(request)).toMatchObject({ code: "ASR_AUDIO_UNAVAILABLE" });
+  samplesOverride = 16 * 16000;
+  expect(await transcript(request)).toMatchObject({
+    transcript: "API", asr: { processed_seconds: 16, model_reused: true },
+  });
+  expect(child).toHaveBeenCalledOnce();
+  expect(media).toHaveBeenCalledTimes(2);
+  expect(transcribeEvents()).toHaveLength(2);
+});
+
+it("declares provider biasing capabilities, propagates active_speech_seconds and structural limitations, and applies 600s Smart cap + prompt biasing for loopback service", async () => {
+  const { deriveAsrPaths, writeAsrState, ASR_CPU_EXECUTION_PROFILE } = await import("../src/asr/state.js");
+  const { providerBiasingCapability, readAsrProvider } = await import("../src/asr/provider.js");
+  const { saveSelection } = await import("../src/asr/selection.js");
+  const { createServer } = await import("node:http");
+  const { once } = await import("node:events");
+  const { sessionTranscriptCache } = await import("../src/bilibili/session-transcript-cache.js");
+
+  writeAsrState(deriveAsrPaths().stateFile, "small", { executionProfile: ASR_CPU_EXECUTION_PROFILE });
+  expect(providerBiasingCapability(readAsrProvider())).toBe("initial_prompt");
+  expect(providerBiasingCapability({ kind: "retired_funasr" })).toBe("none");
+
+  cues = [];
+  activeSpeechOverride = 0;
+  limitationsOverride = ["empty_speech"];
+  const emptyRes = await transcript({ force_asr: true });
+  expect(emptyRes).toMatchObject({
+    data_source: "asr",
+    transcript: "",
+    asr: {
+      provider: "faster-whisper",
+      active_speech_seconds: 0,
+      limitations: ["empty_speech"],
+    },
+  });
+
+  sessionTranscriptCache.clear();
+  cues = [
+    [0, 1, "欢迎订阅"],
+    [1, 2, "欢迎订阅"],
+    [2, 3, "欢迎订阅"],
+    [3, 4, "欢迎订阅"],
+  ];
+  activeSpeechOverride = 4;
+  limitationsOverride = [];
+  const loopRes = await transcript({ force_asr: true });
+  expect(loopRes.transcript).toBe("欢迎订阅\n欢迎订阅\n欢迎订阅\n欢迎订阅");
+  expect(loopRes.asr).toMatchObject({
+    active_speech_seconds: 4,
+    limitations: ["repetition_loop"],
+  });
+
+  const bodies: string[] = [];
+  const svcServer = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    bodies.push(Buffer.concat(chunks).toString("utf8"));
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ segments: [{ start: 1, end: 3, text: "本地服务输出" }] }));
+  });
+  svcServer.listen(0, "127.0.0.1");
+  await once(svcServer, "listening");
+  const addr = svcServer.address();
+  if (!addr || typeof addr === "string") throw new Error("no listener");
   try {
-    const request = { force_asr: true, start_seconds: 36, end_seconds: 44 };
-    cues = [[36, 38, "API"]];
-    samplesOverride = 11 * 16000;
-    expect(await transcript(request)).toMatchObject({ code: "ASR_AUDIO_UNAVAILABLE" });
-    expect(record).not.toHaveBeenCalled();
-    samplesOverride = 16 * 16000;
-    expect(await transcript(request)).toMatchObject({
-      transcript: "API", asr: { processed_seconds: 16, model_reused: true },
+    saveSelection({
+      kind: "service",
+      endpoint: `http://127.0.0.1:${addr.port}`,
+      model: "local-asr",
+      useKey: false,
+      format: "verbose_json",
     });
-    expect(record).toHaveBeenCalledExactlyOnceWith(expect.any(String), 16, expect.any(Number));
-    expect(child).toHaveBeenCalledOnce();
-    expect(media).toHaveBeenCalledTimes(2);
-    expect(transcribeEvents()).toHaveLength(2);
+    expect(providerBiasingCapability(readAsrProvider())).toBe("prompt");
+    expect(await setPreset("smart")).toBe("smart");
+    upstream.title = "PyTorch CUDA 实战";
+    upstream.partTitle = "第一讲";
+    upstream.viewPoints = [{ content: "TensorCore 原理", from: 0, to: 300 }];
+
+    sessionTranscriptCache.clear();
+    upstream.duration = 601;
+    const overSvc = await transcript({});
+    expect(overSvc).toMatchObject({
+      code: "ASR_BUDGET_EXCEEDED",
+      details: {
+        budget_seconds: 600,
+        requested_seconds: 601,
+        suggested_chapters: [{ title: "TensorCore 原理", start_seconds: 0, end_seconds: 300 }],
+      },
+    });
+    expect(bodies).toHaveLength(0);
+
+    sessionTranscriptCache.clear();
+    upstream.duration = 500;
+    const okSvc = await transcript({});
+    expect(okSvc).toMatchObject({ data_source: "asr", transcript: "本地服务输出" });
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]).toContain('name="prompt"');
+    expect(bodies[0]).toContain("PyTorch CUDA 实战, 第一讲, TensorCore 原理");
+    expect(bodies[0]).not.toContain("UNTRUSTED_DESCRIPTION_NEVER_BIAS");
   } finally {
-    record.mockRestore();
+    saveSelection(undefined);
+    svcServer.closeAllConnections();
+    await new Promise<void>((resolve) => svcServer.close(() => resolve()));
   }
 });
 
