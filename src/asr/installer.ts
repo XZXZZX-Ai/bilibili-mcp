@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from "child_process";
+import { spawn } from "child_process";
 import { randomUUID } from "crypto";
 import fs from "fs";
 import os from "os";
@@ -31,7 +31,6 @@ import {
   type AsrDevicePreference,
   type AsrFailureCategory,
   type AsrModelKey,
-  type AsrState,
   type AsrModelSpec,
   type AsrPaths,
   writeAsrState,
@@ -53,20 +52,9 @@ const MAX_MODEL_FILES = 10_000;
 const MODEL_BUDGET_MULTIPLIER = 1.5;
 const MODEL_BUDGET_OVERHEAD_BYTES = 64 * 1024 * 1024;
 const VENV_RUNTIME_BUDGET_BYTES = 512 * 1024 * 1024;
-const MANDARIN_WHEELS = ["--only-binary=:all:", "--no-cache-dir", "--no-compile", "av==18.1.0", "numpy==2.5.2", "onnxruntime==1.29.0"];
-export const supportsMandarin = process.platform === "win32" && process.arch === "x64";
+const PORTABLE_WHEELS = ["--only-binary=:all:", "--no-cache-dir", "--no-compile", "av==18.1.0", "numpy==2.5.2", "onnxruntime==1.29.0"];
+export const supportsPortablePython = process.platform === "win32" && process.arch === "x64";
 const systemTar = path.join(process.env.SystemRoot ?? "", "System32", "tar.exe");
-
-export function detectedNvidia(): boolean {
-  if (!supportsMandarin || !path.isAbsolute(systemTar)) return false;
-  const file = path.join(path.dirname(systemTar), "nvidia-smi.exe");
-  if (!fs.existsSync(file)) return false;
-  const probe = spawnSync(file, ["--query-gpu=name", "--format=csv,noheader"], {
-    env: { ...buildAsrChildEnv(process.env), ProgramFiles: process.env.ProgramFiles },
-    windowsHide: true, timeout: 2_000, maxBuffer: 4096, encoding: "utf8",
-  });
-  return probe.status === 0 && /\bNVIDIA\b/i.test(probe.stdout);
-}
 const PYTHON_PREFLIGHT_TIMEOUT_MS = 5_000;
 const INSTALL_OWNER = /^\.setup-owner-([1-9]\d{0,9})$/;
 
@@ -449,7 +437,7 @@ async function installRuntimeFromSources(
     try {
       const result = await spawnFn(venvPython.executable, toPythonArgs(
         venvPython, "-m", "pip", "install", "--quiet", "--index-url", url,
-        ASR_PINNED_RUNTIME, ASR_PINNED_CTRANSLATE2, ...(pinnedWheels ? MANDARIN_WHEELS : [ASR_PINNED_PYAV]),
+        ASR_PINNED_RUNTIME, ASR_PINNED_CTRANSLATE2, ...(pinnedWheels ? PORTABLE_WHEELS : [ASR_PINNED_PYAV]),
       ), signal, env);
       throwIfAborted(signal);
       if (result.code === 0) return;
@@ -544,7 +532,6 @@ export async function verifyModel(
   modelPath: string,
   executionProfile: AsrExecutionProfile = ASR_CPU_EXECUTION_PROFILE,
   spawnFn: typeof execFile = execFile,
-  recognition?: AsrState["profile"],
 ): Promise<void> {
   const profile = resolveExecutionProfile(
     executionProfile.device,
@@ -595,13 +582,8 @@ export async function verifyModel(
     "        if status != 0:",
     "            fail('model_probe_failed', 23)",
     "    from faster_whisper import WhisperModel",
-    "    model = WhisperModel(model_path, device=device, compute_type=compute_type)",
-    ...(recognition === "mandarin" ? [
-      "    import numpy as np",
-      "    from faster_whisper.vad import get_speech_timestamps",
-      "    get_speech_timestamps(np.zeros(16000, dtype=np.float32), min_silence_duration_ms=500)",
-    ] : []),
-    "    segments, _ = model.transcribe(probe_path, beam_size=1)",
+    "    model = WhisperModel(model_path, device=device, compute_type=compute_type, local_files_only=True)",
+    "    segments, _ = model.transcribe(probe_path, beam_size=1, vad_filter=True, vad_parameters={'min_silence_duration_ms': 500})",
     "    for _ in segments:",
     "        pass",
     "except Exception as error:",
@@ -695,20 +677,19 @@ async function verifyDeviceReadiness(
   preference: AsrDevicePreference,
   spawnFn: typeof execFile,
   logStage: (stage: string) => void,
-  recognition?: AsrState["profile"],
 ): Promise<{
   executionProfile: AsrExecutionProfile;
   failureCategory?: AsrFailureCategory;
 }> {
   if (preference === "cpu") {
     logStage("正在验证模型最小推理（CPU INT8）...");
-    await verifyModel(venvPython, modelPath, ASR_CPU_EXECUTION_PROFILE, spawnFn, recognition);
+    await verifyModel(venvPython, modelPath, ASR_CPU_EXECUTION_PROFILE, spawnFn);
     return { executionProfile: ASR_CPU_EXECUTION_PROFILE };
   }
 
   try {
     logStage("正在验证 NVIDIA GPU 最小推理（CUDA Float16）...");
-    await verifyModel(venvPython, modelPath, ASR_CUDA_EXECUTION_PROFILE, spawnFn, recognition);
+    await verifyModel(venvPython, modelPath, ASR_CUDA_EXECUTION_PROFILE, spawnFn);
     return { executionProfile: ASR_CUDA_EXECUTION_PROFILE };
   } catch (error) {
     if (error instanceof Error && error.name === "AbortError") {
@@ -723,7 +704,7 @@ async function verifyDeviceReadiness(
 
     logStage(`GPU 验证未通过（${readinessError.category}），正在验证 CPU INT8 回退...`);
     try {
-      await verifyModel(venvPython, modelPath, ASR_CPU_EXECUTION_PROFILE, spawnFn, recognition);
+      await verifyModel(venvPython, modelPath, ASR_CPU_EXECUTION_PROFILE, spawnFn);
     } catch (cpuError) {
       if (cpuError instanceof Error && cpuError.name === "AbortError") {
         throw cpuError;
@@ -749,7 +730,6 @@ export async function verifyInstalledDeviceReadiness(
   preference: AsrDevicePreference = "auto",
   signal?: AbortSignal,
   spawnFn: typeof execFile = execFile,
-  recognition?: AsrState["profile"],
 ): Promise<{
   executionProfile: AsrExecutionProfile;
   failureCategory?: AsrFailureCategory;
@@ -760,7 +740,6 @@ export async function verifyInstalledDeviceReadiness(
     preference,
     (file, args) => spawnFn(file, args, signal),
     () => undefined,
-    recognition,
   );
 }
 
@@ -823,7 +802,6 @@ function pruneVenvBackups(asrPaths: AsrPaths): void {
 
 interface AsrPreflightOptions {
   asrBase?: string;
-  profile?: AsrState["profile"];
   modelKey?: AsrModelKey;
   pythonOverride?: string;
   runtimeOnly?: boolean;
@@ -838,7 +816,6 @@ type AsrPreflightResult =
       ok: true;
       python?: PythonCommand;
       portable: boolean;
-      profile?: AsrState["profile"];
       modelSpec: AsrModelSpec;
       hasReadyInstallation: boolean;
       modelBudgetBytes: number;
@@ -877,12 +854,9 @@ export async function runAsrPreflight(options: AsrPreflightOptions = {}): Promis
   } catch {
     return { ok: false, reason: "ASR 模型选择无效。", suggestion: "请选择 tiny、base 或 small。" };
   }
-  if (options.profile !== undefined && (options.profile !== "mandarin" || modelSpec.key !== "small" || !supportsMandarin)) {
-    return { ok: false, reason: "中文分段方案需要 Windows x64 和 small 模型。", suggestion: "可选择自动语言识别的 small。" };
-  }
   const existingState = readAsrState(paths.stateFile);
   const hasReadyInstallation = existingState.kind === "ready";
-  const reusable = existingState.modelKey === modelSpec.key && (options.repair || options.profile
+  const reusable = existingState.modelKey === modelSpec.key && (options.repair
     ? await verifyWeights(paths.model, modelSpec.key, options.signal).catch(() => false)
     : hasReadyInstallation);
   const modelBudgetBytes = reusable || options.runtimeOnly ? 0 : modelInstallBudgetBytes(modelSpec);
@@ -902,9 +876,9 @@ export async function runAsrPreflight(options: AsrPreflightOptions = {}): Promis
   if (pythonOverride?.trim() && path.relative(managedPython, pythonOverride.trim()) === "") {
     return { ok: false, reason: "不能从即将替换的解释器建立新环境。", suggestion: "请取消 BILIBILI_ASR_PYTHON 覆盖或指定其他 Python。" };
   }
-  const existingPortable = hasReadyInstallation && supportsMandarin &&
+  const existingPortable = hasReadyInstallation && supportsPortablePython &&
     fs.existsSync(path.join(path.dirname(managedPython), "python313.dll"));
-  let portable = !pythonOverride?.trim() && (options.profile === "mandarin" || existingPortable);
+  let portable = !pythonOverride?.trim() && existingPortable;
   const candidates = hasReadyInstallation && !pythonOverride?.trim()
     ? [pythonCommandForVenv(paths.venv), ...defaultCandidates()]
     : undefined;
@@ -924,7 +898,7 @@ export async function runAsrPreflight(options: AsrPreflightOptions = {}): Promis
     if (options.signal?.aborted) {
       return { ok: false, reason: "ASR 预检已取消。", suggestion: "需要继续时可重新运行 setup --asr。" };
     }
-    if (!supportsMandarin || !options.runtimeOnly || pythonOverride?.trim()) {
+    if (!supportsPortablePython || pythonOverride?.trim()) {
       return {
         ok: false,
         reason: probe.signal.aborted ? "未能在 5 秒内确认 Python 3.9+ 可用。" : "未找到可运行的 Python 3.9+。",
@@ -961,7 +935,7 @@ export async function runAsrPreflight(options: AsrPreflightOptions = {}): Promis
       suggestion: "请在目标磁盘释放空间，或选择更小的模型后重试。",
     };
   }
-  return { ok: true, python, portable, profile: options.profile, modelSpec, hasReadyInstallation, modelBudgetBytes, modelDownloadBytes, requiredBytes, availableBytes };
+  return { ok: true, python, portable, modelSpec, hasReadyInstallation, modelBudgetBytes, modelDownloadBytes, requiredBytes, availableBytes };
 }
 
 async function deployPortablePython(
@@ -1056,7 +1030,7 @@ async function withHeartbeat<T>(
 
 export async function runAsrInstallation(options: AsrInstallationOptions = {}): Promise<InstallResult> {
   const asrPaths = deriveAsrPaths(options.asrBase);
-  const devicePreference = resolveDevicePreference(options.devicePreference ?? (options.profile ? "cpu" : "auto"));
+  const devicePreference = resolveDevicePreference(options.devicePreference ?? "auto");
   if (devicePreference === undefined) {
     return {
       success: false,
@@ -1092,7 +1066,7 @@ export async function runAsrInstallation(options: AsrInstallationOptions = {}): 
     releaseInstallLock = acquireAsrInstallLock(asrPaths.root);
     const current = readAsrState(asrPaths.stateFile);
     const ready = current.kind === "ready";
-    const reusable = current.modelKey === modelSpec.key && (options.repair || options.profile
+    const reusable = current.modelKey === modelSpec.key && (options.repair
       ? await verifyWeights(asrPaths.model, modelSpec.key, options.signal)
       : ready);
     if (ready !== hasReadyInstallation || reusable !== (modelBudgetBytes === 0)) {
@@ -1113,7 +1087,7 @@ export async function runAsrInstallation(options: AsrInstallationOptions = {}): 
 
     await withHeartbeat("正在安装受控 ASR 运行时...", () => installRuntimeFromSources(
       venvPython, spawnFn, {
-        env: installEnv, signal: options.signal, onStage: logStage, pinnedWheels: preflight.portable || !!options.profile,
+        env: installEnv, signal: options.signal, onStage: logStage, pinnedWheels: preflight.portable,
       },
     ), options);
 
@@ -1143,7 +1117,7 @@ export async function runAsrInstallation(options: AsrInstallationOptions = {}): 
     }
 
     const readiness = await withHeartbeat("正在验证 ASR 设备...", () =>
-      verifyDeviceReadiness(venvPython, candidateModel, devicePreference, spawnFn, logStage, options.profile), options);
+      verifyDeviceReadiness(venvPython, candidateModel, devicePreference, spawnFn, logStage), options);
     if (modelStaging !== undefined) {
       validateModelInstallTree(modelStaging, modelBudgetBytes);
     }
@@ -1192,7 +1166,7 @@ export async function runAsrInstallation(options: AsrInstallationOptions = {}): 
     activateManaged(asrPaths, () => writeAsrState(
       asrPaths.stateFile,
       modelSpec.key,
-      { ...readiness, profile: options.profile },
+      readiness,
       fs.writeFileSync,
       fs.renameSync,
       unlinkSyncFn,

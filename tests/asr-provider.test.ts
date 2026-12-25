@@ -44,7 +44,6 @@ vi.mock("../src/bilibili/client.js", () => ({
 
 vi.mock("../src/asr/installer.js", async (original) => ({
   ...await original<typeof import("../src/asr/installer.js")>(),
-  detectedNvidia: vi.fn(() => false),
   runAsrPreflight: vi.fn(async () => ({ ok: false, reason: "fixture", suggestion: "fixture" })),
   verifyInstalledDeviceReadiness: vi.fn(async () => ({ executionProfile: { device: "cpu", computeType: "int8" } })),
 }));
@@ -91,7 +90,7 @@ beforeAll(async () => {
   child.mockImplementation((_exe, args, options) => {
     launched.push(args[4]);
     expect(fs.statSync(args[4]).size).toBe(2);
-    const samples = args.length === 10 ? Number(args[8]) - Number(args[7]) : Math.round(upstream.duration * 16000);
+    const samples = args.length === 9 ? Number(args[8]) - Number(args[7]) : Math.round(upstream.duration * 16000);
     const response = output(samples);
     const write = "setTimeout(() => process.stdout.write(" + JSON.stringify(response) + "), " + delay + ")";
     return spawn(process.execPath, ["-e", command || write], options);
@@ -350,12 +349,13 @@ it("keeps the last usable selection on corrupt files, link escapes and a failed 
   const { importModel, unlinkProvider } = await import("../src/asr/management.js");
   const { verifyInstalledDeviceReadiness } = await import("../src/asr/installer.js");
   const { buildDoctorStatus } = await import("../src/cli.js");
-  const good = fixtureModel(path.join(home, "good"), "base");
+  const good = fixtureModel(path.join(home, "good-base"), "base");
   await importModel(good, "cpu");
   const bad = fixtureModel(path.join(home, "bad"), "tiny");
-  const bin = path.join(bad, "model.bin");
-  fs.writeFileSync(bin, "x".repeat(fs.statSync(bin).size));
+  fs.writeFileSync(path.join(bad, "config.json"), "not-json");
   await expect(importModel(bad, "cpu")).rejects.toThrow();
+  fs.writeFileSync(path.join(bad, "config.json"), modelFixtureBody("tiny", "config.json"));
+  const bin = path.join(bad, "model.bin");
   fs.renameSync(bin, path.join(bad, "model.pt"));
   await expect(importModel(bad, "cpu")).rejects.toThrow();
   const link = path.join(home, "alias");
@@ -364,7 +364,7 @@ it("keeps the last usable selection on corrupt files, link escapes and a failed 
   expect(verifyInstalledDeviceReadiness).toHaveBeenCalledOnce();
   vi.mocked(verifyInstalledDeviceReadiness).mockRejectedValueOnce(new Error("probe failed"));
   await expect(importModel(fixtureModel(path.join(home, "other"), "tiny"), "cpu")).rejects.toThrow();
-  expect(buildDoctorStatus().asr).toMatchObject({ model: "base", ownership: "imported" });
+  expect(buildDoctorStatus().asr).toMatchObject({ model: "good-base", ownership: "imported" });
   unlinkProvider();
   expect(fs.readFileSync(path.join(good, "model.bin"), "utf8")).toBe(modelFixtureBody("base", "model.bin"));
 });
@@ -426,7 +426,7 @@ it("manages import, diagnostics, test and return to managed from setup --asr", a
   const paths = deriveAsrPaths();
   fixtureModel(paths.model, "small");
   writeAsrState(paths.stateFile, "small");
-  const directory = fixtureModel(path.join(home, "menu-model"), "base");
+  const directory = fixtureModel(path.join(home, "faster-whisper-base"), "base");
   const install = vi.fn(async () => ({ success: true }));
   const tty = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
   Object.defineProperty(process.stdin, "isTTY", { configurable: true, value: true });
@@ -460,17 +460,75 @@ it("manages import, diagnostics, test and return to managed from setup --asr", a
   }
 });
 
-it("rejects directory escapes and invalid local associations without running discovered code", async () => {
+it("rejects directory escapes and invalid local associations while allowing general CTranslate2 directories with preprocessor_config.json", async () => {
   const { readSelection, localPath } = await import("../src/asr/selection.js");
   const { deriveAsrPaths } = await import("../src/asr/state.js");
-  const { discoverModels } = await import("../src/asr/management.js");
+  const { discoverModels, importModel, unlinkProvider } = await import("../src/asr/management.js");
   const paths = deriveAsrPaths();
   const file = paths.root + ".local.json";
-  const model = fixtureModel(path.join(home, "scan"), "base");
-  fs.writeFileSync(path.join(model, "preprocessor_config.json"), "{}");
-  expect(await discoverModels(model)).toEqual([]);
+  const turbo = path.join(home, "large-v3-turbo");
+  fs.mkdirSync(turbo, { recursive: true });
+  fs.writeFileSync(path.join(turbo, "model.bin"), "arbitrary-ct2-weights-v3-turbo");
+  fs.writeFileSync(path.join(turbo, "config.json"), JSON.stringify({ num_mel_bins: 128 }));
+  fs.writeFileSync(path.join(turbo, "vocabulary.json"), JSON.stringify({ "<|endoftext|>": 50257 }));
+  fs.writeFileSync(path.join(turbo, "preprocessor_config.json"), JSON.stringify({ feature_size: 128 }));
+
+  expect(await discoverModels(turbo)).toEqual([{ model: "large-v3-turbo", directory: turbo }]);
   expect(child).not.toHaveBeenCalled();
+
+  const noVocab = path.join(home, "no-vocab-ct2");
+  fs.mkdirSync(noVocab, { recursive: true });
+  fs.writeFileSync(path.join(noVocab, "model.bin"), "weights");
+  fs.writeFileSync(path.join(noVocab, "config.json"), JSON.stringify({ num_mel_bins: 80 }));
+  expect(await discoverModels(noVocab)).toEqual([]);
+
+  const linkedPreproc = path.join(home, "linked-preproc-ct2");
+  fs.mkdirSync(linkedPreproc, { recursive: true });
+  fs.writeFileSync(path.join(linkedPreproc, "model.bin"), "weights");
+  fs.writeFileSync(path.join(linkedPreproc, "config.json"), JSON.stringify({ num_mel_bins: 128 }));
+  fs.writeFileSync(path.join(linkedPreproc, "vocabulary.json"), JSON.stringify({ a: 1 }));
   try {
+    fs.symlinkSync(path.join(turbo, "preprocessor_config.json"), path.join(linkedPreproc, "preprocessor_config.json"));
+    expect(await discoverModels(linkedPreproc)).toEqual([]);
+  } catch (err) {
+    // Windows without Developer Mode/SeCreateSymbolicLinkPrivilege cannot create file symlinks; directory junction is still tested separately.
+    if ((err as NodeJS.ErrnoException).code !== "EPERM") throw err;
+  }
+
+  for (const badFingerprints of [
+    "bad",
+    {},
+    { "model.bin": { size: -1, mtimeMs: 1 }, "config.json": { size: 1, mtimeMs: 1 }, "vocabulary.txt": { size: 1, mtimeMs: 1 } },
+    { "model.bin": { size: 1, mtimeMs: 1 }, "config.json": { size: 1, mtimeMs: 1 }, "evil.txt": { size: 1, mtimeMs: 1 } },
+  ]) {
+    fs.writeFileSync(file, JSON.stringify({ kind: "import", model: "large-v3-turbo", device: "cpu", directory: turbo, fingerprints: badFingerprints }));
+    expect(readSelection(paths)?.kind).toBe("invalid");
+  }
+  fs.rmSync(file, { force: true });
+
+  const readStreamSpy = vi.spyOn(fs, "createReadStream");
+  try {
+    await importModel(turbo, "cpu");
+    const saved = readSelection(paths);
+    expect(saved).toMatchObject({
+      kind: "import",
+      model: "large-v3-turbo",
+      device: "cpu",
+      fingerprints: {
+        "model.bin": { size: expect.any(Number), mtimeMs: expect.any(Number) },
+        "config.json": { size: expect.any(Number), mtimeMs: expect.any(Number) },
+        "vocabulary.json": { size: expect.any(Number), mtimeMs: expect.any(Number) },
+        "preprocessor_config.json": { size: expect.any(Number), mtimeMs: expect.any(Number) },
+      },
+    });
+    readStreamSpy.mockClear();
+    expect(await transcript({ force_asr: true })).toMatchObject({
+      data_source: "asr",
+      asr: { provider: "faster-whisper", ownership: "imported", model: "large-v3-turbo", device: "cpu" },
+    });
+    expect(readStreamSpy).not.toHaveBeenCalled();
+    unlinkProvider();
+
     fc.assert(fc.property(fc.string({ maxLength: 40 }), (name) => {
       for (const directory of ["//share/" + name, home + "/../" + name, home + "/\0" + name]) {
         expect(localPath(directory)).toBe(false);
@@ -479,7 +537,51 @@ it("rejects directory escapes and invalid local associations without running dis
       }
     }), { numRuns: 15 });
   } finally {
+    readStreamSpy.mockRestore();
     fs.rmSync(file, { force: true });
+  }
+});
+
+it("discovers arbitrary HuggingFace CTranslate2 snapshots without revision locks and migrates legacy imports without fingerprints", async () => {
+  const { deriveAsrPaths } = await import("../src/asr/state.js");
+  const { discoverModels, testProvider, unlinkProvider } = await import("../src/asr/management.js");
+  const { readSelection, saveSelection } = await import("../src/asr/selection.js");
+  const paths = deriveAsrPaths();
+  const snapshot = path.join(
+    home, ".cache", "huggingface", "hub",
+    "models--BelleGroup--Belle-whisper-large-v3-zh-punct-ct2", "snapshots", "arbitrary-rev-999",
+  );
+  fs.mkdirSync(snapshot, { recursive: true });
+  fs.writeFileSync(path.join(snapshot, "model.bin"), "chinese-finetune-weights");
+  fs.writeFileSync(path.join(snapshot, "config.json"), JSON.stringify({ num_mel_bins: 128 }));
+  fs.writeFileSync(path.join(snapshot, "tokenizer.json"), JSON.stringify({ version: "1.0" }));
+  fs.writeFileSync(path.join(snapshot, "preprocessor_config.json"), JSON.stringify({ feature_size: 128 }));
+
+  const found = await discoverModels();
+  expect(found.some((entry) => entry.directory === snapshot && entry.model === "Belle-whisper-large-v3-zh-punct-ct2")).toBe(true);
+
+  saveSelection({ kind: "import", directory: snapshot, model: "Belle-whisper-large-v3-zh-punct-ct2", device: "cpu" }, paths);
+  try {
+    expect(readSelection(paths)).toEqual({
+      kind: "import",
+      directory: snapshot,
+      model: "Belle-whisper-large-v3-zh-punct-ct2",
+      device: "cpu",
+    });
+    expect(await transcript({ force_asr: true })).toMatchObject({
+      data_source: "asr",
+      asr: { ownership: "imported", model: "Belle-whisper-large-v3-zh-punct-ct2" },
+    });
+    await testProvider(false);
+    expect(readSelection(paths)).toMatchObject({
+      kind: "import",
+      model: "Belle-whisper-large-v3-zh-punct-ct2",
+      fingerprints: {
+        "model.bin": { size: expect.any(Number), mtimeMs: expect.any(Number) },
+      },
+    });
+  } finally {
+    unlinkProvider();
   }
 });
 
@@ -490,7 +592,9 @@ it("invalidates a cached transcript after same-size imported weight changes", as
   try {
     expect(await transcript({ force_asr: true })).toMatchObject({ transcript: "中文 API" });
     const file = path.join(dir, "model.bin");
-    fs.writeFileSync(file, "x".repeat(fs.statSync(file).size));
+    const prev = fs.statSync(file);
+    fs.writeFileSync(file, "x".repeat(prev.size));
+    fs.utimesSync(file, prev.atime, new Date(prev.mtimeMs + 2000));
     expect(await transcript({ fallback_to_asr: true })).toMatchObject({ code: "ASR_NOT_READY" });
     expect(await transcript({ force_asr: true })).toMatchObject({ code: "ASR_NOT_READY" });
     expect(playback).toHaveBeenCalledOnce();
@@ -505,7 +609,9 @@ it("rejects same-size imported weight changes before playback", async () => {
   await importModel(dir, "cpu");
   try {
     const file = path.join(dir, "model.bin");
-    fs.writeFileSync(file, "x".repeat(fs.statSync(file).size));
+    const prev = fs.statSync(file);
+    fs.writeFileSync(file, "x".repeat(prev.size));
+    fs.utimesSync(file, prev.atime, new Date(prev.mtimeMs + 2000));
     expect(await transcript({ force_asr: true })).toMatchObject({ error: true, code: "ASR_NOT_READY" });
     expect(playback).not.toHaveBeenCalled();
   } finally {
@@ -807,14 +913,16 @@ it("rejects POSIX associations owned by another user or writable by a group", as
   }
 });
 
-it("checks imported assets for same-size replacements during download", async () => {
+it("checks imported assets for same-size replacements during download via fast stat fingerprints", async () => {
   const { importModel, unlinkProvider } = await import("../src/asr/management.js");
   const dir = fixtureModel(path.join(home, "replaced"), "base");
   await importModel(dir, "cpu");
   try {
     media.mockImplementationOnce(async () => {
       const model = path.join(dir, "model.bin");
-      fs.writeFileSync(model, "x".repeat(fs.statSync(model).size));
+      const prev = fs.statSync(model);
+      fs.writeFileSync(model, "x".repeat(prev.size));
+      fs.utimesSync(model, prev.atime, new Date(prev.mtimeMs + 2000));
       return new Response(new Uint8Array([1, 2]), { headers: { "Content-Type": "audio/mp4" } });
     });
     expect(await transcript({ force_asr: true })).toMatchObject({ code: "ASR_NOT_READY" });
@@ -824,45 +932,51 @@ it("checks imported assets for same-size replacements during download", async ()
   }
 });
 
-it("isolates Mandarin small, exposes its speech links and rejects unsupported local profiles", async () => {
+it("loads legacy profile: mandarin saved installations cleanly as standard small without re-downloads or errors", async () => {
   const { writeAsrState, readAsrState, deriveAsrPaths } = await import("../src/asr/state.js");
   const { buildDoctorStatus } = await import("../src/cli.js");
   const { stateFile } = deriveAsrPaths();
   writeAsrState(stateFile, "small");
-  expect((await transcript({ force_asr: true })).asr.profile).toBeUndefined();
-  writeAsrState(stateFile, "small", { profile: "mandarin" });
-  const saved = fs.readFileSync(stateFile, "utf8");
-  expect(buildDoctorStatus().asr).toMatchObject({ model: "small", status: "ready", profile: "mandarin" });
-  expect(fs.readFileSync(stateFile, "utf8")).toBe(saved);
-  expect(child).toHaveBeenCalledOnce();
+  const standardState = JSON.parse(fs.readFileSync(stateFile, "utf8")) as Record<string, unknown>;
+  const legacyMandarin = JSON.stringify({ ...standardState, profile: "mandarin" }, null, 2);
+  fs.writeFileSync(stateFile, legacyMandarin);
+  expect(readAsrState(stateFile)).toMatchObject({ kind: "ready", modelKey: "small", deviceReadiness: "ready" });
+  expect("profile" in readAsrState(stateFile)).toBe(false);
+  const doctorAsr = buildDoctorStatus().asr;
+  expect(doctorAsr).toMatchObject({ model: "small", status: "ready", device: "cpu", compute_type: "int8" });
+  expect("profile" in doctorAsr).toBe(false);
+  expect(fs.readFileSync(stateFile, "utf8")).toBe(legacyMandarin);
   const found = await transcript({ force_asr: true, query: "API" });
-  expect(found.asr).toMatchObject({ profile: "mandarin", timing: "speech_segment", model: "small" });
+  expect(found.asr).toMatchObject({ timing: "speech_segment", model: "small", device: "cpu" });
+  expect("profile" in found.asr).toBe(false);
   expect(found.matches[0].timestamp_url).toContain("t=2");
-  expect(child.mock.calls[1][1][2]).toContain('language="zh"');
-  expect(child.mock.calls[1][1][2]).toContain('protocol_whitelist');
-  expect(media).toHaveBeenCalledTimes(2);
-  expect(() => writeAsrState(stateFile, "tiny", { profile: "mandarin" })).toThrow();
+  expect(child.mock.calls[0][1][2]).toContain("vad_filter=True");
+  expect(child.mock.calls[0][1][2]).toContain("language=None");
+  expect(child.mock.calls[0][1][2]).toContain("protocol_whitelist");
   for (const profile of [null, "remote", {}, true]) {
-    fs.writeFileSync(stateFile, JSON.stringify({ ...JSON.parse(saved), profile }));
+    fs.writeFileSync(stateFile, JSON.stringify({ ...standardState, profile }));
     expect(readAsrState(stateFile).kind).toBe("incomplete");
   }
   writeAsrState(stateFile, "small");
 });
 
-it("keeps Mandarin repair intent and includes speech detection in a managed reprobe", async () => {
+it("handles missing files on a legacy mandarin install and reprobes cleanly as standard small", async () => {
   const { readAsrState, writeAsrState, deriveAsrPaths } = await import("../src/asr/state.js");
   const { testProvider } = await import("../src/asr/management.js");
   const { verifyInstalledDeviceReadiness } = await import("../src/asr/installer.js");
   const paths = deriveAsrPaths();
   fixtureModel(paths.model, "small");
-  writeAsrState(paths.stateFile, "small", { profile: "mandarin" });
+  writeAsrState(paths.stateFile, "small");
+  const legacyMandarin = { ...JSON.parse(fs.readFileSync(paths.stateFile, "utf8")), profile: "mandarin" };
+  fs.writeFileSync(paths.stateFile, JSON.stringify(legacyMandarin));
   const file = path.join(paths.model, "model.bin");
   fs.unlinkSync(file);
   const missing = readAsrState(paths.stateFile);
   fixtureModel(paths.model, "small");
-  expect.soft(missing).toMatchObject({ kind: "incomplete", modelKey: "small", profile: "mandarin" });
+  expect.soft(missing).toMatchObject({ kind: "incomplete", modelKey: "small" });
+  expect("profile" in missing).toBe(false);
   await testProvider(true);
-  expect(verifyInstalledDeviceReadiness).toHaveBeenCalledWith(paths, "cpu", undefined, undefined, "mandarin");
+  expect(verifyInstalledDeviceReadiness).toHaveBeenCalledWith(paths, "cpu", undefined);
 });
 
 it("reads verified shared weights without treating them as writable cache files", async () => {
@@ -1051,7 +1165,7 @@ it("blocks excess automatic work before migration, audio or temp files and retai
   upstream.duration = 121;
   expect(await setPreset("smart")).toBe("smart");
   expect(await transcript({})).toMatchObject({ code: "ASR_NOT_READY" });
-  writeAsrState(stateFile, "small", { executionProfile: ASR_CUDA_EXECUTION_PROFILE, profile: "mandarin" });
+  writeAsrState(stateFile, "small", { executionProfile: ASR_CUDA_EXECUTION_PROFILE });
   const over = await transcript({});
   expect(over).toMatchObject({ code: "ASR_BUDGET_EXCEEDED", user_action_required: true });
   for (const hint of ["fallback_to_asr: true", "start_seconds", "get_video_info"]) {
@@ -1087,7 +1201,7 @@ it("uses the larger playback duration before downloading and records only succes
   const { RecognitionBudget } = await import("../src/asr/policy.js");
   const record = vi.spyOn(RecognitionBudget.prototype, "record");
   try {
-    writeAsrState(deriveAsrPaths().stateFile, "small", { profile: "mandarin", executionProfile: ASR_CUDA_EXECUTION_PROFILE });
+    writeAsrState(deriveAsrPaths().stateFile, "small", { executionProfile: ASR_CUDA_EXECUTION_PROFILE });
     expect(await setPreset("smart")).toBe("smart");
     upstream.duration = 120;
     playback.mockResolvedValueOnce({ durationSeconds: 121, candidates: [{ url: "https://example.bilivideo.com/audio.m4s" }] });
@@ -1135,7 +1249,7 @@ it("keeps padded speech out of search context and shares only sufficient recogni
   const { RecognitionBudget } = await import("../src/asr/policy.js");
   const sample = vi.spyOn(RecognitionBudget.prototype, "record");
   upstream.duration = 7200;
-  writeAsrState(deriveAsrPaths().stateFile, "small", { profile: "mandarin" });
+  writeAsrState(deriveAsrPaths().stateFile, "small");
   const interval = { force_asr: true, start_seconds: 3600, end_seconds: 3900 };
   try {
     timedFixture([[3595, 3599, "pad-a"], [3598, 3600, "left"], [3603.25, 3605, "Actual API"],
@@ -1153,7 +1267,7 @@ it("keeps padded speech out of search context and shares only sufficient recogni
     expect(found.matches[0].context).toContain("right");
     expect(JSON.stringify([found, fullText])).not.toContain("pad-");
     expect(fullText.transcript).toBe("left\nActual API\nright");
-    expect(child.mock.calls[0][1].slice(-3)).toEqual(["57520000", "62480000", "mandarin"]);
+    expect(child.mock.calls[0][1].slice(-2)).toEqual(["57520000", "62480000"]);
     expect(sample).toHaveBeenCalledExactlyOnceWith(expect.any(String), 310, expect.any(Number));
     expect(await transcript({ ...interval, start_seconds: 3602, end_seconds: 3610, query: ".*" })).toMatchObject({ total_matches: 0 });
     expect((await transcript({ ...interval, start_seconds: 3604, end_seconds: 3604 })).transcript).toBe("Actual API");
@@ -1193,7 +1307,7 @@ it("charges actual padded work on an import, including one-sided ranges, with wh
     expect(await transcript({ start_seconds: 100, end_seconds: 210 })).toMatchObject({
       transcript: "inside", asr: { ownership: "imported", processed_seconds: 120 },
     });
-    expect(child.mock.calls[0][1].slice(-3)).toEqual(["1520000", "3440000", "auto"]);
+    expect(child.mock.calls[0][1].slice(-2)).toEqual(["1520000", "3440000"]);
     timedFixture([[0, 1, "head"]]);
     expect(await transcript({ end_seconds: 0 })).toMatchObject({ transcript: "head", asr: { processed_seconds: 5 } });
     timedFixture([[7198, 7200, "tail"]]);
@@ -1249,8 +1363,9 @@ it("does not cache incomplete audio and calibrates a retry from the samples actu
   }
 });
 
-it("limits reuse of a whole Part to actual audio even when its metadata rounds up", async () => {
+it("applies 1-second end-duration rounding tolerance when reusing a whole-Part ASR cache entry", async () => {
   const { deriveAsrPaths, writeAsrState } = await import("../src/asr/state.js");
+  const { SessionTranscriptCache } = await import("../src/bilibili/session-transcript-cache.js");
   writeAsrState(deriveAsrPaths().stateFile, "small");
   const read = (end?: number) => transcript({ force_asr: true, end_seconds: end });
   command = "process.stdout.write(" + JSON.stringify(output(47 * 16000)) + ")";
@@ -1258,9 +1373,42 @@ it("limits reuse of a whole Part to actual audio even when its metadata rounds u
   command = "process.stdout.write(" + JSON.stringify(output(59.5 * 16000)) + ")";
   expect(await read()).toMatchObject({ transcript: "中文 API", asr: { processed_seconds: 59.5 } });
   expect((await read(59.5)).transcript).toBe("中文 API");
+  expect((await read(60)).transcript).toBe("中文 API");
   expect(child).toHaveBeenCalledTimes(2);
-  expect(await read(60)).toMatchObject({ code: "ASR_AUDIO_UNAVAILABLE" });
-  expect(child).toHaveBeenCalledTimes(3);
+
+  const cache = new SessionTranscriptCache(() => 1_000);
+  const part = {
+    cid: 7,
+    videoData: { cid: 7, title: "Fixture", duration: 60 },
+    pages: [{ page: 1, cid: 7, duration: 60, title: "Fixture" }],
+  } as Parameters<typeof cache.resolve>[3];
+  const { credentialManager } = await import("../src/utils/credentials.js");
+  const scope = credentialManager.getCredentialScope();
+  await cache.resolve("whole-key", scope, "BV1T6PQzQErF", part, async () => ({
+    kind: "track",
+    track: {
+      dataSource: "asr",
+      segments: [{ from: 1, to: 2, content: "中文 API" }],
+      asr: { provider: "faster-whisper", model: "small", device: "cpu", timing: "speech_segment", processed_seconds: 59.5 },
+    },
+  }));
+  expect(cache.get("whole-key", { start_seconds: 0, end_seconds: 60 })?.segments).toHaveLength(1);
+  expect(cache.get("whole-key", { start_seconds: 0, end_seconds: 60.5 })?.segments).toHaveLength(1);
+  expect(cache.get("whole-key", { start_seconds: 0, end_seconds: 60.51 })).toBeUndefined();
+
+  await cache.resolve("partial-key", scope, "BV1T6PQzQErF", part, async () => ({
+    kind: "track",
+    track: {
+      dataSource: "asr",
+      segments: [{ from: 10, to: 15, content: "片段" }],
+      asr: {
+        provider: "faster-whisper", model: "small", device: "cpu", timing: "speech_segment",
+        coverage: { start_seconds: 10, end_seconds: 20 }, processed_seconds: 20,
+      },
+    },
+  }), undefined, undefined, { range: { start_seconds: 10, end_seconds: 20 } });
+  expect(cache.get("partial-key", { start_seconds: 10, end_seconds: 20 })?.segments).toHaveLength(1);
+  expect(cache.get("partial-key", { start_seconds: 10, end_seconds: 20.5 })).toBeUndefined();
 });
 
 it("returns tool-schema validated evidence, progress and cached ranges to an MCP client after setup", async () => {
@@ -1268,7 +1416,7 @@ it("returns tool-schema validated evidence, progress and cached ranges to an MCP
   const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
   const { server } = await import("../src/server.js");
   const { deriveAsrPaths, writeAsrState } = await import("../src/asr/state.js");
-  writeAsrState(deriveAsrPaths().stateFile, "small", { profile: "mandarin" });
+  writeAsrState(deriveAsrPaths().stateFile, "small");
   expect(await setPreset("smart")).toBe("smart");
   const [local, peer] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "offline", version: "1" });
@@ -1288,7 +1436,7 @@ it("returns tool-schema validated evidence, progress and cached ranges to an MCP
     const { tools } = await client.listTools();
     expect(tools).toHaveLength(12);
     expect(await call({ start_seconds: 1, end_seconds: 9 })).toMatchObject({
-      data_source: "asr", asr: { processed_seconds: 14, profile: "mandarin" },
+      data_source: "asr", asr: { processed_seconds: 14, model: "small" },
     });
     expect(progress.at(-1)).toBe(100);
     expect(progress.every((n, i) => !i || n > progress[i - 1])).toBe(true);

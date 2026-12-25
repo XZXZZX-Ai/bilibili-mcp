@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createCli, setupCredentials } from "../src/cli.js";
 import { deriveAsrPaths, readAsrState, resolveModelSpec, type AsrState } from "../src/asr/state.js";
 import { discoverModels, importModel, testProvider } from "../src/asr/management.js";
-import { AsrReadinessError, detectedNvidia, runAsrInstallation, runAsrPreflight } from "../src/asr/installer.js";
+import { AsrReadinessError, runAsrInstallation, runAsrPreflight } from "../src/asr/installer.js";
 import { hasRuntime, saveSelection } from "../src/asr/selection.js";
 import { credentialManager } from "../src/utils/credentials.js";
 
@@ -21,8 +21,7 @@ vi.mock("../src/asr/selection.js", async (original) => ({
 }));
 vi.mock("../src/asr/installer.js", async (original) => ({
   ...await original<typeof import("../src/asr/installer.js")>(),
-  supportsMandarin: true,
-  detectedNvidia: vi.fn(() => false),
+  supportsPortablePython: true,
   runAsrInstallation: vi.fn(),
   runAsrPreflight: vi.fn(),
 }));
@@ -36,13 +35,15 @@ vi.mock("readline", () => ({ createInterface }));
 
 const tty = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
 const exitCode = process.exitCode;
+const output = () => vi.mocked(console.log).mock.calls.flat().join("\n");
+
 beforeEach(() => {
   Object.defineProperty(process.stdin, "isTTY", { configurable: true, value: true });
   vi.spyOn(console, "log").mockImplementation(() => {});
   vi.spyOn(credentialManager, "getCredentialSource").mockReturnValue("none");
   vi.spyOn(credentialManager, "getCredentials").mockReturnValue(null);
   vi.mocked(runAsrPreflight).mockResolvedValue({
-    ok: true, modelSpec: resolveModelSpec("small"), hasReadyInstallation: false, profile: "mandarin", portable: true,
+    ok: true, modelSpec: resolveModelSpec("small"), hasReadyInstallation: false, portable: true,
     requiredBytes: 1900 * 1048576, availableBytes: 9000 * 1048576, modelBudgetBytes: 800000000, modelDownloadBytes: 486212372,
   });
   vi.mocked(readAsrState).mockReturnValue({
@@ -104,14 +105,16 @@ it.each<AsrState>([
   expect(install).not.toHaveBeenCalled();
 });
 
-it("offers first-time installation when absent", async () => {
+it("offers first-time standard small installation with auto device when absent", async () => {
   vi.mocked(readAsrState).mockReturnValue({ kind: "not_installed" });
   const ask = vi.fn().mockResolvedValueOnce("y").mockResolvedValueOnce("");
   const install = vi.fn(async () => ({ success: true }));
   await setupCredentials(async () => true, install, ask);
   expect(ask).toHaveBeenNthCalledWith(1, "是否现在安装？[y/N] ");
   expect(ask).toHaveBeenCalledTimes(2);
-  expect(install).toHaveBeenCalledExactlyOnceWith("small", "cpu", false, "mandarin");
+  expect(install).toHaveBeenCalledExactlyOnceWith("small", "auto");
+  expect(output()).not.toContain("轻量中文模型在 CPU 上也能高效运行");
+  expect(output()).not.toContain("zh.");
 });
 
 it("setup --asr accepts an explicit CUDA preference without another prompt", async () => {
@@ -206,52 +209,43 @@ it.each<AsrState>([
   expect(configure).not.toHaveBeenCalled();
   expect(ask).toHaveBeenCalledExactlyOnceWith("> ");
   if (state.kind === "ready") expect(install).not.toHaveBeenCalled();
-  else expect(install).toHaveBeenCalledExactlyOnceWith("small", "cpu", false, "mandarin");
+  else expect(install).toHaveBeenCalledExactlyOnceWith("small", "auto");
 });
 
-it.skipIf(process.platform !== "win32" || process.arch !== "x64")("offers verified Mandarin explicitly and preserves the requested device", async () => {
+it("never prints misleading NVIDIA CPU-only copy or claims GPU speedup on first-time setup", async () => {
   vi.mocked(readAsrState).mockReturnValue({ kind: "not_installed" });
-  for (const asrDevice of [undefined, "cuda"] as const) {
-    const install = vi.fn(async () => ({ success: true }));
-    const ask = vi.fn().mockResolvedValueOnce("zh").mockResolvedValue("q");
-    await setupCredentials(undefined, install, ask, { asr: true, asrDevice });
-    expect(install).toHaveBeenCalledExactlyOnceWith("small", asrDevice ?? "cpu", false, "mandarin");
-  }
-  expect(console.log).toHaveBeenCalledWith(expect.stringContaining("独立 Python"));
-});
-
-const cpuHint = "💡 已检测到 NVIDIA 显卡。轻量中文模型在 CPU 上也能高效运行，使用 CPU 可为其他任务保留显卡资源。";
-const output = () => vi.mocked(console.log).mock.calls.flat().join("\n");
-
-it.each([true, false])("distinguishes a detected card from verified acceleration (%s)", async detected => {
-  vi.mocked(readAsrState).mockReturnValue({ kind: "not_installed" });
-  vi.mocked(detectedNvidia).mockReturnValueOnce(detected);
   const install = vi.fn(async () => ({ success: true }));
   const ask = vi.fn().mockResolvedValueOnce("a").mockResolvedValueOnce("").mockResolvedValue("q");
   await setupCredentials(undefined, install, ask, { asr: true });
-  expect(install).toHaveBeenCalledExactlyOnceWith("small", "cpu", false, "mandarin");
-  expect(output().includes(cpuHint)).toBe(detected);
-  expect(output()).not.toContain("你也可以选择 GPU 加速。");
-  for (const term of ["Windows x64", "内存", "1900 MiB", "486", "自动识别语言", "高级", "运行库"]) {
-    expect(output()).toContain(term);
+  expect(install).toHaveBeenCalledExactlyOnceWith("small", "auto");
+  const text = output();
+  expect(text).not.toContain("轻量中文模型在 CPU 上也能高效运行");
+  expect(text).not.toContain("已检测到 NVIDIA 显卡");
+  expect(text).not.toContain("推荐继续使用已验证的 CUDA GPU");
+  for (const term of ["内存", "1900 MiB", "486", "自动识别语言", "Silero VAD", "不自动下载", "高级", "运行库"]) {
+    expect(text).toContain(term);
   }
 });
 
-it("keeps a verified small CUDA selection without a new probe or download", async () => {
-  vi.mocked(readAsrState).mockReturnValue({ kind: "ready", modelKey: "small", profile: "mandarin",
-    executionProfile: { device: "cuda", computeType: "float16" }, deviceReadiness: "ready", migrationStatus: "completed" });
+it.each(["small", "base"] as const)("honestly recommends keeping a verified CUDA GPU setup for %s without re-probing or downloading", async (modelKey) => {
+  vi.mocked(readAsrState).mockReturnValue({
+    kind: "ready", modelKey,
+    executionProfile: { device: "cuda", computeType: "float16" },
+    deviceReadiness: "ready", migrationStatus: "completed",
+  });
   const install = vi.fn();
   await setupCredentials(undefined, install, async () => "", { asr: true });
-  expect(output()).toContain("推荐保留 GPU");
-  expect(output()).not.toContain(cpuHint);
+  const text = output();
+  expect(text).toContain("推荐继续使用已验证的 CUDA GPU");
+  expect(text).toContain("不会自动下载");
+  expect(text).not.toContain("轻量中文模型在 CPU 上也能高效运行");
   expect(install).not.toHaveBeenCalled();
   expect(discoverModels).not.toHaveBeenCalled();
-  expect(detectedNvidia).not.toHaveBeenCalled();
 });
 
-it("offers an already verified snapshot before any install and supports leaving it unselected", async () => {
+it("offers an already discovered local CTranslate2 model before any install and supports leaving it unselected", async () => {
   vi.mocked(readAsrState).mockReturnValue({ kind: "not_installed" });
-  const candidate = { directory: "private-model-location", model: "base" as const };
+  const candidate = { directory: "private-model-location", model: "large-v3-turbo" };
   vi.mocked(discoverModels).mockResolvedValueOnce([candidate]).mockResolvedValueOnce([candidate]);
   const install = vi.fn(async () => ({ success: true }));
   await setupCredentials(undefined, install, async () => "q", { asr: true });
@@ -259,41 +253,46 @@ it("offers an already verified snapshot before any install and supports leaving 
   await setupCredentials(undefined, install, async () => "", { asr: true, asrDevice: "cpu" });
   expect(importModel).toHaveBeenCalledExactlyOnceWith(candidate.directory, "cpu", false, expect.any(AbortSignal));
   expect(install).not.toHaveBeenCalled();
+  expect(output()).toContain("large-v3-turbo");
   expect(output()).toContain("无需下载权重");
   expect(output()).not.toContain(candidate.directory);
 });
 
 it.each(["y", "n"])("only retries on CPU after confirmation of explicit CUDA failure (%s)", async answer => {
   vi.spyOn(console, "error").mockImplementation(() => {});
-  const ask = vi.fn().mockResolvedValueOnce("zh").mockResolvedValueOnce(answer).mockResolvedValue("q");
+  const ask = vi.fn().mockResolvedValueOnce("small").mockResolvedValueOnce(answer).mockResolvedValue("q");
   const install = vi.fn().mockResolvedValueOnce({ success: false, failureCategory: "cuda_runtime_missing" })
     .mockResolvedValue({ success: true });
   await setupCredentials(undefined, install, ask, { asr: true, asrDevice: "cuda" });
-  expect(install).toHaveBeenNthCalledWith(1, "small", "cuda", false, "mandarin");
+  expect(install).toHaveBeenNthCalledWith(1, "small", "cuda");
   expect(ask).toHaveBeenNthCalledWith(2, expect.stringContaining("CPU"));
-  if (answer === "y") expect(install).toHaveBeenNthCalledWith(2, "small", "cpu", false, "mandarin");
+  if (answer === "y") expect(install).toHaveBeenNthCalledWith(2, "small", "cpu");
   else expect(install).toHaveBeenCalledTimes(1);
 });
 
-it("respects deliberate CPU selection when the installed GPU passed its probe", async () => {
-  vi.mocked(readAsrState).mockReturnValue({ kind: "ready", modelKey: "small", profile: "mandarin",
-    executionProfile: { device: "cuda", computeType: "float16" }, deviceReadiness: "ready", migrationStatus: "completed" });
+it("respects deliberate CPU selection when the installed GPU passed its probe without misleading CPU copy", async () => {
+  vi.mocked(readAsrState).mockReturnValue({
+    kind: "ready", modelKey: "small",
+    executionProfile: { device: "cuda", computeType: "float16" },
+    deviceReadiness: "ready", migrationStatus: "completed",
+  });
   const install = vi.fn(async () => ({ success: true }));
   await setupCredentials(undefined, install, async () => "", { asr: true, asrDevice: "cpu" });
   expect(install).not.toHaveBeenCalled();
   expect(testProvider).toHaveBeenCalledExactlyOnceWith(true, expect.any(AbortSignal), "cpu");
-  expect(output()).toContain(cpuHint + "你也可以选择 GPU 加速。");
+  expect(output()).toContain("--asr-device cuda");
+  expect(output()).not.toContain("轻量中文模型在 CPU 上也能高效运行");
 });
 
 it("checks the runtime cost and device for reuse, then skips by default on insufficient disk", async () => {
   vi.mocked(readAsrState).mockReturnValue({ kind: "not_installed" });
-  const candidate = { directory: "private", model: "small" as const };
+  const candidate = { directory: "private", model: "medium" };
   vi.mocked(discoverModels).mockResolvedValueOnce([candidate]).mockResolvedValueOnce([candidate]);
   vi.mocked(hasRuntime).mockReturnValueOnce(false).mockReturnValueOnce(false);
   const install = vi.fn();
   await setupCredentials(undefined, install, async () => "q", { asr: true, asrDevice: "cuda" });
-  expect(runAsrPreflight).toHaveBeenCalledWith(expect.objectContaining({ runtimeOnly: true }));
-  for (const term of ["1900 MiB", "指定 CUDA", "独立 Python", "无需下载权重"]) expect(output()).toContain(term);
+  expect(runAsrPreflight).toHaveBeenCalledWith({ runtimeOnly: true });
+  for (const term of ["1900 MiB", "指定 CUDA", "独立 Python", "无需下载权重", "medium"]) expect(output()).toContain(term);
   vi.mocked(runAsrPreflight).mockResolvedValueOnce({ ok: false, reason: "空间不足", suggestion: "释放磁盘" });
   await setupCredentials(undefined, install, async () => "", { asr: true });
   expect(output()).toContain("空间不足");
@@ -327,7 +326,7 @@ it("does not offer another installation after a device probe cleanup failure", a
   vi.spyOn(console, "error").mockImplementation(() => {});
   vi.mocked(readAsrState).mockReturnValue({ kind: "not_installed" });
   const install = vi.fn().mockResolvedValue({ success: false, failureCategory: "model_probe_failed", allowFallback: false });
-  const ask = vi.fn().mockResolvedValueOnce("zh").mockResolvedValue("y");
+  const ask = vi.fn().mockResolvedValueOnce("small").mockResolvedValue("y");
   await setupCredentials(undefined, install, ask, { asr: true, asrDevice: "cuda" });
   expect(ask).toHaveBeenCalledOnce();
   expect(install).toHaveBeenCalledOnce();

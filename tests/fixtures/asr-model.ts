@@ -11,6 +11,9 @@ export function modelFixtureManifest(key: AsrModelKey) {
 }
 
 export function modelFixtureBody(key: string, name: string): string {
+  if (name === "config.json") {
+    return `{"m":"${key}","p":111}`;
+  }
   return `new-${key}-${name}`;
 }
 

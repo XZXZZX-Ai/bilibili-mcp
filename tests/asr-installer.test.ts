@@ -2009,7 +2009,7 @@ describe("runAsrInstallation", () => {
   it("returns success false when discovery fails", async () => {
     const spawnFn = vi.fn(() => Promise.reject(new Error("ENOENT")));
     const tmpBase = path.join(os.tmpdir(), "bilibili-mcp-asr-disc-" + Date.now());
-    const result = await runAsrInstallation({ spawnFn, asrBase: tmpBase });
+    const result = await runAsrInstallation({ spawnFn, asrBase: tmpBase, pythonOverride: "missing-python" });
     expect(result.success).toBe(false);
     expect(result.error).toContain("未找到可运行的 Python 3.9+");
     expect(fs.existsSync(tmpBase)).toBe(false);
@@ -2201,6 +2201,7 @@ describe("runAsrInstallation", () => {
     const result = await runAsrInstallation({
       spawnFn,
       asrBase: tmpBase,
+      pythonOverride: "missing-python",
       fsUnlinkSync: unlockFn,
     });
 

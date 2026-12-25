@@ -41,11 +41,11 @@ import {
   type AsrFailureCategory,
   type AsrState,
 } from "./state.js";
-import { readPreset, verifyWeights } from "./selection.js";
+import { readPreset, verifyImportedModel } from "./selection.js";
 import { AUTOMATIC_RECOGNITION_MS, RecognitionBudget } from "./policy.js";
 import { serviceKey } from "./service-config.js";
 import { transcribeService } from "./service.js";
-import { CLASSIC_WHISPER_SCRIPT, recognitionWindow, WHISPER_SAMPLE_RATE, WINDOWED_WHISPER_SCRIPT, type RecognitionRange } from "./whisper.js";
+import { recognitionWindow, WHISPER_SAMPLE_RATE, WHISPER_SCRIPT, type RecognitionRange } from "./whisper.js";
 import { providerIdentity, readAsrProvider, type AsrProvenance, type AsrProvider } from "./provider.js";
 import { ASR_PROGRESS_INTERVAL_MS, type AsrProgressObserver } from "./progress.js";
 
@@ -657,7 +657,7 @@ export async function runManagedAsrRuntime(
   pythonExecutable: string,
   modelPath: string,
   audioPath: string,
-  options: RuntimeOptions & { executionProfile: AsrExecutionProfile; profile?: "mandarin"; range?: RecognitionRange },
+  options: RuntimeOptions & { executionProfile: AsrExecutionProfile; range?: RecognitionRange },
 ): Promise<AsrTranscriptionResult> {
   const executionProfile = resolveExecutionProfile(
     options.executionProfile.device,
@@ -667,11 +667,10 @@ export async function runManagedAsrRuntime(
     throw new AsrError("ASR_NOT_READY", "The ASR execution profile is not allowlisted.");
   }
   const window = recognitionWindow(options.range, options.durationSeconds ?? 0);
-  const script = options.profile || options.range ? WINDOWED_WHISPER_SCRIPT : CLASSIC_WHISPER_SCRIPT;
   return runPython(pythonExecutable, [
-    "-I", "-c", PYTHON_LIMITS + script,
+    "-I", "-c", PYTHON_LIMITS + WHISPER_SCRIPT,
     modelPath, audioPath, executionProfile.device, executionProfile.computeType,
-    ...(options.range ? [String(window.first), String(window.limit), options.profile ?? "auto"] : []),
+    ...(options.range ? [String(window.first), String(window.limit)] : []),
   ], { ...options, durationSeconds: window.seconds, window });
 }
 
@@ -1056,7 +1055,8 @@ export async function transcribeVideoPart(
       };
     } else {
       const { paths, state } = provider;
-      if (state.kind !== "ready" || !state.modelKey) {
+      const model = state.importedModel ?? state.modelKey;
+      if (state.kind !== "ready" || !model) {
         throw new AsrError(
           "ASR_NOT_READY",
           "Local ASR is not ready. Run `npx -y @xzxzzx/bilibili-mcp@latest setup`, then inspect `doctor --json`.",
@@ -1089,11 +1089,14 @@ export async function transcribeVideoPart(
         );
       }
 
-      const model = state.modelKey;
-      if (provider.ownership) verifyExternal = () => verifyWeights(paths.model, model, signal);
+      if (provider.ownership) {
+        verifyExternal = async () => verifyImportedModel(paths.model, provider.fingerprints);
+      }
       const asr: AsrProvenance = {
-        provider: provider.kind, model: state.modelKey, device: executionProfile.device, timing: "speech_segment",
-        ...(state.profile && { profile: state.profile }),
+        provider: provider.kind,
+        model,
+        device: executionProfile.device,
+        timing: "speech_segment",
         ...(provider.ownership && { ownership: provider.ownership }),
       };
       const profile = executionProfile;
@@ -1101,7 +1104,7 @@ export async function transcribeVideoPart(
         const track = await (dependencies.runRuntime
           ? dependencies.runRuntime(venvPythonExe(paths.venv), paths.model, file, profile, signal, range)
           : runManagedAsrRuntime(venvPythonExe(paths.venv), paths.model, file, {
-              executionProfile: profile, profile: state.profile, signal, timeoutMs, maxAudioSeconds,
+              executionProfile: profile, signal, timeoutMs, maxAudioSeconds,
               durationSeconds: request.durationSeconds, range, onProgress,
             }));
         if (range) asr.coverage = range;

@@ -1,5 +1,5 @@
 import os from "node:os";
-import { AsrReadinessError, detectedNvidia, runAsrPreflight, supportsMandarin } from "./asr/installer.js";
+import { AsrReadinessError, runAsrPreflight, supportsPortablePython } from "./asr/installer.js";
 import { connectService, discoverModels, importModel, removeManagedModel, testProvider, unlinkProvider } from "./asr/management.js";
 import { activeAsrSummary } from "./asr/provider.js";
 import { hasRuntime, readPreset, savePreset } from "./asr/selection.js";
@@ -46,15 +46,8 @@ export async function reuseModel(
 }
 
 function describeDevice(device: AsrDevicePreference) {
-  if (device === "auto") return "尝试现有 GPU，失败后自动验证 CPU";
-  return device === "cuda" ? "指定 CUDA，使用前验证" : "CPU INT8";
-}
-
-function explainCpu(verifiedGpu: boolean) {
-  if (verifiedGpu || detectedNvidia()) {
-    console.log("💡 已检测到 NVIDIA 显卡。轻量中文模型在 CPU 上也能高效运行，使用 CPU 可为其他任务保留显卡资源。" +
-      (verifiedGpu ? "你也可以选择 GPU 加速。" : ""));
-  }
+  if (device === "auto") return "自动验证现有 CUDA（不自动下载 GPU 依赖），未就绪时自动回退到 CPU INT8";
+  return device === "cuda" ? "指定 CUDA，使用前验证（不自动下载 GPU 依赖）" : "CPU INT8";
 }
 
 export async function manageAsr(
@@ -143,11 +136,11 @@ export async function manageAsr(
       if (!index) return;
       directory = matches[index - 1]?.directory;
     } else {
-      directory = (await ask("可信 faster-whisper 模型的绝对目录，验证后切换 > ")).trim();
+      directory = (await ask("可信 CTranslate2 faster-whisper 模型目录（支持 medium、large-v3-turbo 等）的绝对路径，验证后切换 > ")).trim();
     }
     if (!directory) return;
     const install = !hasRuntime(paths.venv);
-    if (install && supportsMandarin) console.log("若缺少 Python，将额外下载约 22 MB 的独立 Python。");
+    if (install && supportsPortablePython) console.log("若缺少本地 Python 3.9+，将额外下载约 22 MB 的独立 Python。");
     if (install && await ask("需要安装本地运行库，无需下载权重。输入 y 确认 > ") !== "y") return;
     await reuseModel({ source: { directory, install }, device: preference }, ask, signal);
     console.log("用户模型可随时解除关联。");
@@ -158,11 +151,13 @@ export async function manageAsr(
 
 export async function recommendAsr(current: LocalAsrSummary, requested?: AsrDevicePreference) {
   const ready = current.status === "ready" && current.device_readiness === "ready";
-  const verifiedGpu = ready && current.device === "cuda" && current.model === "small";
+  const verifiedGpu = ready && current.device === "cuda";
   if (ready && (!requested || requested === "auto" || current.device === requested || current.ownership)) {
     if (current.ownership && requested && requested !== "auto" && current.device !== requested) {
       console.log("保留当前配置不会更改外部模型或服务的设备。可输入 m 重新连接，或选择托管模型应用设备偏好。");
-    } else if (verifiedGpu) console.log("推荐保留 GPU。small 已通过 CUDA 验证，实测连续识别有收益，短音频可能受冷启动影响。");
+    } else if (verifiedGpu) {
+      console.log(`推荐继续使用已验证的 CUDA GPU（${current.model} / cuda / ${current.compute_type ?? "float16"}）。实测连续识别有明显加速收益，不会自动下载 GPU 依赖。`);
+    }
     console.log("回车保留当前配置，无需下载。选择其他模型可重新配置。");
     return { choice: "keep" };
   }
@@ -174,25 +169,27 @@ export async function recommendAsr(current: LocalAsrSummary, requested?: AsrDevi
   if (managed.kind === "ready" && managed.modelKey) {
     const device = requested ?? managed.executionProfile?.device ?? "auto";
     console.log(`推荐复用托管 ${managed.modelKey}，${describeDevice(device)}。回车校验并切换，无需下载。`);
-    if (managed.profile && device === "cpu") explainCpu(verifiedGpu);
+    if (verifiedGpu && device === "cpu") {
+      console.log("当前已有已验证的 CUDA GPU，按请求切换为 CPU INT8 验证；如需切回 GPU 可指定 --asr-device cuda。");
+    }
     return { choice: "reuse", reuse: { source: "managed" as const, device } };
   }
   const found = (await discoverModels()).at(-1);
   const install = !found || !hasRuntime(paths.venv);
-  const profile = !found && supportsMandarin ? "mandarin" : undefined;
-  const modelKey = found?.model ?? "small";
-  const budget = install ? await runAsrPreflight({ modelKey, profile, runtimeOnly: !!found }) : undefined;
+  const modelKey: AsrModelKey = "small";
+  const budget = install
+    ? await runAsrPreflight(found ? { runtimeOnly: true } : { modelKey })
+    : undefined;
   if (budget && !budget.ok) {
     console.log(`${budget.reason} ${budget.suggestion} 回车跳过，也可以选择其他模型。`);
     return { choice: "q" };
   }
-  const device: AsrDevicePreference = requested ?? (profile ? "cpu" : "auto");
+  const device: AsrDevicePreference = requested ?? "auto";
   const deviceLabel = describeDevice(device);
   if (found) {
-    console.log(`推荐复用已校验的 ${modelKey}，无需下载权重。自动识别语言，${deviceLabel}，原文件由你管理。`);
+    console.log(`推荐复用已校验的 ${found.model}，无需下载权重。自动识别语言，${deviceLabel}，原文件由你管理。`);
   } else {
-    console.log(profile ? `推荐 Windows x64 中文分段 small，适合中文和中英混合课程，${deviceLabel}。`
-      : `推荐 ${modelKey}，自动识别语言，${deviceLabel}。`);
+    console.log(`推荐 ${modelKey}，自动识别语言并启用 Silero VAD，${deviceLabel}。`);
     console.log(budget?.modelDownloadBytes ? `权重预计还需 ${(budget.modelDownloadBytes / 1e6).toFixed(1)} MB。`
       : "可复用已有权重或缓存，校验失败时需重新下载。");
   }
@@ -205,7 +202,6 @@ export async function recommendAsr(current: LocalAsrSummary, requested?: AsrDevi
     console.log("回车同意上述操作，验证设备后切换。");
     return { choice: "reuse", reuse: { source: { directory: found.directory, install }, device } };
   }
-  if (profile && device === "cpu") explainCpu(false);
   console.log("回车接受推荐并安装。");
-  return { choice: profile ? "zh" : modelKey };
+  return { choice: modelKey };
 }

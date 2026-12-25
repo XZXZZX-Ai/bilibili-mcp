@@ -14,12 +14,34 @@ export type RetiredSelection = {
   kind: "retired_funasr";
 };
 
+export interface ImportedFileFingerprint {
+  size: number;
+  mtimeMs: number;
+}
+
+export type ImportedFingerprints = Record<string, ImportedFileFingerprint>;
+
 export type ImportedModel = {
   kind: "import";
   directory: string;
-  model: AsrModelKey;
+  model: string;
   device: "cpu" | "cuda";
+  fingerprints?: ImportedFingerprints;
 };
+
+export const CT2_CORE_FILES = ["model.bin", "config.json"] as const;
+export const CT2_TOKENIZER_FILES = ["tokenizer.json", "vocabulary.json", "vocabulary.txt"] as const;
+export const CT2_OPTIONAL_FILES = ["preprocessor_config.json"] as const;
+export const CT2_TRACKED_FILES = [
+  ...CT2_CORE_FILES,
+  ...CT2_TOKENIZER_FILES,
+  ...CT2_OPTIONAL_FILES,
+] as const;
+
+const CT2_TRACKED_FILE_SET = new Set<string>(CT2_TRACKED_FILES);
+const MAX_CONFIG_JSON_BYTES = 1_048_576;
+const SENSITIVE_LABEL_PATTERN = /sessdata|bili_jct|dedeuserid|cookie|token|secret|password|api[_-]?key|bearer|authorization/i;
+const VALID_MODEL_LABEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 export function localPath(value: unknown): value is string {
   return typeof value === "string" && value.length <= 4096 && path.isAbsolute(value) &&
@@ -41,6 +63,135 @@ export function regularFile(file: string): fs.Stats | undefined {
 export function hasRuntime(venv: string): boolean {
   const python = venvPythonExe(venv);
   return nearestSafeDirectory(path.dirname(python)) === path.dirname(python) && !!regularFile(python);
+}
+
+export function isValidImportedModelLabel(value: unknown): value is string {
+  return typeof value === "string" &&
+    VALID_MODEL_LABEL_PATTERN.test(value) &&
+    !SENSITIVE_LABEL_PATTERN.test(value);
+}
+
+function sanitizeImportedModelLabel(raw: string): string {
+  const stripped = raw.replace(/^faster-whisper-/i, "");
+  const cleaned = stripped.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[^A-Za-z0-9]+|-+$/g, "").slice(0, 64);
+  return isValidImportedModelLabel(cleaned) ? cleaned : "custom-ct2";
+}
+
+function matchingManagedSpecKey(directory: string): AsrModelKey | undefined {
+  if (fs.lstatSync(path.join(directory, "preprocessor_config.json"), { throwIfNoEntry: false })) {
+    return undefined;
+  }
+  const matches = ASR_MODEL_SPECS.filter((spec) =>
+    modelFileManifest(spec.key).every((file) => regularFile(path.join(directory, file.name))?.size === file.size),
+  );
+  return matches.length === 1 ? matches[0].key : undefined;
+}
+
+export function inferImportedModelLabel(directory: string): string {
+  const normalized = path.resolve(directory);
+  const parts = normalized.split(path.sep).filter(Boolean);
+  const snapshotsIndex = parts.lastIndexOf("snapshots");
+  if (snapshotsIndex >= 1 && snapshotsIndex === parts.length - 2) {
+    const repoFolder = parts[snapshotsIndex - 1];
+    const match = /^models--(?:(?!--).)+--(.+)$/.exec(repoFolder);
+    if (match) return sanitizeImportedModelLabel(match[1]);
+  }
+  const matchedKey = matchingManagedSpecKey(normalized);
+  if (matchedKey) return matchedKey;
+  return sanitizeImportedModelLabel(path.basename(normalized));
+}
+
+export function inspectCTranslate2Directory(
+  directory: string,
+  { validateConfig = true }: { validateConfig?: boolean } = {},
+): { fingerprints: ImportedFingerprints } | null {
+  if (!localPath(directory) || nearestSafeDirectory(directory) !== directory) return null;
+  const fingerprints: ImportedFingerprints = {};
+  for (const name of CT2_CORE_FILES) {
+    const stat = regularFile(path.join(directory, name));
+    if (!stat || stat.size <= 0) return null;
+    fingerprints[name] = { size: stat.size, mtimeMs: stat.mtimeMs };
+  }
+  if (validateConfig) {
+    if (fingerprints["config.json"].size > MAX_CONFIG_JSON_BYTES) return null;
+    try {
+      const parsed: unknown = JSON.parse(fs.readFileSync(path.join(directory, "config.json"), "utf8"));
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+    } catch {
+      return null;
+    }
+  }
+  let hasTokenizer = false;
+  for (const name of [...CT2_TOKENIZER_FILES, ...CT2_OPTIONAL_FILES]) {
+    const fullPath = path.join(directory, name);
+    const stat = fs.lstatSync(fullPath, { throwIfNoEntry: false });
+    if (stat === undefined) continue;
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size <= 0) return null;
+    fingerprints[name] = { size: stat.size, mtimeMs: stat.mtimeMs };
+    if ((CT2_TOKENIZER_FILES as readonly string[]).includes(name)) hasTokenizer = true;
+  }
+  if (!hasTokenizer) return null;
+  return { fingerprints };
+}
+
+export function fingerprintsMatch(
+  actual: ImportedFingerprints,
+  expected: ImportedFingerprints,
+): boolean {
+  const actualKeys = Object.keys(actual).sort();
+  const expectedKeys = Object.keys(expected).sort();
+  if (actualKeys.length !== expectedKeys.length) return false;
+  return actualKeys.every((key, index) => {
+    if (key !== expectedKeys[index]) return false;
+    const current = actual[key];
+    const saved = expected[key];
+    return current.size === saved.size && current.mtimeMs === saved.mtimeMs;
+  });
+}
+
+export function verifyImportedModel(
+  directory: string,
+  fingerprints?: ImportedFingerprints,
+): boolean {
+  if (fingerprints !== undefined) {
+    const inspected = inspectCTranslate2Directory(directory, { validateConfig: false });
+    return inspected !== null && fingerprintsMatch(inspected.fingerprints, fingerprints);
+  }
+  return inspectCTranslate2Directory(directory, { validateConfig: true }) !== null;
+}
+
+export function importedAssetVersions(directory: string): Array<string | null> {
+  return CT2_TRACKED_FILES.map((name) => {
+    try {
+      const stat = fs.lstatSync(path.join(directory, name), { bigint: true });
+      if (!stat.isFile() || stat.isSymbolicLink()) return "unsafe";
+      return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+    } catch {
+      return null;
+    }
+  });
+}
+
+function parseFingerprints(value: unknown): ImportedFingerprints | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const entries = Object.entries(value);
+  if (entries.length < 3 || entries.length > CT2_TRACKED_FILES.length) return undefined;
+  const result: ImportedFingerprints = {};
+  let hasTokenizer = false;
+  for (const [name, entry] of entries) {
+    if (!CT2_TRACKED_FILE_SET.has(name) || typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+      return undefined;
+    }
+    const keys = Object.keys(entry);
+    if (keys.length !== 2 || !("size" in entry) || !("mtimeMs" in entry)) return undefined;
+    const { size, mtimeMs } = entry as { size: unknown; mtimeMs: unknown };
+    if (typeof size !== "number" || !Number.isSafeInteger(size) || size <= 0) return undefined;
+    if (typeof mtimeMs !== "number" || !Number.isFinite(mtimeMs) || mtimeMs < 0) return undefined;
+    result[name] = { size, mtimeMs };
+    if ((CT2_TOKENIZER_FILES as readonly string[]).includes(name)) hasTokenizer = true;
+  }
+  if (!result["model.bin"] || !result["config.json"] || !hasTokenizer) return undefined;
+  return result;
 }
 
 export function hasLayout(directory: string, model: AsrModelKey): boolean {
@@ -83,12 +234,23 @@ export function readSelection(paths: AsrPaths): ImportedModel | LocalService | R
     if (isRetiredFunAsrRecord(item)) {
       return { kind: "retired_funasr" };
     }
-    if (item && typeof item === "object" && "kind" in item && item.kind === "import" &&
+    if (item && typeof item === "object" && !Array.isArray(item) && "kind" in item && item.kind === "import" &&
         "directory" in item && externalDirectory(item.directory, paths.root) && "device" in item && "model" in item) {
-      const model = ASR_MODEL_SPECS.find((spec) => spec.key === item.model)?.key;
+      const model = isValidImportedModelLabel(item.model) ? item.model : undefined;
       const device = resolveDevicePreference(item.device);
+      let fingerprints: ImportedFingerprints | undefined;
+      if ("fingerprints" in item && item.fingerprints !== undefined) {
+        fingerprints = parseFingerprints(item.fingerprints);
+        if (!fingerprints) return { kind: "invalid" };
+      }
       if (model && (device === "cpu" || device === "cuda")) {
-        return { kind: "import", directory: item.directory, model, device };
+        return {
+          kind: "import",
+          directory: item.directory,
+          model,
+          device,
+          ...(fingerprints && { fingerprints }),
+        };
       }
     }
   } catch {

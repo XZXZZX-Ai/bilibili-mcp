@@ -54,6 +54,7 @@ interface Flight {
 const MAX_ENTRIES = 32;
 const MAX_BYTES = 8 * 1024 * 1024;
 const TTL_MS = 30 * 60 * 1000;
+const WHOLE_PART_END_TOLERANCE_SECONDS = 1;
 
 function trackKey(key: string, range?: RecognitionRange) {
   return range ? JSON.stringify([key, range.start_seconds, range.end_seconds]) : key;
@@ -95,7 +96,8 @@ export class SessionTranscriptCache {
     if (range) {
       const full = this.get(key);
       if (full && (full.asr?.provider !== "faster-whisper" ||
-          (full.asr.processed_seconds ?? 0) >= range.end_seconds)) return full;
+          (full.asr.processed_seconds !== undefined &&
+            full.asr.processed_seconds + WHOLE_PART_END_TOLERANCE_SECONDS >= range.end_seconds))) return full;
       this.pruneExpired();
       for (const [id, { coverage }] of this.entries) {
         if (coverage?.key === key && coverage.start_seconds <= range.start_seconds &&

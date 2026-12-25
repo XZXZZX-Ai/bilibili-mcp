@@ -1,14 +1,14 @@
 import { createHash } from "node:crypto";
-import fs from "node:fs";
-import path from "node:path";
-import { modelFileManifest } from "./model-manifest.js";
 import type { RecognitionRange } from "./whisper.js";
 import {
-  buildLocalAsrSummary, deriveAsrPaths, readAsrState, resolveModelSpec, ASR_PINNED_RUNTIME,
+  buildLocalAsrSummary, deriveAsrPaths, readAsrState, ASR_PINNED_RUNTIME,
   ASR_CPU_EXECUTION_PROFILE, ASR_CUDA_EXECUTION_PROFILE, RETIRED_FUNASR_GUIDANCE_EN, RETIRED_FUNASR_GUIDANCE_ZH,
-  type LocalAsrSummary, type AsrExecutionProfile, type AsrModelKey, type AsrPaths, type AsrState,
+  type LocalAsrSummary, type AsrExecutionProfile, type AsrPaths, type AsrState,
 } from "./state.js";
-import { hasLayout, hasRuntime, readSelection, type ImportedModel, type RetiredSelection } from "./selection.js";
+import {
+  hasRuntime, importedAssetVersions, readSelection, verifyImportedModel,
+  type ImportedFingerprints, type ImportedModel, type RetiredSelection,
+} from "./selection.js";
 import { serviceKey, type LocalService } from "./service-config.js";
 
 export type AsrProvider = WhisperProvider | LocalService | RetiredSelection;
@@ -16,6 +16,7 @@ export type AsrProvider = WhisperProvider | LocalService | RetiredSelection;
 export interface WhisperProvider {
   kind: "faster-whisper";
   ownership?: "imported";
+  fingerprints?: ImportedFingerprints;
   paths: AsrPaths;
   state: AsrState;
 }
@@ -30,22 +31,23 @@ export type AsrProvenance = {
   coverage?: RecognitionRange;
   processed_seconds?: number;
   ownership?: "imported";
-  model: AsrModelKey;
-  profile?: "mandarin";
+  model: string;
   device: AsrExecutionProfile["device"];
   timing: "speech_segment";
 };
 
-function importedState({ model, directory, device }: ImportedModel, paths: AsrPaths): AsrState {
-  const spec = resolveModelSpec(model);
+function importedState({ model, directory, device, fingerprints }: ImportedModel, paths: AsrPaths): AsrState {
   try {
-    if (!hasLayout(directory, model) || !hasRuntime(paths.venv)) return { kind: "incomplete" };
+    if (!verifyImportedModel(directory, fingerprints) || !hasRuntime(paths.venv)) return { kind: "incomplete" };
   } catch {
     return { kind: "incomplete" };
   }
   return {
-    kind: "ready", model: spec.repository, revision: spec.revision, modelKey: model,
-    runtime: ASR_PINNED_RUNTIME, deviceReadiness: "ready", migrationStatus: "completed",
+    kind: "ready",
+    importedModel: model,
+    runtime: ASR_PINNED_RUNTIME,
+    deviceReadiness: "ready",
+    migrationStatus: "completed",
     executionProfile: device === "cpu" ? ASR_CPU_EXECUTION_PROFILE : ASR_CUDA_EXECUTION_PROFILE,
   };
 }
@@ -65,7 +67,10 @@ export function readAsrProvider(
     return { kind: "faster-whisper", paths, state: { kind: "incomplete" } };
   }
   return {
-    kind: "faster-whisper", ownership: "imported", paths: { ...paths, model: selected.directory },
+    kind: "faster-whisper",
+    ownership: "imported",
+    ...(selected.fingerprints && { fingerprints: selected.fingerprints }),
+    paths: { ...paths, model: selected.directory },
     state: importedState(selected, paths),
   };
 }
@@ -100,15 +105,6 @@ function configuredKey(service: LocalService) {
   }
 }
 
-function fileVersion(file: string) {
-  try {
-    const stat = fs.lstatSync(file, { bigint: true });
-    return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
-  } catch {
-    return null;
-  }
-}
-
 export function providerIdentity(
   provider: AsrProvider,
   profile?: AsrExecutionProfile,
@@ -119,10 +115,11 @@ export function providerIdentity(
   if (provider.kind === "retired_funasr") {
     return createHash("sha256").update("retired_funasr").digest("hex");
   }
-  const { kind, paths, state, ownership } = provider;
-  const assets = ownership && state.modelKey &&
-    modelFileManifest(state.modelKey).map(file => fileVersion(path.join(paths.model, file.name)));
-  const identity = [kind, ownership, paths, assets, state.kind, state.runtime, state.modelKey,
-    state.revision, state.profile, profile ?? state.executionProfile];
+  const { kind, paths, state, ownership, fingerprints } = provider;
+  const assets = ownership ? importedAssetVersions(paths.model) : undefined;
+  const identity = [
+    kind, ownership, paths, assets, fingerprints, state.kind, state.runtime,
+    state.importedModel ?? state.modelKey, state.revision, profile ?? state.executionProfile,
+  ];
   return createHash("sha256").update(JSON.stringify(identity)).digest("hex");
 }
