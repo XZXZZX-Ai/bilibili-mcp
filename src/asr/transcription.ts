@@ -23,8 +23,24 @@ import {
   pinnedHttpsFetch,
 } from "../security/pinned-https.js";
 import { sanitizeRemoteText } from "../utils/bounded-text.js";
+import { credentialManager, type CredentialScope } from "../utils/credentials.js";
 import { AsrError } from "../utils/errors.js";
 import { logger } from "../utils/logger.js";
+import {
+  SessionAudioStaging,
+  type SessionAudioStagingOptions,
+  type StagedAudioKey,
+  type StagedAudioLease,
+} from "./audio-staging.js";
+import {
+  EphemeralAsrWorker,
+  type AsrLimitation,
+  type EphemeralAsrWorkerOptions,
+  type WorkerEngineSpec,
+  type WorkerReservation,
+  type WorkerState,
+  type WorkerTranscribeOutput,
+} from "./worker.js";
 import {
   AsrReadinessError,
   acquireAsrInstallLock,
@@ -124,6 +140,8 @@ const PYTHON_LIMITS = [
 
 export interface AsrTranscriptionResult {
   processedSeconds?: number;
+  activeSpeechSeconds?: number;
+  limitations?: readonly AsrLimitation[];
   text?: string;
   language?: string;
   segments: SubtitleBodyItem[];
@@ -136,6 +154,19 @@ export interface AsrTranscriptionRequest {
   range?: RecognitionRange;
 }
 
+export interface AsrSessionTestOptions {
+  worker?: EphemeralAsrWorkerOptions;
+  staging?: SessionAudioStagingOptions;
+}
+
+export interface AsrSessionStatus {
+  activeTranscriptions: number;
+  workerState: WorkerState;
+  workerPid: number | undefined;
+  stagedKey: StagedAudioKey | undefined;
+  stageDir: string | undefined;
+}
+
 type FetchFn = (
   input: string | URL | Request,
   init?: RequestInit,
@@ -145,6 +176,9 @@ export interface AsrTranscriptionDependencies {
   provider?: AsrProvider;
   automatic?: "smart";
   onMigrated?: (identity: string) => void;
+  worker?: EphemeralAsrWorker;
+  staging?: SessionAudioStaging;
+  scopeFingerprint?: string;
   getPlayback?: (
     bvid: string,
     cid: number,
@@ -175,7 +209,169 @@ export interface AsrTranscriptionDependencies {
 }
 
 let activeTranscriptions = 0;
+let activeFlightSettled: Promise<void> | null = null;
 const budget = new RecognitionBudget();
+let defaultWorker: EphemeralAsrWorker | null = null;
+let defaultStaging: SessionAudioStaging | null = null;
+let defaultWorkerOptions: EphemeralAsrWorkerOptions | undefined;
+let defaultStagingOptions: SessionAudioStagingOptions | undefined;
+const liveWorkers = new Set<EphemeralAsrWorker>();
+const liveStagings = new Set<SessionAudioStaging>();
+const activeDisposals = new Set<Promise<void>>();
+
+let sessionHooksRegistered = false;
+
+function cleanupAsrTempDirsSync(): void {
+  const tempRoot = path.resolve(os.tmpdir());
+  for (const dir of [...createdAsrTempDirs]) {
+    const target = path.resolve(dir);
+    createdAsrTempDirs.delete(dir);
+    if (
+      path.dirname(target) !== tempRoot ||
+      !isAsrRequestTempDir(target) ||
+      target === tempRoot
+    ) {
+      continue;
+    }
+    try {
+      const stat = fs.lstatSync(target);
+      if (!stat.isDirectory() || stat.isSymbolicLink()) continue;
+      fs.rmSync(target, { recursive: true, force: true, maxRetries: 3, retryDelay: 25 });
+    } catch {
+      continue;
+    }
+  }
+}
+
+function waitForActiveFlight(timeoutMs: number): Promise<void> {
+  const pending = activeFlightSettled;
+  if (pending === null) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    timer.unref();
+    void pending.then(finish, finish);
+  });
+}
+
+function formatScopeFingerprint(scope: CredentialScope): string {
+  return `${scope.fingerprint}#${scope.revision}`;
+}
+
+function ensureSessionHooks(): void {
+  if (sessionHooksRegistered) return;
+  sessionHooksRegistered = true;
+  credentialManager.onScopeChange((scope) => {
+    const fingerprint = formatScopeFingerprint(scope);
+    for (const worker of [...liveWorkers]) {
+      void worker.invalidateForScope(fingerprint);
+    }
+    for (const staging of [...liveStagings]) {
+      void staging.invalidateForScope(fingerprint);
+    }
+  });
+  process.once("exit", () => {
+    disposeAsrSessionSync();
+  });
+}
+
+function getSessionWorker(): EphemeralAsrWorker {
+  ensureSessionHooks();
+  if (defaultWorker === null) {
+    defaultWorker = new EphemeralAsrWorker(defaultWorkerOptions);
+    liveWorkers.add(defaultWorker);
+  }
+  return defaultWorker;
+}
+
+function getSessionStaging(): SessionAudioStaging {
+  ensureSessionHooks();
+  if (defaultStaging === null) {
+    defaultStaging = new SessionAudioStaging(defaultStagingOptions);
+    liveStagings.add(defaultStaging);
+  }
+  return defaultStaging;
+}
+
+export async function disposeAsrSession(): Promise<void> {
+  const worker = defaultWorker;
+  const staging = defaultStaging;
+  defaultWorker = null;
+  defaultStaging = null;
+
+  if (worker !== null || staging !== null) {
+    const task = (async () => {
+      try {
+        if (worker !== null) {
+          try {
+            await worker.dispose();
+          } finally {
+            if (worker.getState() === "stopped" && worker.getActivePid() === undefined) {
+              liveWorkers.delete(worker);
+            }
+          }
+        }
+        await waitForActiveFlight(500);
+      } finally {
+        if (staging !== null) {
+          try {
+            await staging.dispose();
+          } finally {
+            if (staging.getStageDir() === undefined) {
+              liveStagings.delete(staging);
+            }
+          }
+        }
+      }
+    })();
+    activeDisposals.add(task);
+    try {
+      await task;
+    } finally {
+      activeDisposals.delete(task);
+    }
+  }
+
+  if (activeDisposals.size > 0) {
+    await Promise.allSettled([...activeDisposals]);
+  }
+}
+
+export function disposeAsrSessionSync(): void {
+  defaultWorker = null;
+  defaultStaging = null;
+  for (const worker of [...liveWorkers]) {
+    worker.disposeSync();
+    liveWorkers.delete(worker);
+  }
+  for (const staging of [...liveStagings]) {
+    staging.disposeSync();
+    liveStagings.delete(staging);
+  }
+  cleanupAsrTempDirsSync();
+}
+
+export async function resetAsrSession(options?: AsrSessionTestOptions): Promise<void> {
+  await disposeAsrSession();
+  defaultWorkerOptions = options?.worker;
+  defaultStagingOptions = options?.staging;
+}
+
+export function getAsrSessionStatus(): AsrSessionStatus {
+  return {
+    activeTranscriptions,
+    workerState: defaultWorker?.getState() ?? "stopped",
+    workerPid: defaultWorker?.getActivePid(),
+    stagedKey: defaultStaging?.getActiveKey(),
+    stageDir: defaultStaging?.getStageDir(),
+  };
+}
 
 export function buildAsrRuntimeEnv(
   source: Record<string, string | undefined>,
@@ -196,6 +392,7 @@ export function buildAsrRuntimeEnv(
     "CUDA_PATH",
     "LD_LIBRARY_PATH",
     "HF_HUB_OFFLINE",
+    "HF_HUB_DISABLE_TELEMETRY",
     "TRANSFORMERS_OFFLINE",
   ]);
   const env: Record<string, string> = {
@@ -853,7 +1050,7 @@ export async function cleanupAsrTempDir(tempDir: string): Promise<void> {
     }
     throw error;
   }
-  await fs.promises.rm(target, { recursive: true, force: true });
+  await fs.promises.rm(target, { recursive: true, force: true, maxRetries: 3, retryDelay: 25 });
   createdAsrTempDirs.delete(target);
 }
 
@@ -967,6 +1164,22 @@ export async function migrateLegacyAsrState(
   return result.executionProfile;
 }
 
+function startModelLoadHeartbeat(onProgress?: AsrProgressObserver): () => void {
+  if (!onProgress) return () => {};
+  const startedAt = Date.now();
+  onProgress({ stage: "model_load", elapsedMs: 0 });
+  const timer = setInterval(() => {
+    onProgress({ stage: "model_load", elapsedMs: Date.now() - startedAt });
+  }, ASR_PROGRESS_INTERVAL_MS);
+  timer.unref();
+  let stopped = false;
+  return () => {
+    if (stopped) return;
+    stopped = true;
+    clearInterval(timer);
+  };
+}
+
 export async function transcribeVideoPart(
   request: AsrTranscriptionRequest,
   dependencies: AsrTranscriptionDependencies = {},
@@ -983,6 +1196,11 @@ export async function transcribeVideoPart(
     );
   }
   activeTranscriptions += 1;
+  let resolveActiveFlight!: () => void;
+  const currentFlight = new Promise<void>((resolve) => {
+    resolveActiveFlight = resolve;
+  });
+  activeFlightSettled = currentFlight;
 
   const getPlayback = dependencies.getPlayback ??
     (
@@ -1013,7 +1231,10 @@ export async function transcribeVideoPart(
       )
     );
   const migrateLegacyState = dependencies.migrateLegacyState ?? migrateInstalledState;
+
   let tempDir: string | undefined;
+  let stagedLease: StagedAudioLease | undefined;
+  let reservation: WorkerReservation | undefined;
   type Recognition = AsrTranscriptionResult & { asr: AsrProvenance };
   let result: Recognition;
   let measured: { identity: string; audioSeconds: number; elapsedMs: number } | undefined;
@@ -1021,13 +1242,29 @@ export async function transcribeVideoPart(
   try {
     assertDuration(request.durationSeconds);
     throwIfAborted(signal);
+    const worker = dependencies.worker ?? getSessionWorker();
+    const staging = dependencies.staging ?? getSessionStaging();
+    const initialScope = dependencies.scopeFingerprint === undefined
+      ? credentialManager.getCredentialScope()
+      : undefined;
+    const scopeFingerprint = dependencies.scopeFingerprint ?? formatScopeFingerprint(initialScope!);
+    const assertSameScope = () => {
+      if (
+        initialScope !== undefined &&
+        credentialManager.getCredentialScope() !== initialScope
+      ) {
+        throw createAbortError();
+      }
+    };
     const readProvider = () => readAsrProvider(dependencies.getPaths?.(), dependencies.getState);
     const provider = dependencies.provider ?? readProvider();
     if (provider.kind === "retired_funasr") {
+      await worker.invalidate("provider_changed");
       throw new AsrError("ASR_NOT_READY", RETIRED_FUNASR_GUIDANCE_EN, false, "retired_funasr");
     }
     const { range } = request;
     if (range && provider.kind !== "faster-whisper") {
+      await worker.invalidate("provider_changed");
       throw new AsrError("ASR_RANGE_UNSUPPORTED", "This provider cannot limit recognition to a range.");
     }
     const window = range && recognitionWindow(range, request.durationSeconds);
@@ -1043,25 +1280,71 @@ export async function transcribeVideoPart(
         throw new AsrError("ASR_BUDGET_EXCEEDED", "Automatic recognition exceeds the local budget.");
       }
     };
-    let migrated: string | undefined;
-    let verifyExternal: (() => Promise<boolean>) | undefined;
-    let recognize: (file: string) => Promise<Recognition>;
+    const stagingKey: StagedAudioKey = {
+      scopeFingerprint,
+      bvid: request.bvid,
+      cid: request.cid,
+    };
+
     if (provider.kind === "service") {
+      await worker.invalidate("provider_changed");
       const key = serviceKey(provider);
-      recognize = async (file) => {
-        if (serviceKey(provider) !== key) throw new AsrError("ASR_NOT_READY", "Service credential changed.");
-        onProgress?.({ stage: "transcribing", segmentCount: 0, endSeconds: 0, durationSeconds: request.durationSeconds });
-        return transcribeService(provider, file, request.durationSeconds, { signal, timeoutMs });
-      };
+      checkPermission();
+      const playback = await getPlayback(request.bvid, request.cid, signal);
+      throwIfAborted(signal);
+      assertSameScope();
+      if (playback.durationSeconds !== undefined) {
+        assertDuration(playback.durationSeconds);
+        checkPermission(Math.max(request.durationSeconds, playback.durationSeconds));
+      }
+      if (playback.candidates.length === 0) {
+        return null;
+      }
+      await staging.clear();
+      tempDir = await createTempDir(ASR_TEMP_PREFIX);
+      throwIfAborted(signal);
+      const audioPath = path.join(tempDir, "audio.m4a");
+      checkPermission();
+      onProgress?.({ stage: "download", receivedBytes: 0 });
+      await downloadAudio(playback.candidates, audioPath, signal);
+      throwIfAborted(signal);
+      assertSameScope();
+      const current = providerIdentity(readProvider());
+      if (current !== identity) {
+        throw new AsrError("ASR_NOT_READY", "Local ASR selection changed during download. Retry with the current provider.");
+      }
+      checkPermission();
+      if (serviceKey(provider) !== key) {
+        throw new AsrError("ASR_NOT_READY", "Service credential changed.");
+      }
+      onProgress?.({ stage: "transcribing", segmentCount: 0, endSeconds: 0, durationSeconds: request.durationSeconds });
+      const started = performance.now();
+      try {
+        result = await transcribeService(provider, audioPath, request.durationSeconds, { signal, timeoutMs });
+      } catch (error) {
+        if (automatic && error instanceof AsrError && error.code === "ASR_TRANSCRIPTION_TIMEOUT") {
+          throw new AsrError("ASR_BUDGET_EXCEEDED", "Automatic recognition reached its time limit.");
+        }
+        throw error;
+      }
+      if (result.segments.length || result.text) {
+        measured = {
+          identity,
+          elapsedMs: performance.now() - started,
+          audioSeconds: result.processedSeconds ?? Math.min(workSeconds, playback.durationSeconds ?? workSeconds),
+        };
+      }
     } else {
       const { paths, state } = provider;
       const model = state.importedModel ?? state.modelKey;
       if (state.kind !== "ready" || !model) {
+        await worker.invalidate("provider_changed");
         throw new AsrError(
           "ASR_NOT_READY",
           "Local ASR is not ready. Run `npx -y @xzxzzx/bilibili-mcp@latest setup`, then inspect `doctor --json`.",
         );
       }
+      let migrated: string | undefined;
       let executionProfile = state.executionProfile !== undefined &&
         state.deviceReadiness === "ready" &&
         state.migrationStatus === "completed"
@@ -1083,89 +1366,342 @@ export async function transcribeVideoPart(
         dependencies.onMigrated?.(migrated);
       }
       if (executionProfile === undefined) {
+        await worker.invalidate("provider_changed");
         throw new AsrError(
           "ASR_NOT_READY",
           "Local ASR has no verified execution profile. Run setup, then inspect doctor --json.",
         );
       }
 
-      if (provider.ownership) {
-        verifyExternal = async () => verifyImportedModel(paths.model, provider.fingerprints);
-      }
-      const asr: AsrProvenance = {
-        provider: provider.kind,
-        model,
-        device: executionProfile.device,
-        timing: "speech_segment",
-        ...(provider.ownership && { ownership: provider.ownership }),
+      const verifyExternal = provider.ownership
+        ? async () => verifyImportedModel(paths.model, provider.fingerprints)
+        : undefined;
+      const checkAssets = async () => {
+        if (verifyExternal && !await verifyExternal().catch(() => false)) {
+          throwIfAborted(signal);
+          await worker.invalidate("provider_changed");
+          throw new AsrError("ASR_NOT_READY", "External ASR files changed. Recheck with setup --asr.");
+        }
       };
-      const profile = executionProfile;
-      recognize = async (file) => {
-        const track = await (dependencies.runRuntime
-          ? dependencies.runRuntime(venvPythonExe(paths.venv), paths.model, file, profile, signal, range)
-          : runManagedAsrRuntime(venvPythonExe(paths.venv), paths.model, file, {
-              executionProfile: profile, signal, timeoutMs, maxAudioSeconds,
-              durationSeconds: request.durationSeconds, range, onProgress,
-            }));
-        if (range) asr.coverage = range;
-        if (range || track.processedSeconds !== undefined) asr.processed_seconds = track.processedSeconds ?? workSeconds;
-        return { ...track, asr };
-      };
-    }
-    const checkAssets = async () => {
-      if (verifyExternal && !await verifyExternal().catch(() => false)) {
-        throwIfAborted(signal);
-        throw new AsrError("ASR_NOT_READY", "External ASR files changed. Recheck with setup --asr.");
-      }
-    };
-    await checkAssets();
-    checkPermission();
-    const playback = await getPlayback(request.bvid, request.cid, signal);
-    throwIfAborted(signal);
-    if (playback.durationSeconds !== undefined) {
-      assertDuration(playback.durationSeconds);
-      if (!range) checkPermission(Math.max(request.durationSeconds, playback.durationSeconds));
-    }
-    if (playback.candidates.length === 0) {
-      return null;
-    }
 
-    tempDir = await createTempDir(ASR_TEMP_PREFIX);
-    throwIfAborted(signal);
-    const audioPath = path.join(tempDir, "audio.m4a");
-    checkPermission();
-    onProgress?.({ stage: "download", receivedBytes: 0 });
-    await downloadAudio(playback.candidates, audioPath, signal);
-    throwIfAborted(signal);
-    await checkAssets();
-    throwIfAborted(signal);
-    const current = providerIdentity(readProvider());
-    if (current !== identity && current !== migrated) {
-      throw new AsrError("ASR_NOT_READY", "Local ASR selection changed during download. Retry with the current provider.");
-    }
-    checkPermission();
-    const started = performance.now();
-    try {
-      result = await recognize(audioPath);
-    } catch (error) {
-      if (automatic && error instanceof AsrError && error.code === "ASR_TRANSCRIPTION_TIMEOUT") {
-        throw new AsrError("ASR_BUDGET_EXCEEDED", "Automatic recognition reached its time limit.");
+      await checkAssets();
+      checkPermission();
+
+      if (dependencies.runRuntime) {
+        const playback = await getPlayback(request.bvid, request.cid, signal);
+        throwIfAborted(signal);
+        assertSameScope();
+        if (playback.durationSeconds !== undefined) {
+          assertDuration(playback.durationSeconds);
+          if (!range) checkPermission(Math.max(request.durationSeconds, playback.durationSeconds));
+        }
+        if (playback.candidates.length === 0) {
+          return null;
+        }
+        tempDir = await createTempDir(ASR_TEMP_PREFIX);
+        throwIfAborted(signal);
+        const audioPath = path.join(tempDir, "audio.m4a");
+        checkPermission();
+        onProgress?.({ stage: "download", receivedBytes: 0 });
+        await downloadAudio(playback.candidates, audioPath, signal);
+        throwIfAborted(signal);
+        assertSameScope();
+        await checkAssets();
+        throwIfAborted(signal);
+        const current = providerIdentity(readProvider());
+        if (current !== identity && current !== migrated) {
+          throw new AsrError("ASR_NOT_READY", "Local ASR selection changed during download. Retry with the current provider.");
+        }
+        checkPermission();
+        const started = performance.now();
+        let track: AsrTranscriptionResult;
+        try {
+          track = await dependencies.runRuntime(
+            venvPythonExe(paths.venv),
+            paths.model,
+            audioPath,
+            executionProfile,
+            signal,
+            range,
+          );
+        } catch (error) {
+          if (automatic && error instanceof AsrError && error.code === "ASR_TRANSCRIPTION_TIMEOUT") {
+            throw new AsrError("ASR_BUDGET_EXCEEDED", "Automatic recognition reached its time limit.");
+          }
+          throw error;
+        }
+        const asr: AsrProvenance = {
+          provider: provider.kind,
+          model,
+          device: executionProfile.device,
+          timing: "speech_segment",
+          ...(provider.ownership && { ownership: provider.ownership }),
+          ...(range && { coverage: range }),
+          ...((range || track.processedSeconds !== undefined) && {
+            processed_seconds: track.processedSeconds ?? workSeconds,
+          }),
+        };
+        result = { ...track, asr };
+        if (result.segments.length || result.text) {
+          measured = {
+            identity: migrated ?? identity,
+            elapsedMs: performance.now() - started,
+            audioSeconds: result.processedSeconds ?? Math.min(workSeconds, playback.durationSeconds ?? workSeconds),
+          };
+        }
+      } else {
+        const effectiveIdentity = migrated ?? identity;
+        const workerSpec: WorkerEngineSpec = {
+          engine: "faster-whisper",
+          providerIdentity: effectiveIdentity,
+          scopeFingerprint,
+          pythonExecutable: venvPythonExe(paths.venv),
+          modelPath: paths.model,
+          device: executionProfile.device,
+          computeType: executionProfile.computeType,
+        };
+
+        let audioPath: string;
+        let usedStagedAudio = false;
+        let playbackDurationSeconds: number | undefined;
+
+        stagedLease = await staging.acquireLease(stagingKey);
+        throwIfAborted(signal);
+        assertSameScope();
+
+        if (stagedLease !== undefined) {
+          usedStagedAudio = true;
+          audioPath = stagedLease.audioPath;
+          let reserveSettled = false;
+          const reservePromise = worker.reserve(workerSpec, signal);
+          void reservePromise.then(
+            () => { reserveSettled = true; },
+            () => { reserveSettled = true; },
+          );
+          await Promise.resolve();
+          let stopModelLoad: (() => void) | undefined;
+          if (!reserveSettled && !signal?.aborted) {
+            stopModelLoad = startModelLoadHeartbeat(onProgress);
+          }
+          try {
+            reservation = await reservePromise;
+          } finally {
+            stopModelLoad?.();
+          }
+        } else {
+          const playback = await getPlayback(request.bvid, request.cid, signal);
+          throwIfAborted(signal);
+          assertSameScope();
+          playbackDurationSeconds = playback.durationSeconds;
+          if (playback.durationSeconds !== undefined) {
+            assertDuration(playback.durationSeconds);
+            if (!range) checkPermission(Math.max(request.durationSeconds, playback.durationSeconds));
+          }
+          if (playback.candidates.length === 0) {
+            return null;
+          }
+          await staging.evictIfDifferentPart(stagingKey);
+          throwIfAborted(signal);
+          assertSameScope();
+          tempDir = await createTempDir(ASR_TEMP_PREFIX);
+          throwIfAborted(signal);
+          assertSameScope();
+          audioPath = path.join(tempDir, "audio.m4a");
+          checkPermission();
+
+          const overlapController = new AbortController();
+          const unlinkOverlap = linkAbortSignal(signal, overlapController);
+          const unsubscribeScope = dependencies.scopeFingerprint === undefined
+            ? credentialManager.onScopeChange(() => {
+                overlapController.abort(createAbortError());
+              })
+            : undefined;
+          let stopModelLoad: (() => void) | undefined;
+          let firstOverlapError: unknown;
+          let hasFirstOverlapError = false;
+          const recordOverlapFailure = (error: unknown) => {
+            if (!hasFirstOverlapError) {
+              hasFirstOverlapError = true;
+              firstOverlapError = error;
+            }
+            overlapController.abort();
+          };
+
+          try {
+            assertSameScope();
+            onProgress?.({ stage: "download", receivedBytes: 0 });
+            let reserveDone = false;
+            const downloadTask = (async () => {
+              try {
+                await downloadAudio(playback.candidates, audioPath, overlapController.signal);
+              } catch (error) {
+                recordOverlapFailure(error);
+                throw error;
+              }
+            })();
+            const reserveTask = (async () => {
+              try {
+                const res = await worker.reserve(workerSpec, overlapController.signal);
+                reserveDone = true;
+                return res;
+              } catch (error) {
+                recordOverlapFailure(error);
+                throw error;
+              }
+            })();
+            downloadTask.catch(() => {});
+            reserveTask.catch(() => {});
+
+            void downloadTask.then(() => {
+              if (!reserveDone && !overlapController.signal.aborted) {
+                stopModelLoad = startModelLoadHeartbeat(onProgress);
+              }
+            }, () => {});
+            void reserveTask.then(
+              () => { stopModelLoad?.(); },
+              () => { stopModelLoad?.(); },
+            );
+
+            const [downloadOutcome, reserveOutcome] = await Promise.allSettled([
+              downloadTask,
+              reserveTask,
+            ]);
+            stopModelLoad?.();
+            if (reserveOutcome.status === "fulfilled") {
+              reservation = reserveOutcome.value;
+            }
+            throwIfAborted(signal);
+            assertSameScope();
+            if (downloadOutcome.status === "rejected" || reserveOutcome.status === "rejected") {
+              if (hasFirstOverlapError) {
+                throw firstOverlapError;
+              }
+              if (downloadOutcome.status === "rejected") {
+                throw downloadOutcome.reason;
+              }
+              throw reserveOutcome.status === "rejected"
+                ? reserveOutcome.reason
+                : new AsrError("ASR_TRANSCRIPTION_FAILED", "ASR preparation failed.", true);
+            }
+          } finally {
+            stopModelLoad?.();
+            unlinkOverlap();
+            unsubscribeScope?.();
+            overlapController.abort();
+          }
+        }
+
+        throwIfAborted(signal);
+        assertSameScope();
+        await checkAssets();
+        throwIfAborted(signal);
+        assertSameScope();
+        const current = providerIdentity(readProvider());
+        if (current !== identity && current !== migrated) {
+          await worker.invalidate("provider_changed");
+          throw new AsrError(
+            "ASR_NOT_READY",
+            "Local ASR selection changed during download. Retry with the current provider.",
+          );
+        }
+        checkPermission();
+        if (reservation === undefined) {
+          throw new AsrError("ASR_NOT_READY", "Managed ASR worker reservation is unavailable.", true);
+        }
+
+        const started = performance.now();
+        let workerOutput: WorkerTranscribeOutput;
+        try {
+          workerOutput = await reservation.transcribe({
+            audioPath,
+            durationSeconds: request.durationSeconds,
+            range,
+            maxAudioSeconds,
+            timeoutMs: timeoutMs ?? ASR_TRANSCRIPTION_TIMEOUT_MS,
+            signal,
+            onProgress,
+          });
+        } catch (error) {
+          assertSameScope();
+          if (automatic && error instanceof AsrError && error.code === "ASR_TRANSCRIPTION_TIMEOUT") {
+            throw new AsrError("ASR_BUDGET_EXCEEDED", "Automatic recognition reached its time limit.");
+          }
+          throw error;
+        }
+
+        throwIfAborted(signal);
+        assertSameScope();
+
+        const asr: AsrProvenance = {
+          provider: provider.kind,
+          model,
+          device: executionProfile.device,
+          timing: "speech_segment",
+          model_reused: workerOutput.diagnostics.modelReused,
+          ...(provider.ownership && { ownership: provider.ownership }),
+          ...(range && { coverage: range }),
+          processed_seconds: workerOutput.processedSeconds,
+        };
+        result = {
+          segments: workerOutput.segments,
+          ...(workerOutput.language !== undefined && { language: workerOutput.language }),
+          processedSeconds: workerOutput.processedSeconds,
+          ...(workerOutput.activeSpeechSeconds !== undefined && {
+            activeSpeechSeconds: workerOutput.activeSpeechSeconds,
+          }),
+          ...(workerOutput.limitations !== undefined && { limitations: workerOutput.limitations }),
+          asr,
+        };
+
+        if (range !== undefined) {
+          if (!usedStagedAudio) {
+            assertSameScope();
+            const promoted = await staging.promoteFromTemp(audioPath, stagingKey);
+            if (
+              promoted &&
+              dependencies.scopeFingerprint === undefined &&
+              credentialManager.getCredentialScope() !== initialScope
+            ) {
+              await staging.clearForWholePart(stagingKey);
+              throw createAbortError();
+            }
+          }
+        } else {
+          await staging.clearForWholePart(stagingKey);
+        }
+
+        if (result.segments.length || result.text) {
+          measured = {
+            identity: effectiveIdentity,
+            elapsedMs: performance.now() - started,
+            audioSeconds: result.processedSeconds ?? Math.min(workSeconds, playbackDurationSeconds ?? workSeconds),
+          };
+        }
       }
-      throw error;
-    }
-    if (result.segments.length || result.text) {
-      measured = {
-        identity: migrated ?? identity, elapsedMs: performance.now() - started,
-        audioSeconds: result.processedSeconds ?? Math.min(workSeconds, playback.durationSeconds ?? workSeconds),
-      };
     }
   } finally {
     try {
-      if (tempDir !== undefined) {
-        await removeTempDir(tempDir);
+      try {
+        if (reservation !== undefined) {
+          await reservation.release();
+        }
+      } finally {
+        if (stagedLease !== undefined) {
+          await stagedLease.release();
+        }
       }
     } finally {
-      activeTranscriptions -= 1;
+      try {
+        if (tempDir !== undefined) {
+          await removeTempDir(tempDir);
+        }
+      } finally {
+        activeTranscriptions -= 1;
+        if (activeFlightSettled === currentFlight) {
+          activeFlightSettled = null;
+        }
+        resolveActiveFlight();
+      }
     }
   }
   throwIfAborted(signal);

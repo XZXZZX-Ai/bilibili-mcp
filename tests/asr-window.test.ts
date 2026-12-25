@@ -337,7 +337,7 @@ it.skipIf(available.status !== 0)("handles negative priming PTS and small positi
   expect(negative.processedSeconds).toBe(10);
 
   const smallPositive = await runFixture(
-    { totalSeconds: 10, frameSeconds: 1, initialPtsSamples: 320 },
+    { totalSeconds: 10, frameSeconds: 1, initialPtsSamples: 320, jitterSamples: [600] },
     { durationSeconds: 10 },
   );
   expect(smallPositive.processedSeconds).toBe(10 - 320 / WHISPER_SAMPLE_RATE);

@@ -4,13 +4,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   ASR_TEMP_PREFIX,
   buildAsrRuntimeEnv,
   cleanupAsrTempDir,
   createAsrTempDir,
+  disposeAsrSession,
   downloadPlaybackAudio,
   MAX_ASR_AUDIO_BYTES,
   MAX_ASR_STDOUT_BYTES,
@@ -22,6 +23,7 @@ import {
 import { AsrReadinessError } from "../src/asr/installer.js";
 import type { PlaybackAudioCandidate } from "../src/bilibili/playback.js";
 import { FakeIpDnsError } from "../src/security/pinned-https.js";
+import { credentialManager } from "../src/utils/credentials.js";
 import { AsrError } from "../src/utils/errors.js";
 
 const CPU_PROFILE = { device: "cpu", computeType: "int8" } as const;
@@ -63,7 +65,14 @@ function fakeNdjson(samples?: number) {
   ].join("\n");
 }
 
+beforeEach(() => {
+  vi.spyOn(credentialManager, "loadFromEnv").mockReturnValue(null);
+  vi.spyOn(credentialManager, "loadFromFile").mockReturnValue(null);
+});
+
 afterEach(async () => {
+  await disposeAsrSession();
+  vi.restoreAllMocks();
   for (const dir of tempDirs.splice(0)) {
     try {
       await cleanupAsrTempDir(dir);
@@ -876,6 +885,7 @@ describe("ASR orchestration", () => {
         downloadAudio: vi.fn(async () => {
           throw new AsrError("ASR_AUDIO_UNAVAILABLE", "download failed", true);
         }),
+        runRuntime: vi.fn(),
       },
     )).rejects.toMatchObject({ code: "ASR_AUDIO_UNAVAILABLE" });
     expect(removeTempDir).toHaveBeenCalledOnce();
@@ -994,6 +1004,7 @@ describe("ASR orchestration", () => {
           path.join(os.tmpdir(), `${ASR_TEMP_PREFIX}cancel`),
         removeTempDir,
         downloadAudio,
+        runRuntime: vi.fn(),
       },
       controller.signal,
     );

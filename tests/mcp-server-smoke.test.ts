@@ -469,6 +469,72 @@ describe("MCP stdio entrypoint", () => {
     },
   );
 
+  it.each(["dist/index.js", "dist/cli.js"] as const)(
+    "%s exits cleanly with code 0 on stdin EOF while keeping stdout JSON-RPC pure",
+    async (entryPoint) => {
+      const child = spawn(process.execPath, [entryPoint], {
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      const stdoutChunks: Buffer[] = [];
+      const stderrChunks: Buffer[] = [];
+      let pending = "";
+      let gotInit = false;
+
+      child.stderr.on("data", (chunk) => stderrChunks.push(Buffer.from(chunk)));
+      child.stdout.on("data", (chunk) => {
+        stdoutChunks.push(Buffer.from(chunk));
+        pending += chunk.toString("utf8");
+        while (pending.includes("\n")) {
+          const idx = pending.indexOf("\n");
+          const line = pending.slice(0, idx).replace(/\r$/, "");
+          pending = pending.slice(idx + 1);
+          if (!line) continue;
+          const parsed = JSON.parse(line) as { id?: number };
+          if (parsed.id === 1 && !gotInit) {
+            gotInit = true;
+            child.stdin.end();
+          }
+        }
+      });
+
+      child.stdin.write(
+        `${JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-06-18",
+            capabilities: {},
+            clientInfo: { name: "eof-shutdown-smoke", version: "1.0.0" },
+          },
+        })}\n`,
+      );
+
+      const exitCode = await new Promise<number | null>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          child.kill("SIGKILL");
+          reject(new Error(`${entryPoint} did not exit on stdin EOF`));
+        }, 5_000);
+        child.once("close", (code) => {
+          clearTimeout(timer);
+          resolve(code);
+        });
+      });
+
+      expect(gotInit).toBe(true);
+      expect(exitCode).toBe(0);
+      const stdout = Buffer.concat(stdoutChunks).toString("utf8").trim();
+      const lines = stdout.split(/\r?\n/).filter(Boolean);
+      expect(lines.length).toBeGreaterThanOrEqual(1);
+      for (const line of lines) {
+        expect(JSON.parse(line)).toMatchObject({ jsonrpc: "2.0" });
+      }
+      expect(Buffer.concat(stderrChunks).toString("utf8")).toContain(
+        "Bilibili MCP server running on stdio",
+      );
+    },
+  );
+
   it("server metadata version matches package.json version", () => {
     const pkg = JSON.parse(
       fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"),

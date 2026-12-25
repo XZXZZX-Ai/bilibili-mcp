@@ -4,7 +4,6 @@
 import { Command } from "commander";
 import os from "os";
 import { fileURLToPath } from "url";
-import { server } from "./server.js";
 import { credentialManager, type BilibiliCredentials } from "./utils/credentials.js";
 import { readHiddenCredentialPaste } from "./utils/credential-input.js";
 import {
@@ -24,7 +23,7 @@ import { BilibiliAPIError } from "./utils/errors.js";
 import { throwIfAborted, createAbortError } from "./security/operation-context.js";
 import { redactSecrets } from "./utils/logger.js";
 import { buildPackageUpdateInfo } from "./utils/update-check.js";
-import { BoundedStdioServerTransport } from "./server/bounded-stdio-transport.js";
+import { startMcpStdioServer } from "./server/stdio-server.js";
 
 import {
   readAsrState,
@@ -251,9 +250,7 @@ export function parseDeviceChoice(input: string): AsrDevicePreference | null {
 
 // Start MCP server
 async function startServer() {
-  const transport = new BoundedStdioServerTransport();
-  await server.connect(transport);
-  console.error("Bilibili MCP server running on stdio");
+  await startMcpStdioServer();
 }
 
 export async function configureCredentials(

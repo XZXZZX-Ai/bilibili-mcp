@@ -30,6 +30,7 @@ export type AsrProvenance = {
   provider: "faster-whisper";
   coverage?: RecognitionRange;
   processed_seconds?: number;
+  model_reused?: boolean;
   ownership?: "imported";
   model: string;
   device: AsrExecutionProfile["device"];

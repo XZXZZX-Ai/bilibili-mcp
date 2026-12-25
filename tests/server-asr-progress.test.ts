@@ -1,5 +1,5 @@
 import type { ProgressNotification } from "@modelcontextprotocol/sdk/types.js";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 vi.mock("../src/security/pinned-https.js", async original => ({
   ...await original<typeof import("../src/security/pinned-https.js")>(),
@@ -23,6 +23,7 @@ vi.mock("../src/bilibili/client.js", () => ({
 
 import { sessionTranscriptCache } from "../src/bilibili/session-transcript-cache.js";
 import { pinnedB23Fetch } from "../src/security/pinned-https.js";
+import { credentialManager } from "../src/utils/credentials.js";
 import { getMcpHandler } from "./helpers/mcp.js";
 
 type Request = {
@@ -46,6 +47,11 @@ function call(sendNotification: (notification: ProgressNotification) => Promise<
     },
   }, { signal, sendNotification });
 }
+
+beforeEach(() => {
+  vi.spyOn(credentialManager, "loadFromEnv").mockReturnValue(null);
+  vi.spyOn(credentialManager, "loadFromFile").mockReturnValue(null);
+});
 
 afterEach(() => {
   sessionTranscriptCache.clear();

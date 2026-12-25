@@ -60,6 +60,18 @@ function trackKey(key: string, range?: RecognitionRange) {
   return range ? JSON.stringify([key, range.start_seconds, range.end_seconds]) : key;
 }
 
+function stripEphemeralAsrFields(track: TranscriptTrack): TranscriptTrack {
+  if (
+    track.dataSource !== "asr" ||
+    track.asr?.provider !== "faster-whisper" ||
+    track.asr.model_reused === undefined
+  ) {
+    return track;
+  }
+  const { model_reused: _omitted, ...cachedAsr } = track.asr;
+  return { ...track, asr: cachedAsr };
+}
+
 export class SessionTranscriptCache {
   private entries = new Map<string, Entry>();
   private flights = new Map<string, Flight>();
@@ -120,8 +132,12 @@ export class SessionTranscriptCache {
     key: string,
     entry: Omit<Entry, "bytes" | "expiresAt">,
   ): void {
-    const bytes = Buffer.byteLength(JSON.stringify([key, entry]));
-    if (bytes > MAX_BYTES || (entry.track.segments.length === 0 && !entry.track.text)) return;
+    const sanitizedEntry: Omit<Entry, "bytes" | "expiresAt"> = {
+      ...entry,
+      track: stripEphemeralAsrFields(entry.track),
+    };
+    const bytes = Buffer.byteLength(JSON.stringify([key, sanitizedEntry]));
+    if (bytes > MAX_BYTES || (sanitizedEntry.track.segments.length === 0 && !sanitizedEntry.track.text)) return;
     this.pruneExpired();
     const previous = this.entries.get(key);
     if (previous) this.delete(key, previous);
@@ -129,7 +145,7 @@ export class SessionTranscriptCache {
       if (this.entries.size < MAX_ENTRIES && this.bytes + bytes <= MAX_BYTES) break;
       this.delete(oldestKey, oldest);
     }
-    this.entries.set(key, { ...entry, bytes, expiresAt: this.now() + TTL_MS });
+    this.entries.set(key, { ...sanitizedEntry, bytes, expiresAt: this.now() + TTL_MS });
     this.bytes += bytes;
   }
 

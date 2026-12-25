@@ -63,6 +63,7 @@ export class CredentialManager {
   private active: CachedCredentials | null = null;
   private scopedCredentials: BilibiliCredentials | null = null;
   private scope: CredentialScope = { fingerprint: "anon", revision: 0 };
+  private readonly scopeListeners = new Set<(scope: CredentialScope) => void>();
   private pinnedCredentials: BilibiliCredentials | null = null;
   private fileCache: { signature: ConfigFileSignature; credentials: BilibiliCredentials | null } | null = null;
 
@@ -73,6 +74,13 @@ export class CredentialManager {
       CredentialManager.instance = new CredentialManager();
     }
     return CredentialManager.instance;
+  }
+
+  onScopeChange(cb: (scope: CredentialScope) => void): () => void {
+    this.scopeListeners.add(cb);
+    return () => {
+      this.scopeListeners.delete(cb);
+    };
   }
 
   loadFromEnv(): BilibiliCredentials | null {
@@ -184,7 +192,15 @@ export class CredentialManager {
         .digest("hex")
         .slice(0, 32)
       : "anon";
-    this.scope = { fingerprint, revision: this.scope.revision + 1 };
+    const nextScope: CredentialScope = { fingerprint, revision: this.scope.revision + 1 };
+    this.scope = nextScope;
+    for (const listener of [...this.scopeListeners]) {
+      try {
+        listener(nextScope);
+      } catch (error) {
+        void error;
+      }
+    }
   }
 
   getCredentialScope(): CredentialScope {
