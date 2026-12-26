@@ -20,6 +20,16 @@ Use `ask-dev` as the single entry router for nontrivial work; complete trivial, 
   - Project-local runtime driver: `verify` (authoritative guide in [docs/agents/verify.md](docs/agents/verify.md), Antigravity skill in `.agents/skills/verify/SKILL.md`)
 - **Explicitly excluded**: third-party `swarm` (never shadow Antigravity built-in `/swarm`), `implement-spec` (superseded by Chief Coordinator / `/swarm`), legacy `ask-matt`, `setup-matt-pocock-skills`, `bilibili-mcp-memory`, `paseo*`, `triage`, individual `principle-*` hooks, formal TLA+ (`statechart`), project-level `.agents/hooks.json`, and frontend/desktop UI skills.
 
+## Portable / Cloud Codex Execution (No Local `.agents/` Skills)
+
+When running self-contained tickets in GitHub-backed Cloud Codex (or any environment without local `.agents/` skill mounts; see [ADR 0011](docs/adr/0011-antigravity-gemini-chief-coordinator-workflow.md) 2026-12-26 Addendum):
+
+- **Branch & Dependencies**: Target active feature branch `feat/v2-polish` with **one ticket per PR into `feat/v2-polish`** (GitHub default `master` is `v1.14.8` and omits `undici` and `fast-check`; ensure `npm ci` runs on `feat/v2-polish` before offline turns).
+- **Authoritative Guidance**: Ignore unmounted `.agents/` paths and follow Git-tracked plain Markdown directly: [CODING_STANDARDS.md](CODING_STANDARDS.md), [CONTEXT.md](CONTEXT.md), [PROJECT_STATUS.md](PROJECT_STATUS.md), [docs/adr/](docs/adr/), [docs/specs/](docs/specs/), [docs/agents/issue-tracker.md](docs/agents/issue-tracker.md), and [docs/agents/verify.md](docs/agents/verify.md).
+- **Fresh-Context Review Gate**: Before finalizing a PR, launch fresh-context review subagents (or an independent PR review pass if subagents are unavailable) covering: (1) **Standards** ([CODING_STANDARDS.md](CODING_STANDARDS.md)), (2) **Spec** (active `spec.md` + ticket acceptance criteria), and (3) for installer, worker, or network changes, **Security, Concurrency & Windows Static Boundaries** (`Scripts\python.exe`, `python -I -X utf8`, portable CPython fallback, `taskkill /T /F`, Windows file-lock retries, SHA-256 checks, atomic publication, and zero leaked processes/temp files).
+- **Offline Gate & Windows Handoff**: Run `npm run verify:local` and `npm run test:fake-ip` completely offline (zero host Cookies, zero live Bilibili traffic). Because Linux containers skip `win32`-guarded tests, call out any Windows-impacted files/paths in the PR summary for the owner's local Windows verification pass before merge.
+- **Preserved Redlines**: All five pause redlines still apply. External ASR candidate downloads for Ticket 05 (~1.1–2.0 GB) proceed only when explicitly authorized in the task prompt, must delete all temporary downloaded archives, synthetic audio, and experimental venvs before commit, and must never commit large binaries or temp files.
+
 ## Product Boundaries
 
 - Maintain TypeScript ECMAScript modules (ESM) with Node16 resolution, the reusable Model Context Protocol (MCP) server and stdio entry point, and package entry points under generated `dist/`.
