@@ -1,6 +1,6 @@
 # Project Status & Cross-Agent Handoff
 
-Last updated: 2026-12-25
+Last updated: 2026-12-26
 Active branch: `feat/v2-polish` (branched from `master` at `7f921df` / `v1.14.7`, now synchronized with `master` at `e97fbcd` / `v1.14.8`)
 Active tracker: `docs/specs/` (local Markdown per [docs/agents/issue-tracker.md](docs/agents/issue-tracker.md))
 
@@ -34,7 +34,7 @@ Active tracker: `docs/specs/` (local Markdown per [docs/agents/issue-tracker.md]
   - SenseVoice installation, partial audio transfer, audio sampling and mixing repaired gaps into subtitles are deferred. See the measured limitations below. No real Bilibili acceptance or release yet.
 - [ ] **Wave 3 v2 · ASR Pipeline Refinement & Pure-CPU Chinese Qualification** *(Tickets 01–04 completed, offline-verified, and pushed on `feat/v2-polish` on 2026-12-25; [ADR 0010](docs/adr/0010-ephemeral-asr-worker-and-cpu-chinese-pipeline.md), [Wave 3 v2 spec & tickets](docs/specs/wave-3-asr-pipeline-v2/spec.md)).*
   - **Engine-independent slices 01–04 (`done`)**: retired private `Fun-ASR-Nano` adapter and `local-first` preset, repaired loopback service/subtitle track-cap/schema headroom defects (`eaccd6e`, plus Vitest `tests/` scoping `0436b77`); upgraded `faster-whisper` to container keyframe seeking (`backward=True`) + ~50 ms PTS jitter / flush-frame handling + unified Silero VAD + general CTranslate2 import with fast `stat` fingerprints + 1s cache rounding slack (`a8ac6f7`); added parent-bound 120s idle-TTL stdio NDJSON `Ephemeral ASR Worker`, download-load overlap, and single-slot range-only `Session Audio Staging` (`<= 128 MiB`, 5m TTL, `0700` private dir, credential-isolated, `14991a8`); and added bounded sanitized `Metadata Contextual Biasing` (`<= 100` chars + `fast-check` properties + cache partitioning), stable device-tier caps (`120s` CPU / `600s` CUDA & loopback) with Chapter-guided `ASR_BUDGET_EXCEEDED`, and post-download VAD `Active Speech Budget` + immutable structural `limitations` (`9c9c66f`).
-  - **Deferred pure-CPU Chinese qualification (Ticket 05, gating Tickets 06 & 07)**: isolated `sherpa-onnx` benchmark across Apache-2.0 INT8 candidates (`FireRedASR2-CTC`, `Cohere Transcribe 2.0 Nano`, `X-ASR Zipformer`, `Qwen3-ASR-0.6B`) remains **explicitly paused pending owner download authorization**.
+  - **[Ticket 05 · Defer](docs/specs/wave-3-asr-pipeline-v2/05-qualification.md)** (2026-12-26). None of the four INT8 candidates qualified. Keep the current runtime and budgets. Tickets 06 and 07 remain blocked.
 - [ ] **Wave 4 · MCP SDK v2 & Dual-Mode CLI/Skill**
   - 4A: migrate to `@modelcontextprotocol/server@2.5+` dual-era stdio before v1.x maintenance ends (~late Jan 2027).
   - 4B: evaluate optional read-only CLI content commands, provenance-rich Local Source Export (Markdown/JSON), thin companion Skill, and optional compact danmaku / Watch Later.
@@ -86,7 +86,7 @@ Delivered via pure Antigravity + Gemini `/swarm` Chief Coordinator workflow ([AD
 
 ## Next Action
 
-Wave 3 v2 engine-independent **Tickets 01–04** are complete, offline-verified, and pushed to `origin/feat/v2-polish` (`eaccd6e`..`9c9c66f`). Pure-CPU `sherpa-onnx` candidate downloads and benchmarks (**Ticket 05**, ~1.1–2.0 GB into a disposable directory) remain **explicitly deferred pending owner download authorization**, which also gates **Ticket 06** (`sherpa-onnx` runtime integration) and **Ticket 07** (integrated Wave 3 v2 verification & bilingual docs sync). Collect the three V2 manual live-Bilibili checklist items below before any V2 merge or release. Wave 4 has not started.
+Reopen [Ticket 05](docs/specs/wave-3-asr-pipeline-v2/05-qualification.md) before integrating a Chinese CPU default. Repeat the comparison with the specified Edge TTS samples, confirmed weight terms and compatible releases. The authorized Linux run used supplemental local synthesis after a proxy denial. Any future winner needs a Windows x64 spot-check before increasing caps. The three manual live checks below remain open.
 
 ## Mainline synchronization · 2026-12-21
 
