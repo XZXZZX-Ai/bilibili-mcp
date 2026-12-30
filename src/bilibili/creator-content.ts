@@ -122,6 +122,17 @@ function toOptionalPositiveInteger(value: unknown): number | undefined {
   return value;
 }
 
+function parsePositiveSafeIntOrNumericString(value: unknown): number | undefined {
+  if (typeof value === "number") {
+    return Number.isSafeInteger(value) && value > 0 ? value : undefined;
+  }
+  if (typeof value === "string" && /^[1-9]\d*$/.test(value)) {
+    const parsed = Number(value);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+  }
+  return undefined;
+}
+
 function toIsoFromUnixSeconds(value: unknown): string {
   if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
     return "";
@@ -458,7 +469,10 @@ function normalizeDynamicImageUrl(value: unknown): string | undefined {
     const url = new URL(raw.startsWith("//") ? `https:${raw}` : raw);
     const hostname = url.hostname.toLowerCase();
     if (
-      url.protocol !== "https:" ||
+      (url.protocol !== "https:" && url.protocol !== "http:") ||
+      url.port !== "" ||
+      url.username !== "" ||
+      url.password !== "" ||
       !(
         hostname === "bilibili.com" ||
         hostname.endsWith(".bilibili.com") ||
@@ -470,6 +484,7 @@ function normalizeDynamicImageUrl(value: unknown): string | undefined {
     ) {
       return undefined;
     }
+    url.protocol = "https:";
     const normalized = url.toString();
     return normalized.length <= MAX_DYNAMIC_IMAGE_URL_BYTES &&
       Buffer.byteLength(normalized, "utf8") <= MAX_DYNAMIC_IMAGE_URL_BYTES
@@ -502,8 +517,8 @@ function collectDynamicImages(moduleDynamic: UnknownRecord): CreatorDynamicImage
     const url = normalizeDynamicImageUrl(value.src ?? value.url);
     if (!url) continue;
     const image: CreatorDynamicImage = { url };
-    const width = toOptionalPositiveInteger(value.width);
-    const height = toOptionalPositiveInteger(value.height);
+    const width = parsePositiveSafeIntOrNumericString(value.width);
+    const height = parsePositiveSafeIntOrNumericString(value.height);
     if (width !== undefined) image.width = width;
     if (height !== undefined) image.height = height;
     images.push(image);
@@ -592,12 +607,23 @@ function normalizeDynamicEvidence(
   };
 }
 
+function isDeletedDynamicOriginal(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  if (value.type === "DYNAMIC_TYPE_NONE") return true;
+  if (!isRecord(value.modules)) return false;
+  const moduleDynamic = value.modules.module_dynamic;
+  if (!isRecord(moduleDynamic)) return false;
+  const major = moduleDynamic.major;
+  return isRecord(major) && major.type === "MAJOR_TYPE_NONE";
+}
+
 function normalizeDynamicRow(value: unknown, mid: number): CreatorDynamicRow | undefined {
   const evidence = normalizeDynamicEvidence(value, mid);
   if (!evidence || !isRecord(value) || !isRecord(value.modules)) return undefined;
   const author = value.modules.module_author;
   if (!isRecord(author)) return undefined;
-  const publishedAt = toIsoFromUnixSeconds(author.pub_ts);
+  const pubTs = parsePositiveSafeIntOrNumericString(author.pub_ts);
+  const publishedAt = pubTs === undefined ? "" : toIsoFromUnixSeconds(pubTs);
   if (!publishedAt) return undefined;
   const result: CreatorDynamicRow = {
     ...evidence,
@@ -606,9 +632,14 @@ function normalizeDynamicRow(value: unknown, mid: number): CreatorDynamicRow | u
   };
   if (evidence.upstream_type === "DYNAMIC_TYPE_FORWARD") {
     const original = normalizeDynamicEvidence(value.orig);
-    if (!original) return undefined;
-    result.type = "repost";
-    result.original = original;
+    if (original) {
+      result.type = "repost";
+      result.original = original;
+    } else if (isDeletedDynamicOriginal(value.orig)) {
+      result.type = "repost";
+    } else {
+      return undefined;
+    }
   }
   return result;
 }

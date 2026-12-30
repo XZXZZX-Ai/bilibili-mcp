@@ -383,6 +383,74 @@ describe("getVideoTranscriptData - language selection", () => {
     // ai-zh has higher priority than en
     expect(mockGetSubtitleContent).toHaveBeenCalledWith("//example.test/ai-zh.json");
   });
+
+  it.each([undefined, "zh-Hans"] as const)(
+    "prefers human zh-CN over ai-zh when preferredLang is %s",
+    async (preferredLang) => {
+      mockGetVideoSubtitle.mockResolvedValue(
+        makeFakeSubtitles([
+          { id: 1, lan: "ai-zh", lan_doc: "中文（自动生成）", subtitle_url: "//example.test/ai-zh.json" },
+          { id: 2, lan: "zh-CN", lan_doc: "中文（中国）", subtitle_url: "//example.test/zh-CN.json" },
+        ]),
+      );
+
+      const result = await getVideoTranscriptData("BV1T6PQzQErF", preferredLang);
+
+      expect(result.data_source).toBe("subtitle");
+      expect(result.language).toBe("zh-CN");
+      expect(mockGetSubtitleContent).toHaveBeenCalledTimes(1);
+      expect(mockGetSubtitleContent).toHaveBeenCalledWith("//example.test/zh-CN.json");
+    },
+  );
+
+  it.each([undefined, "zh-Hans"] as const)(
+    "prefers human zh-Hant over ai-zh when preferredLang is %s",
+    async (preferredLang) => {
+      mockGetVideoSubtitle.mockResolvedValue(
+        makeFakeSubtitles([
+          { id: 1, lan: "ai-zh", lan_doc: "中文（自动生成）", subtitle_url: "//example.test/ai-zh.json" },
+          { id: 2, lan: "zh-Hant", lan_doc: "中文（繁體）", subtitle_url: "//example.test/zh-Hant.json" },
+        ]),
+      );
+
+      const result = await getVideoTranscriptData("BV1T6PQzQErF", preferredLang);
+
+      expect(result.data_source).toBe("subtitle");
+      expect(result.language).toBe("zh-Hant");
+      expect(mockGetSubtitleContent).toHaveBeenCalledTimes(1);
+      expect(mockGetSubtitleContent).toHaveBeenCalledWith("//example.test/zh-Hant.json");
+    },
+  );
+
+  it("still honors explicit preferredLang ai-zh even when human zh-CN is present", async () => {
+    mockGetVideoSubtitle.mockResolvedValue(
+      makeFakeSubtitles([
+        { id: 1, lan: "zh-CN", lan_doc: "中文（中国）", subtitle_url: "//example.test/zh-CN.json" },
+        { id: 2, lan: "ai-zh", lan_doc: "中文（自动生成）", subtitle_url: "//example.test/ai-zh.json" },
+      ]),
+    );
+
+    const result = await getVideoTranscriptData("BV1T6PQzQErF", "ai-zh");
+
+    expect(result.data_source).toBe("ai_subtitle");
+    expect(result.language).toBe("ai-zh");
+    expect(mockGetSubtitleContent).toHaveBeenCalledWith("//example.test/ai-zh.json");
+  });
+
+  it("prefers human zh-CN over ai-zh in getVideoInfoWithSubtitle with default zh-Hans", async () => {
+    mockGetVideoSubtitle.mockResolvedValue(
+      makeFakeSubtitles([
+        { id: 1, lan: "ai-zh", lan_doc: "中文（自动生成）", subtitle_url: "//example.test/ai-zh.json" },
+        { id: 2, lan: "zh-CN", lan_doc: "中文（中国）", subtitle_url: "//example.test/zh-CN.json" },
+      ]),
+    );
+
+    const result = await getVideoInfoWithSubtitle("BV1T6PQzQErF", "zh-Hans");
+
+    expect(result.data_source).toBe("subtitle");
+    expect(mockGetSubtitleContent).toHaveBeenCalledTimes(1);
+    expect(mockGetSubtitleContent).toHaveBeenCalledWith("//example.test/zh-CN.json");
+  });
 });
 
 describe("getVideoTranscriptData - fallback disabled (default)", () => {
@@ -1682,5 +1750,57 @@ describe("getVideoTranscriptData - page selection", () => {
     await getVideoTranscriptData("BV1T6PQzQErF", undefined, false, 2);
 
     expect(mockGetVideoSubtitle).toHaveBeenCalledWith("BV1T6PQzQErF", 77777);
+  });
+
+  it("prefers exact human language code over ai-* substring match", async () => {
+    mockGetVideoSubtitle.mockResolvedValue(
+      makeFakeSubtitles([
+        { id: 1, lan: "ai-en", lan_doc: "English (AI)", subtitle_url: "//aisubtitle.hdslb.com/ai-en.json" },
+        { id: 2, lan: "en", lan_doc: "English", subtitle_url: "//aisubtitle.hdslb.com/en.json" },
+      ]),
+    );
+
+    const result = await getVideoTranscriptData("BV1T6PQzQErF");
+
+    expect(result.data_source).toBe("subtitle");
+    expect(result.language).toBe("en");
+    expect(mockGetSubtitleContent).toHaveBeenCalledWith("//aisubtitle.hdslb.com/en.json");
+  });
+
+  it("matches ai-* tracks when preferred_lang is en or ja instead of falling back to ai-zh", async () => {
+    const tracks = [
+      { id: 1, lan: "ai-zh", lan_doc: "中文", subtitle_url: "//aisubtitle.hdslb.com/ai-zh.json" },
+      { id: 2, lan: "ai-en", lan_doc: "English", subtitle_url: "//aisubtitle.hdslb.com/ai-en.json" },
+      { id: 3, lan: "ai-ja", lan_doc: "日本語", subtitle_url: "//aisubtitle.hdslb.com/ai-ja.json" },
+    ];
+    mockGetVideoSubtitle.mockResolvedValue(makeFakeSubtitles(tracks));
+
+    const enResult = await getVideoTranscriptData("BV1T6PQzQErF", "en");
+    expect(enResult.data_source).toBe("ai_subtitle");
+    expect(enResult.language).toBe("ai-en");
+    expect(mockGetSubtitleContent).toHaveBeenCalledWith("//aisubtitle.hdslb.com/ai-en.json");
+
+    mockGetSubtitleContent.mockClear();
+    const jaResult = await getVideoTranscriptData("BV1T6PQzQErF", "ja");
+    expect(jaResult.data_source).toBe("ai_subtitle");
+    expect(jaResult.language).toBe("ai-ja");
+    expect(mockGetSubtitleContent).toHaveBeenCalledWith("//aisubtitle.hdslb.com/ai-ja.json");
+  });
+
+  it("prefers human regional subtag (en-US) over ai-en for both preferred_lang and default priority", async () => {
+    mockGetVideoSubtitle.mockResolvedValue(
+      makeFakeSubtitles([
+        { id: 1, lan: "ai-en", lan_doc: "English", subtitle_url: "//aisubtitle.hdslb.com/ai-en.json" },
+        { id: 2, lan: "en-US", lan_doc: "English (US)", subtitle_url: "//aisubtitle.hdslb.com/en-US.json" },
+      ]),
+    );
+
+    const preferredResult = await getVideoTranscriptData("BV1T6PQzQErF", "en");
+    expect(preferredResult.data_source).toBe("subtitle");
+    expect(preferredResult.language).toBe("en-US");
+
+    const defaultResult = await getVideoTranscriptData("BV1T6PQzQErF");
+    expect(defaultResult.data_source).toBe("subtitle");
+    expect(defaultResult.language).toBe("en-US");
   });
 });

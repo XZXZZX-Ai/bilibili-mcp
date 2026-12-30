@@ -17,6 +17,7 @@ import type {
   VideoSearchData,
 } from "./types.js";
 import { checkLoginStatus, fetchWithoutWBI } from "./http.js";
+import { getBuvid } from "./fingerprint.js";
 import {
   boundedRemoteText,
   truncateUtf8,
@@ -133,6 +134,31 @@ function normalizeCandidate(value: unknown): VideoSearchCandidate | undefined {
   };
 }
 
+function attachBuvidCookie(
+  authHeaders: Record<string, string>,
+  buvid: { buvid3: string; buvid4: string } | null,
+): Record<string, string> {
+  if (!buvid) return authHeaders;
+  const existingCookie = authHeaders.Cookie?.trim() ?? "";
+  const missingParts: string[] = [];
+  if (!/(?:^|;\s*)buvid3=/i.test(existingCookie)) {
+    missingParts.push(`buvid3=${buvid.buvid3}`);
+  }
+  if (!/(?:^|;\s*)buvid4=/i.test(existingCookie)) {
+    missingParts.push(`buvid4=${buvid.buvid4}`);
+  }
+  if (missingParts.length === 0) {
+    return authHeaders;
+  }
+  const mergedCookie = existingCookie
+    ? `${existingCookie}; ${missingParts.join("; ")}`
+    : missingParts.join("; ");
+  return {
+    ...authHeaders,
+    Cookie: mergedCookie,
+  };
+}
+
 async function fetchSearchRows(
   query: string,
   limit: number,
@@ -141,6 +167,11 @@ async function fetchSearchRows(
   invalidResponseMessage: string,
 ): Promise<unknown[]> {
   const signal = getOperationSignal();
+  throwIfAborted(signal);
+  // Bilibili /x/web-interface/wbi/search/type requires buvid3/buvid4 cookies
+  // to avoid returning a { v_voucher } risk-control payload instead of results.
+  const buvid = await getBuvid();
+  const requestHeaders = attachBuvidCookie(authHeaders, buvid);
   const params = {
     search_type: searchType,
     keyword: query,
@@ -153,7 +184,7 @@ async function fetchSearchRows(
     const data = await fetchWithoutWBI(
       VIDEO_SEARCH_PATH,
       params,
-      authHeaders,
+      requestHeaders,
     );
     if (isRecord(data) && Array.isArray(data.result)) {
       return data.result;
@@ -221,6 +252,14 @@ function toPositiveMid(value: unknown): number | undefined {
   return value;
 }
 
+function normalizeCreatorAvatarUrl(value: unknown): string {
+  const cleaned = cleanSearchText(value, MAX_CREATOR_AVATAR_BYTES);
+  if (!/^\/\/[^/\s]/.test(cleaned)) {
+    return cleaned;
+  }
+  return boundedRemoteText(`https:${cleaned}`, MAX_CREATOR_AVATAR_BYTES);
+}
+
 function normalizeCreatorCandidate(
   value: unknown,
 ): CreatorSearchCandidate | undefined {
@@ -233,7 +272,7 @@ function normalizeCreatorCandidate(
     mid,
     name,
     bio: cleanSearchText(value.usign, MAX_CREATOR_BIO_BYTES),
-    avatar_url: cleanSearchText(value.upic, MAX_CREATOR_AVATAR_BYTES),
+    avatar_url: normalizeCreatorAvatarUrl(value.upic),
     follower_count: toNonNegativeSafeInteger(value.fans),
     video_count: toNonNegativeSafeInteger(value.videos),
     level: toNonNegativeSafeInteger(value.level),

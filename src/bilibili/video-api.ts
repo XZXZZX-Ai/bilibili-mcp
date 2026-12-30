@@ -184,10 +184,12 @@ function parseSubtitleResponse(raw: unknown): SubtitleResponse {
       typeof row.lan_doc !== "string" ||
       row.lan_doc.length > 128 ||
       typeof row.subtitle_url !== "string" ||
-      row.subtitle_url.length < 1 ||
       row.subtitle_url.length > 8_192
     ) {
       throw new NetworkError("Bilibili returned invalid subtitle metadata");
+    }
+    if (row.subtitle_url.length === 0) {
+      continue;
     }
     subtitles.push({
       id: row.id,
@@ -270,8 +272,17 @@ export async function getVideoInfo(bvid: string) {
       { bvid },
       { type: "video-api", operation: "getVideoInfo" },
     );
+    const buvidFingerprint = await getBuvid();
+    const fallbackHeaders: Record<string, string> = { ...authHeaders };
+    if (buvidFingerprint) {
+      const existingCookie = fallbackHeaders["Cookie"] || "";
+      const buvidCookie = `buvid3=${buvidFingerprint.buvid3}; buvid4=${buvidFingerprint.buvid4}`;
+      fallbackHeaders["Cookie"] = existingCookie
+        ? `${existingCookie}; ${buvidCookie}`
+        : buvidCookie;
+    }
     return parseVideoInfoResponse(
-      await fetchWithoutWBI("/x/web-interface/view", { bvid }, authHeaders),
+      await fetchWithoutWBI("/x/web-interface/view", { bvid }, fallbackHeaders),
     );
   }
 }
@@ -376,11 +387,24 @@ export async function getPlayerData(bvid: string, cid: number): Promise<{
     headers["Cookie"] = existingCookie ? `${existingCookie}; ${buvidCookie}` : buvidCookie;
   }
 
-  const raw = await fetchWithoutWBI("/x/player/v2", { bvid, cid }, headers);
+  let raw: unknown;
+  try {
+    raw = await fetchWithWBI("/x/player/wbi/v2", { bvid, cid }, headers);
+  } catch (error) {
+    if (!(error instanceof NetworkError && error.statusCode === 412)) {
+      throw error;
+    }
+    logger.warn(
+      "WBI player API returned HTTP 412, falling back to /x/player/v2",
+      { bvid, cid },
+      { type: "video-api", operation: "getPlayerData" },
+    );
+    raw = await fetchWithoutWBI("/x/player/v2", { bvid, cid }, headers);
+  }
   if (!isRecord(raw)) {
     throw new UpstreamResponseError("Bilibili returned invalid player metadata");
   }
-  if (raw.view_points === undefined) return {};
+  if (raw.view_points === undefined || raw.view_points === null) return {};
   if (!Array.isArray(raw.view_points)) {
     throw new UpstreamResponseError("Bilibili returned invalid chapter metadata");
   }
@@ -488,7 +512,7 @@ export async function getSubtitleContent(url: string): Promise<{
     return chunks.join("");
   }
 
-  return retryableFetch(async () => {
+  return retryableFetch(async (operation) => {
     return throttledFetch(async (controller) => {
       try {
         const response = await fetch(fullUrl.toString(), {
@@ -529,6 +553,6 @@ export async function getSubtitleContent(url: string): Promise<{
         );
         throw error;
       }
-    });
+    }, operation);
   });
 }

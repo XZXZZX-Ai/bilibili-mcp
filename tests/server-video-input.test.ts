@@ -159,12 +159,155 @@ describe("MCP video share link input", () => {
   });
 
   it.each([
+    "https://www.bilibili.com/video/av117846386416230",
+    "https://www.BILIBILI.COM/video/av117846386416230",
+    "https://www.bilibili.com/s/video/av117846386416230",
+    "https://www.bilibili.com/video/av117846386416230?from=b23.tv",
+    "av117846386416230",
+  ])("resolves AV input %s locally to its canonical BV ID without DNS", async (input) => {
+    const result = await callVideoTool(input);
+
+    expect(result.isError).toBeUndefined();
+    expect(JSON.parse(result.content[0].text)).toMatchObject({ bvid: "BV1gMSgzHEcJ" });
+    expect(getVideoInfo).toHaveBeenCalledExactlyOnceWith("BV1gMSgzHEcJ");
+    expect(dns.lookup).not.toHaveBeenCalled();
+    expect(https.request).not.toHaveBeenCalled();
+  });
+
+  it("returns VALIDATION_ERROR instead of UNKNOWN_ERROR for a Bilibili URL without a video ID", async () => {
+    const result = await callVideoTool("https://www.bilibili.com/read/cv12345");
+
+    expect(result.isError).toBe(true);
+    expect(JSON.parse(result.content[0].text)).toMatchObject({
+      code: "VALIDATION_ERROR",
+    });
+    expect(getVideoInfo).not.toHaveBeenCalled();
+  });
+
+  it.each([
     "http://b23.tv/short",
     "https://b23.tv.example.com/short",
     "https://b23.tv:8443/short",
     "https://user@b23.tv/short",
     "https://b23.tv/",
   ])("rejects unsupported input %s before DNS", async (input) => {
+    const result = await callVideoTool(input);
+
+    expect(result.isError).toBe(true);
+    expect(JSON.parse(result.content[0].text)).toMatchObject({ code: "VALIDATION_ERROR" });
+    expect(getVideoInfo).not.toHaveBeenCalled();
+    expect(dns.lookup).not.toHaveBeenCalled();
+    expect(https.request).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [
+      "AV share text",
+      "【2026年AI就已经觉醒了? 如果AI失控会有多恐怖?-哔哩哔哩】 https://www.bilibili.com/video/av117846386416230",
+      "BV1gMSgzHEcJ",
+    ],
+    [
+      "BV share text with query",
+      `【测试视频-哔哩哔哩】 ${VIDEO_URL}/?share_source=copy_web&vd_source=abc`,
+      BVID,
+    ],
+    [
+      "AV share text with unrelated BV query param",
+      "【标题】 https://www.bilibili.com/video/av117846386416230?from=BV1aaaaaaaaa",
+      "BV1gMSgzHEcJ",
+    ],
+    [
+      "AV share text with b23.tv in query param",
+      "【标题】 https://www.bilibili.com/video/av117846386416230?from=b23.tv",
+      "BV1gMSgzHEcJ",
+    ],
+    [
+      "share text mentioning b23.tv in title alongside official video URL",
+      "【关于b23.tv短链解析-哔哩哔哩】 https://www.bilibili.com/video/av117846386416230",
+      "BV1gMSgzHEcJ",
+    ],
+    [
+      "share text without space before URL and trailing Chinese punctuation",
+      `【测试视频】${VIDEO_URL}，推荐观看`,
+      BVID,
+    ],
+    [
+      "URL-first Chinese share text with AV URL",
+      "https://www.bilibili.com/video/av117846386416230 推荐看这个",
+      "BV1gMSgzHEcJ",
+    ],
+    [
+      "URL-first Chinese share text with trailing Chinese punctuation",
+      "https://www.bilibili.com/video/av117846386416230，推荐看这个",
+      "BV1gMSgzHEcJ",
+    ],
+    [
+      "URL-first ASCII text with BV URL",
+      `${VIDEO_URL} check this out`,
+      BVID,
+    ],
+    [
+      "share text with valid emoji surrogate pair",
+      "【😀AI视频-哔哩哔哩】 https://www.bilibili.com/video/av117846386416230",
+      "BV1gMSgzHEcJ",
+    ],
+  ])("handles Chinese Bilibili share text (%s) locally without DNS", async (_label, input, expectedBvid) => {
+    const result = await callVideoTool(input);
+
+    expect(result.isError).toBeUndefined();
+    expect(JSON.parse(result.content[0].text)).toMatchObject({ bvid: expectedBvid });
+    expect(getVideoInfo).toHaveBeenCalledExactlyOnceWith(expectedBvid);
+    expect(dns.lookup).not.toHaveBeenCalled();
+    expect(https.request).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    `【2026年AI就已经觉醒了? 如果AI失控会有多恐怖?-哔哩哔哩】 ${SHORT_URL}`,
+    `【测试视频-哔哩哔哩】${SHORT_URL}`,
+    `【测试视频】 ${SHORT_URL}，推荐观看`,
+    `【测试视频】 ${SHORT_URL}?from=BV1aaaaaaaaa`,
+    `【测试视频】 ${SHORT_URL}?from=b23.tv`,
+    `${SHORT_URL} 推荐看这个`,
+    `${SHORT_URL}，推荐看这个`,
+  ])("resolves embedded b23.tv short link in Chinese share text %s", async (input) => {
+    vi.mocked(https.request).mockImplementationOnce(mockShortLinkResponse(302, VIDEO_URL));
+
+    const result = await callVideoTool(input);
+
+    expect(result.isError).toBeUndefined();
+    expect(JSON.parse(result.content[0].text)).toMatchObject({ bvid: BVID });
+    expect(getVideoInfo).toHaveBeenCalledExactlyOnceWith(BVID);
+    expect(https.request).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["control char NUL", "【标题】\x00 https://www.bilibili.com/video/av117846386416230"],
+    ["control char CRLF", `【标题】\r\n${SHORT_URL}`],
+    ["LF multi-URL smuggling after direct URL", `${VIDEO_URL}/\nhttps://evil.com`],
+    ["CRLF multi-URL smuggling after AV URL", "https://www.bilibili.com/video/av117846386416230/\r\nhttps://www.bilibili.com/video/av2"],
+    ["HTML angle brackets", "【标题】<script> https://www.bilibili.com/video/av117846386416230"],
+    ["backtick", `【标题】\`id\` ${SHORT_URL}`],
+    ["backslash", `【标题】a\\b ${SHORT_URL}`],
+    ["bidi override", "【标题\u202e】 https://www.bilibili.com/video/av117846386416230"],
+    ["zero-width space inside AV URL", "【标题】 https://www.bilibili.com/video/av1178\u200b46386416230"],
+    ["zero-width space inside b23.tv short link", "【标题】 https://b23.tv/yiv\u200bhXYz"],
+    ["BOM in share text", "【标题\ufeff】 https://www.bilibili.com/video/av117846386416230"],
+    ["lone UTF-16 surrogate in share text", "【标题\ud800】 https://www.bilibili.com/video/av117846386416230"],
+    ["space-split ASCII b23.tv short link", "https://b23.tv/sh ort"],
+    ["unsafe brace glued to video URL", "【标题】 https://www.bilibili.com/video/av117846386416230{evil}"],
+    ["unsafe brace glued to short URL", `【标题】 ${SHORT_URL}{evil}`],
+    ["http b23.tv in share text", "【标题】 http://b23.tv/short"],
+    ["lookalike b23.tv host in share text", "【标题】 https://b23.tv.example.com/short"],
+    ["b23.tv with port in share text", "【标题】 https://b23.tv:8443/short"],
+    ["b23.tv with userinfo in share text", "【标题】 https://user@b23.tv/short"],
+    ["empty b23.tv path in share text", "【标题】 https://b23.tv/"],
+    ["b23.tv nested in another URL", `【标题】 https://evil.example/?next=${SHORT_URL}`],
+    ["schemeless extra b23.tv alongside valid short link", `【标题】 b23.tv/other ${SHORT_URL}`],
+    ["multiple b23.tv links", `【标题】 ${SHORT_URL} https://b23.tv/other`],
+    ["b23.tv plus official video URL", `【标题】 ${SHORT_URL} ${VIDEO_URL}`],
+    ["multiple official video URLs", `【对比】 ${VIDEO_URL} https://www.bilibili.com/video/av117846386416230`],
+    ["official video URL with invalid av0 and BV query", "【标题】 https://www.bilibili.com/video/av0?from=BV1aaaaaaaaa"],
+  ])("rejects dangerous or malformed share text (%s) before DNS or API calls", async (_label, input) => {
     const result = await callVideoTool(input);
 
     expect(result.isError).toBe(true);

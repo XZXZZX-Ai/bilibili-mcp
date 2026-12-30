@@ -1,3 +1,4 @@
+import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
 import { beforeAll, describe, expect, it } from "vitest";
 
 import { getMcpHandler } from "./helpers/mcp.js";
@@ -905,7 +906,6 @@ describe("MCP tool list baseline", () => {
         oneOf: [
           {
             properties: { type: { enum: ["repost"] } },
-            required: ["original"],
           },
           {
             properties: {
@@ -1259,6 +1259,117 @@ describe("MCP tool list baseline", () => {
           ],
         },
       ]);
+    });
+
+    it("validates normal reposts, deleted-original reposts, and rejects original on non-repost rows", () => {
+      const schema = toolsResult.tools.find(
+        (t) => t.name === "get_bilibili_creator_content",
+      )!;
+      const validator = new AjvJsonSchemaValidator().getValidator(
+        schema.outputSchema as Parameters<AjvJsonSchemaValidator["getValidator"]>[0],
+      );
+      const baseOriginal = {
+        dynamic_id: "100001",
+        type: "text",
+        upstream_type: "DYNAMIC_TYPE_WORD",
+        text: "Original post",
+        images: [],
+        referenced_bvids: [],
+      };
+      const makeDynamicsPage = (row: Record<string, unknown>) => ({
+        mid: 2_088_259_175,
+        section: "dynamics",
+        dynamics: [row],
+        skipped_count: 0,
+        live_state: "live",
+      });
+
+      // 正常转发动态（带 original）应通过 outputSchema 校验
+      expect(
+        validator(
+          makeDynamicsPage({
+            dynamic_id: "200001",
+            type: "repost",
+            upstream_type: "DYNAMIC_TYPE_FORWARD",
+            text: "转发评论",
+            images: [],
+            referenced_bvids: [],
+            published_at: "2026-07-30T10:00:00.000Z",
+            original: baseOriginal,
+            source_url: "https://www.bilibili.com/opus/200001",
+          }),
+        ).valid,
+      ).toBe(true);
+
+      // 原动态已删除的转发动态（省略 original）应通过 outputSchema 校验
+      expect(
+        validator(
+          makeDynamicsPage({
+            dynamic_id: "200002",
+            type: "repost",
+            upstream_type: "DYNAMIC_TYPE_FORWARD",
+            text: "转发一条已失效原动态",
+            images: [],
+            referenced_bvids: [],
+            published_at: "2026-07-30T10:00:00.000Z",
+            source_url: "https://www.bilibili.com/opus/200002",
+          }),
+        ).valid,
+      ).toBe(true);
+
+      // 普通非转发动态（无 original）应通过校验
+      expect(
+        validator(
+          makeDynamicsPage({
+            dynamic_id: "200003",
+            type: "text",
+            upstream_type: "DYNAMIC_TYPE_WORD",
+            text: "普通文字动态",
+            images: [],
+            referenced_bvids: [],
+            published_at: "2026-07-30T10:00:00.000Z",
+            source_url: "https://www.bilibili.com/opus/200003",
+          }),
+        ).valid,
+      ).toBe(true);
+
+      // 任意非转发动态携带 original 仍应校验失败
+      for (const nonRepostType of ["text", "image", "video", "unknown"] as const) {
+        expect(
+          validator(
+            makeDynamicsPage({
+              dynamic_id: "200004",
+              type: nonRepostType,
+              upstream_type: "DYNAMIC_TYPE_WORD",
+              text: "不合法的非转发带 original",
+              images: [],
+              referenced_bvids: [],
+              published_at: "2026-07-30T10:00:00.000Z",
+              original: baseOriginal,
+              source_url: "https://www.bilibili.com/opus/200004",
+            }),
+          ).valid,
+        ).toBe(false);
+      }
+
+      // 转发动态携带畸形或 null original 仍应校验失败
+      for (const badOriginal of [{ dynamic_id: "bad-id" }, null]) {
+        expect(
+          validator(
+            makeDynamicsPage({
+              dynamic_id: "200005",
+              type: "repost",
+              upstream_type: "DYNAMIC_TYPE_FORWARD",
+              text: "畸形 original",
+              images: [],
+              referenced_bvids: [],
+              published_at: "2026-07-30T10:00:00.000Z",
+              original: badOriginal,
+              source_url: "https://www.bilibili.com/opus/200005",
+            }),
+          ).valid,
+        ).toBe(false);
+      }
     });
 
     it("is registered as the 12th tool", () => {

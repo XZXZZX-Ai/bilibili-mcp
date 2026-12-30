@@ -155,7 +155,6 @@ const dynamicRowOutputSchema = {
   oneOf: [
     {
       properties: { type: { enum: ["repost"] } },
-      required: ["original"],
     },
     {
       properties: {
@@ -424,7 +423,7 @@ export const toolSchemas: Tool[] = [
       properties: {
         bvid_or_url: {
           type: "string",
-          description: "Bilibili 视频 BV 号、完整 URL 或 HTTPS b23.tv 视频分享短链",
+          description: "Bilibili 视频 BV 号、AV 号、完整 URL 或 HTTPS b23.tv 视频分享短链",
         },
         preferred_lang: {
           type: "string",
@@ -456,7 +455,7 @@ export const toolSchemas: Tool[] = [
       properties: {
         bvid_or_url: {
           type: "string",
-          description: "Bilibili 视频 BV 号、完整 URL 或 HTTPS b23.tv 视频分享短链",
+          description: "Bilibili 视频 BV 号、AV 号、完整 URL 或 HTTPS b23.tv 视频分享短链",
         },
         detail_level: {
           type: "string",
@@ -495,7 +494,7 @@ export const toolSchemas: Tool[] = [
       properties: {
         bvid_or_url: {
           type: "string",
-          description: "Bilibili 视频 BV 号、完整 URL 或 HTTPS b23.tv 视频分享短链",
+          description: "Bilibili 视频 BV 号、AV 号、完整 URL 或 HTTPS b23.tv 视频分享短链",
         },
         preferred_lang: {
           type: "string",
@@ -617,7 +616,7 @@ export const toolSchemas: Tool[] = [
       properties: {
         bvid_or_url: {
           type: "string",
-          description: "Bilibili 视频 BV 号、完整 URL 或 HTTPS b23.tv 视频分享短链",
+          description: "Bilibili 视频 BV 号、AV 号、完整 URL 或 HTTPS b23.tv 视频分享短链",
         },
       },
       required: ["bvid_or_url"],
@@ -632,7 +631,7 @@ export const toolSchemas: Tool[] = [
       properties: {
         bvid_or_url: {
           type: "string",
-          description: "Bilibili 视频 BV 号、完整 URL 或 HTTPS b23.tv 视频分享短链",
+          description: "Bilibili 视频 BV 号、AV 号、完整 URL 或 HTTPS b23.tv 视频分享短链",
         },
         page: {
           type: "integer",

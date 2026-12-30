@@ -75,6 +75,40 @@ describe("validateBVInput", () => {
     expect(() => validateBVInput("https://b23.tv/abc123")).not.toThrow();
   });
 
+  it("accepts bare AV IDs and AV video URLs", () => {
+    expect(() => validateBVInput("av117846386416230")).not.toThrow();
+    expect(() => validateBVInput("AV170001")).not.toThrow();
+    expect(() =>
+      validateBVInput("https://www.bilibili.com/video/av117846386416230"),
+    ).not.toThrow();
+    expect(() =>
+      validateBVInput("https://www.BILIBILI.COM/video/av117846386416230"),
+    ).not.toThrow();
+  });
+
+  it("accepts Bilibili App share text with Chinese title and URL up to 512 chars", () => {
+    expect(() =>
+      validateBVInput(
+        "【2026年AI就已经觉醒了? 如果AI失控会有多恐怖?-哔哩哔哩】 https://www.bilibili.com/video/av117846386416230",
+      ),
+    ).not.toThrow();
+    expect(() =>
+      validateBVInput("【标题-哔哩哔哩】 https://b23.tv/yivhXYz"),
+    ).not.toThrow();
+    const longShareText = `【${"测".repeat(80)}-哔哩哔哩】 https://www.bilibili.com/video/BV1gMSgzHEcJ/?vd_source=${"a".repeat(180)}`;
+    expect(longShareText.length).toBeGreaterThan(256);
+    expect(longShareText.length).toBeLessThanOrEqual(512);
+    expect(() => validateBVInput(longShareText)).not.toThrow();
+    expect(() =>
+      validateBVInput(`https://www.bilibili.com/video/BV1gMSgzHEcJ/?x=${"a".repeat(500)}`),
+    ).toThrow("Input must not exceed 512 characters");
+  });
+
+  it("rejects non-AV words and av0", () => {
+    expect(() => validateBVInput("nav123")).toThrow(ValidationError);
+    expect(() => validateBVInput("av0")).toThrow(ValidationError);
+  });
+
   it("rejects input without BV or bilibili URL", () => {
     expect(() => validateBVInput("hello")).toThrow(
       "Input must contain BV ID or Bilibili URL",

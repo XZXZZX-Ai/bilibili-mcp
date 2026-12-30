@@ -95,8 +95,33 @@ function acceptCommentPage(
   maxAcceptedItems: number,
   maxRawItems: number,
   includeReplies: boolean,
-): { comments: Comment[]; rawIsEmpty: boolean } {
-  if (!isRecord(data) || !Array.isArray(data.replies)) {
+  seenRpids?: Set<number>,
+): {
+  comments: Comment[];
+  rawIsEmpty: boolean;
+  hasCursor: boolean;
+  nextCursor?: number;
+  isEnd: boolean;
+} {
+  if (!isRecord(data)) {
+    throw new UpstreamResponseError(
+      "Bilibili returned an invalid comments response",
+    );
+  }
+  const cursor = isRecord(data.cursor) ? data.cursor : undefined;
+  const hasCursor = cursor !== undefined;
+  const isEnd = cursor?.is_end === true;
+  const nextCursor =
+    typeof cursor?.next === "number" &&
+    Number.isSafeInteger(cursor.next) &&
+    cursor.next > 0
+      ? cursor.next
+      : undefined;
+
+  if (data.replies === null) {
+    return { comments: [], rawIsEmpty: true, hasCursor, nextCursor, isEnd: true };
+  }
+  if (!Array.isArray(data.replies)) {
     throw new UpstreamResponseError(
       "Bilibili returned an invalid comments response",
     );
@@ -106,9 +131,14 @@ function acceptCommentPage(
   for (const rawComment of rawReplies) {
     if (accepted.length >= maxAcceptedItems) break;
     const comment = normalizeRemoteComment(rawComment, includeReplies);
-    if (comment) accepted.push(comment);
+    if (!comment) continue;
+    if (seenRpids && comment.rpid > 0) {
+      if (seenRpids.has(comment.rpid)) continue;
+      seenRpids.add(comment.rpid);
+    }
+    accepted.push(comment);
   }
-  return { comments: accepted, rawIsEmpty: rawReplies.length === 0 };
+  return { comments: accepted, rawIsEmpty: rawReplies.length === 0, hasCursor, nextCursor, isEnd };
 }
 
 
@@ -247,28 +277,54 @@ export async function getVideoCommentsData(
       rawComments = [];
       let page = 1;
       let remaining = commentCount;
-      // Bilibili uses page-number/page-size pagination. Changing ps on the
-      // final request changes that page's offset, so keep ps stable and
-      // enforce the caller-visible limit locally.
+      let nextCursor: number | undefined;
+      const seenCursors = new Set<number>();
+      const seenRpids = new Set<number>();
+      // Keep ps fixed at 20 across pages and propagate upstream cursor.next
+      // when present so /x/v2/reply/(wbi/)main advances to subsequent pages.
       const pageSize = 20;
       const maxPages = Math.ceil(commentCount / pageSize);
       while (remaining > 0 && page <= maxPages) {
-        const pageData = await getVideoComments(
-          bvidOrUrl,
-          page,
-          pageSize,
-          sort,
-          includeReplies,
-        );
+        const pageData =
+          nextCursor === undefined
+            ? await getVideoComments(
+                bvidOrUrl,
+                page,
+                pageSize,
+                sort,
+                includeReplies,
+              )
+            : await getVideoComments(
+                bvidOrUrl,
+                page,
+                pageSize,
+                sort,
+                includeReplies,
+                nextCursor,
+              );
         const acceptedPage = acceptCommentPage(
           pageData,
           remaining,
           pageSize,
           includeReplies,
+          seenRpids,
         );
         if (acceptedPage.rawIsEmpty) break;
         rawComments.push(...acceptedPage.comments);
         remaining -= acceptedPage.comments.length;
+        if (acceptedPage.isEnd) break;
+        if (acceptedPage.hasCursor) {
+          if (
+            acceptedPage.nextCursor === undefined ||
+            seenCursors.has(acceptedPage.nextCursor)
+          ) {
+            break;
+          }
+          seenCursors.add(acceptedPage.nextCursor);
+          nextCursor = acceptedPage.nextCursor;
+        } else {
+          nextCursor = undefined;
+        }
         page++;
       }
       rawComments = rawComments.slice(0, commentCount);

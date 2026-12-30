@@ -38,9 +38,9 @@ export interface SubtitleData {
 }
 
 /**
- * 字幕语言优先级
+ * 字幕语言优先级（人工中文字幕优先于 AI 自动生成中文字幕）
  */
-const LANGUAGE_PRIORITY = ["zh-Hans", "ai-zh", "zh-CN", "zh-Hant", "en"];
+const LANGUAGE_PRIORITY = ["zh-Hans", "zh-CN", "zh-Hant", "ai-zh", "en"];
 const MAX_SUBTITLE_BODY_ITEMS = 5_000;
 const MAX_SUBTITLE_TEXT_LENGTH = 500_000;
 
@@ -93,19 +93,50 @@ function selectBestSubtitle(
     return null;
   }
 
-  // 如果用户指定了偏好语言，优先使用
+  // 如果用户指定了偏好语言，按 精确匹配 > 人工地区变体 > AI 对应语种 > lan_doc 匹配
   if (preferredLang) {
-    const preferred = subtitles.find((s) => s.lan === preferredLang || s.lan_doc.includes(preferredLang));
-    if (preferred) {
-      return preferred;
+    const exactPreferred = subtitles.find((s) => s.lan === preferredLang);
+    if (exactPreferred) {
+      return exactPreferred;
+    }
+    if (!preferredLang.startsWith("ai-")) {
+      const regionalPreferred = subtitles.find(
+        (s) => !isAiSubtitle(s) && s.lan.startsWith(`${preferredLang}-`),
+      );
+      if (regionalPreferred) {
+        return regionalPreferred;
+      }
+      const aiPrefix = `ai-${preferredLang}`;
+      const aiPreferred = subtitles.find(
+        (s) => s.lan === aiPrefix || s.lan.startsWith(`${aiPrefix}-`),
+      );
+      if (aiPreferred) {
+        return aiPreferred;
+      }
+    }
+    const docPreferred = subtitles.find((s) => s.lan_doc.includes(preferredLang));
+    if (docPreferred) {
+      return docPreferred;
     }
   }
 
-  // 按优先级选择
+  // 按优先级选择：同一语言优先精确匹配 > 人工地区变体 > 包含匹配（如人工 en / en-US 优先于 ai-en）
   for (const lang of LANGUAGE_PRIORITY) {
-    const subtitle = subtitles.find((s) => s.lan === lang || s.lan.includes(lang));
-    if (subtitle) {
-      return subtitle;
+    const exactSubtitle = subtitles.find((s) => s.lan === lang);
+    if (exactSubtitle) {
+      return exactSubtitle;
+    }
+    if (!lang.startsWith("ai-")) {
+      const regionalSubtitle = subtitles.find(
+        (s) => !isAiSubtitle(s) && s.lan.startsWith(`${lang}-`),
+      );
+      if (regionalSubtitle) {
+        return regionalSubtitle;
+      }
+    }
+    const partialSubtitle = subtitles.find((s) => s.lan.includes(lang));
+    if (partialSubtitle) {
+      return partialSubtitle;
     }
   }
 

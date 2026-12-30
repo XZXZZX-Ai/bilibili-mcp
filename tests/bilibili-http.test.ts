@@ -374,6 +374,46 @@ describe("plain JSON -403 classification", () => {
       globalThis.fetch = originalFetch;
     }
   });
+
+  it("maps explicit paid denial on /x/player/wbi/v2 to PaidVideoError", async () => {
+    const { fetchWithWBI } = await import("../src/bilibili/http.js");
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = vi.fn().mockImplementation(async (url: string) => {
+        if (url.includes("/x/web-interface/nav")) {
+          return new Response(
+            JSON.stringify({
+              code: 0,
+              data: {
+                wbi_img: {
+                  img_url: `https://i0.hdslb.com/bfs/wbi/${"a".repeat(32)}.png`,
+                  sub_url: `https://i0.hdslb.com/bfs/wbi/${"b".repeat(32)}.png`,
+                },
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            code: -403,
+            message: "该视频为付费视频，请购买后观看",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }) as typeof globalThis.fetch;
+
+      const outcome = fetchWithWBI("/x/player/wbi/v2", {
+        bvid: "BV1synthetic",
+        cid: 1,
+      }).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(500);
+
+      await expect(outcome).resolves.toMatchObject({ name: "PaidVideoError" });
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });
 
 describe("throttledFetch TypeError normalization", () => {
@@ -389,5 +429,55 @@ describe("throttledFetch TypeError normalization", () => {
     const error = await outcome;
     expect(error).toBeInstanceOf(NetworkError);
     expect(error).toMatchObject({ originalError: err });
+  });
+});
+
+describe("comments-disabled API error scoping", () => {
+  it("maps code 12002 on comment endpoints to CommentsDisabledError", async () => {
+    const { CommentsDisabledError } = await import("../src/utils/errors.js");
+    const { fetchWithoutWBI } = await import("../src/bilibili/http.js");
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({ code: 12002, message: "当前页面评论功能已关闭" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      ) as typeof globalThis.fetch;
+
+      const outcome = fetchWithoutWBI("/x/v2/reply/main", { oid: 1, type: 1 }).catch(
+        (error: unknown) => error,
+      );
+      await vi.advanceTimersByTimeAsync(500);
+
+      await expect(outcome).resolves.toBeInstanceOf(CommentsDisabledError);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("does not misclassify -404 啥都木有 on non-comment endpoints as CommentsDisabledError", async () => {
+    const { BilibiliAPIError, CommentsDisabledError } = await import("../src/utils/errors.js");
+    const { fetchWithoutWBI } = await import("../src/bilibili/http.js");
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({ code: -404, message: "啥都木有" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      ) as typeof globalThis.fetch;
+
+      const outcome = fetchWithoutWBI("/x/web-interface/view", { bvid: "BV1000000000" }).catch(
+        (error: unknown) => error,
+      );
+      await vi.advanceTimersByTimeAsync(500);
+
+      const error = await outcome;
+      expect(error).toBeInstanceOf(BilibiliAPIError);
+      expect(error).not.toBeInstanceOf(CommentsDisabledError);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });

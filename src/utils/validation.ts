@@ -48,13 +48,19 @@ export function validateBVInput(input: unknown): void {
   }
 
   validateLength(input, {
-    maxLength: 256,
+    maxLength: 512,
     minLength: 1,
     required: true
   });
   
   // 基本格式验证
-  if (!input.includes('BV') && !input.includes('bilibili.com') && !input.toLowerCase().includes('b23.tv')) {
+  const lowerInput = input.toLowerCase();
+  if (
+    !input.includes('BV') &&
+    !lowerInput.includes('bilibili.com') &&
+    !lowerInput.includes('b23.tv') &&
+    !/^\s*av[1-9]\d*\s*$/i.test(input)
+  ) {
     throw new ValidationError('Input must contain BV ID or Bilibili URL');
   }
 }

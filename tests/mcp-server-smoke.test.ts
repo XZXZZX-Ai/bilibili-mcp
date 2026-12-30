@@ -102,6 +102,41 @@ describe("MCP stdio entrypoint", () => {
     expect(stdout).toBe("");
   });
 
+  it.skipIf(process.platform === "win32")(
+    "starts dist/index.js when invoked through a symlink",
+    async () => {
+      const linkDir = fs.mkdtempSync(path.join(os.tmpdir(), "bilibili-index-link-"));
+      const linkPath = path.join(linkDir, "index-link.js");
+      fs.symlinkSync(path.resolve("dist/index.js"), linkPath);
+      const child = spawn(process.execPath, [linkPath], {
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      const stderrChunks: Buffer[] = [];
+      const READY_SIGNAL = "Bilibili MCP server running on stdio";
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error("Symlinked index.js did not emit ready signal")), 3_000);
+          child.stderr.on("data", (chunk) => {
+            stderrChunks.push(Buffer.from(chunk));
+            if (Buffer.concat(stderrChunks).toString("utf8").includes(READY_SIGNAL)) {
+              clearTimeout(timer);
+              resolve();
+            }
+          });
+          child.on("exit", (code) => {
+            clearTimeout(timer);
+            reject(new Error(`Symlinked index.js exited with code ${code}`));
+          });
+        });
+      } finally {
+        const closed = new Promise<void>((resolve) => child.on("close", () => resolve()));
+        child.kill();
+        await closed;
+        fs.rmSync(linkDir, { recursive: true, force: true });
+      }
+    },
+  );
+
   it("serves initialize, exact tools/list, and a representative tools/call over public stdio JSON-RPC", async () => {
     const child = spawn(process.execPath, ["dist/index.js"], {
       stdio: ["pipe", "pipe", "pipe"],

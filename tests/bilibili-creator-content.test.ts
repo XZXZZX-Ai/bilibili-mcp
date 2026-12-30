@@ -1,4 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv-provider.js";
+import { toolSchemas } from "../src/server/tool-schemas.js";
 
 const httpMocks = vi.hoisted(() => ({
   checkLoginStatus: vi.fn(),
@@ -1957,6 +1959,121 @@ describe("getBilibiliCreatorContent dynamics", () => {
     );
     expect(httpMocks.fetchWithoutWBI).toHaveBeenCalledTimes(1);
     expect(httpMocks.fetchWithWBI).not.toHaveBeenCalled();
+  });
+
+  it("normalizes live upstream string pub_ts, string image dimensions, and http Bilibili CDN image URLs", async () => {
+    const liveDraw = dynamicItem({
+      modules: {
+        module_author: { mid: MID, pub_ts: "1720000000" },
+        module_dynamic: {
+          desc: null,
+          major: {
+            type: "MAJOR_TYPE_DRAW",
+            draw: {
+              items: [
+                {
+                  src: "http://i0.hdslb.com/bfs/new_dyn/live.jpg",
+                  width: "1728",
+                  height: "1080",
+                },
+                {
+                  src: "http://i0.hdslb.com:8080/bfs/new_dyn/custom-port.jpg",
+                  width: "100",
+                  height: "100",
+                },
+                {
+                  src: "https://user:pass@i0.hdslb.com/bfs/new_dyn/userinfo.jpg",
+                  width: "100",
+                  height: "100",
+                },
+                {
+                  src: "http://example.com/bfs/new_dyn/other.jpg",
+                  width: "100",
+                  height: "100",
+                },
+              ],
+            },
+          },
+        },
+      },
+    });
+    httpMocks.fetchWithoutWBI.mockResolvedValueOnce(dynamicPage([liveDraw]));
+
+    const result = await getBilibiliCreatorContent(MID, "dynamics");
+    if (result.section !== "dynamics") throw new Error("unexpected section");
+
+    expect(result.skipped_count).toBe(0);
+    expect(result.dynamics).toHaveLength(1);
+    expect(result.dynamics[0]!.published_at).toBe("2024-07-03T09:46:40.000Z");
+    expect(result.dynamics[0]!.images).toEqual([
+      {
+        url: "https://i0.hdslb.com/bfs/new_dyn/live.jpg",
+        width: 1728,
+        height: 1080,
+      },
+    ]);
+  });
+
+  it("keeps repost dynamics whose original post was deleted while still skipping malformed reposts", async () => {
+    const deletedOrigRepost = dynamicItem({
+      id_str: "1234567890123456795",
+      type: "DYNAMIC_TYPE_FORWARD",
+      modules: {
+        module_author: { mid: MID, pub_ts: "1720000010" },
+        module_dynamic: {
+          desc: { text: "转发一条已删原动态", rich_text_nodes: [] },
+          major: null,
+        },
+      },
+      orig: {
+        id_str: null,
+        type: "DYNAMIC_TYPE_NONE",
+        modules: {
+          module_dynamic: {
+            major: {
+              type: "MAJOR_TYPE_NONE",
+              none: { tips: "源动态已被作者删除" },
+            },
+          },
+        },
+      },
+    });
+    const malformedRepost = dynamicItem({
+      id_str: "1234567890123456796",
+      type: "DYNAMIC_TYPE_FORWARD",
+      modules: {
+        module_author: { mid: MID, pub_ts: "1720000011" },
+        module_dynamic: {
+          desc: { text: "Malformed missing orig", rich_text_nodes: [] },
+          major: null,
+        },
+      },
+      orig: null,
+    });
+    httpMocks.fetchWithoutWBI.mockResolvedValueOnce(
+      dynamicPage([deletedOrigRepost, malformedRepost]),
+    );
+
+    const result = await getBilibiliCreatorContent(MID, "dynamics");
+    if (result.section !== "dynamics") throw new Error("unexpected section");
+
+    expect(result.skipped_count).toBe(1);
+    expect(result.dynamics).toHaveLength(1);
+    expect(result.dynamics[0]).toMatchObject({
+      dynamic_id: "1234567890123456795",
+      type: "repost",
+      text: "转发一条已删原动态",
+    });
+    expect(result.dynamics[0]!.original).toBeUndefined();
+
+    // 端到端校验：实际产出的已删原动态转发结果必须符合 MCP outputSchema
+    const schema = toolSchemas.find(
+      (tool) => tool.name === "get_bilibili_creator_content",
+    )!.outputSchema;
+    const validator = new AjvJsonSchemaValidator().getValidator(
+      schema as Parameters<AjvJsonSchemaValidator["getValidator"]>[0],
+    );
+    expect(validator(result).valid).toBe(true);
   });
 });
 

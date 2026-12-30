@@ -37,10 +37,10 @@ const BASE_URL = config.baseUrl;
 const CACHE_EXPIRATION_MS = config.wbiCacheExpirationMs;
 
 /**
- * 生成 WBI 签名所需的混合密钥
+ * 生成 WBI 签名所需的混合密钥（Bilibili WBI 规范仅取前 32 位）
  */
-function getMixKey(imgKey: string, subKey: string): string {
-  // WBI 签名使用特定的混合顺序
+export function getMixKey(imgKey: string, subKey: string): string {
+  // WBI 签名使用特定的混合顺序，且仅取前 32 个字符作为 mixin_key
   const saltTable = [
     46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5,
     49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13, 37, 48, 7, 16, 24, 55,
@@ -48,7 +48,7 @@ function getMixKey(imgKey: string, subKey: string): string {
     62, 11, 36, 20, 34, 44, 52,
   ];
   const mixKey = imgKey + subKey;
-  return saltTable.map((i) => mixKey[i]).join("");
+  return saltTable.map((i) => mixKey[i]).join("").slice(0, 32);
 }
 
 /**
@@ -285,6 +285,25 @@ export async function getWBI(
   }
 }
 
+const WBI_FILTER_CHARS = /[!'()*]/g;
+
+/**
+ * 构建符合 Bilibili WBI 规范的排序与编码查询串：
+ * 按键字典序排序、移除参数值中的 [!'()*]、使用 encodeURIComponent 编码键值。
+ */
+export function buildWBIQuery(
+  params: Record<string, string | number>,
+): string {
+  return Object.keys(params)
+    .filter((key) => params[key] !== undefined)
+    .sort()
+    .map((key) => {
+      const filteredValue = String(params[key]).replace(WBI_FILTER_CHARS, "");
+      return `${encodeURIComponent(key)}=${encodeURIComponent(filteredValue)}`;
+    })
+    .join("&");
+}
+
 /**
  * 生成 WBI 签名
  */
@@ -292,25 +311,6 @@ export function generateWBISign(
   params: Record<string, string | number>,
   mixKey: string,
 ): string {
-  // 将参数按字典序排序
-  const sortedParams = Object.keys(params)
-    .sort()
-    .reduce(
-      (result, key) => {
-        result[key] = params[key];
-        return result;
-      },
-      {} as Record<string, string | number>,
-    );
-
-  // 构建 query 字符串
-  const queryStr = Object.entries(sortedParams)
-    .map(([key, value]) => `${key}=${value}`)
-    .join("&");
-
-  // 计算 w_rid（使用 MD5 哈希）
-  const strToSign = queryStr + mixKey;
-  const w_rid = md5Hash(strToSign);
-
-  return w_rid;
+  const queryStr = buildWBIQuery(params);
+  return md5Hash(queryStr + mixKey);
 }
