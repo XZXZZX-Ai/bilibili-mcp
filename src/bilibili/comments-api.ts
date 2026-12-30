@@ -1,5 +1,7 @@
 // B站 评论 API
+import { extractBVId } from "../utils/bvid.js";
 import { credentialManager } from "../utils/credentials.js";
+import { CommentsDisabledError } from "../utils/errors.js";
 import { logger } from "../utils/logger.js";
 import { getBuvid } from "./fingerprint.js";
 import type { CommentsResponse } from "./types.js";
@@ -15,50 +17,33 @@ export async function getVideoComments(
   pageSize: number = 20,
   sort: number = 1, // 0按时间，1按热度
   includeReplies: boolean = true,
+  nextCursor?: number,
 ) {
   const authHeaders = credentialManager.getAuthHeaders();
 
-  // 解析视频URL或bvid
-  let bvid: string;
-  let isBangumi = false;
-
-  if (videoUrlOrBvid.includes("bilibili.com")) {
-    // 从URL中提取bvid
-    const url = new URL(videoUrlOrBvid);
-    const pathParts = url.pathname.split("/").filter(Boolean);
-
-    if (pathParts.includes("bangumi")) {
-      isBangumi = true;
-    }
-
-    // 提取bvid
-    const bvidMatch = videoUrlOrBvid.match(/BV[0-9A-Za-z]{10}/);
-    if (!bvidMatch) {
-      throw new Error("无法从URL中提取BV号");
-    }
-    bvid = bvidMatch[0];
-  } else {
-    // 直接使用bvid
-    bvid = videoUrlOrBvid;
-  }
+  // 解析视频URL、BV号或AV号
+  const bvid = extractBVId(videoUrlOrBvid.trim());
 
   // 获取视频信息，获取aid和cid
   const videoInfo = await getVideoInfo(bvid);
   const oid = videoInfo.aid || videoInfo.cid; // 优先使用aid作为oid
 
-  // 确定type
-  let type = "1"; // 默认视频类型
-  if (isBangumi) {
-    type = "2"; // 番剧类型
-  }
+  // 视频评论区固定使用 type=1（Bilibili 评论 API 中 type=2 为旧话题而非番剧）
+  const type = "1";
 
   // 构建标准Referer
   const baseVideoUrl = `https://www.bilibili.com/video/${bvid}/`;
 
-  // 构建评论API参数（fetchWithWBI 会自动添加 timestamp）
+  // /x/v2/reply/(wbi/)main 使用 next 游标翻页（首页 next=0，后续页传上一页返回的 cursor.next）；
+  // 同时保留 pn 以兼容现有调用约定。
+  const effectiveNext =
+    nextCursor !== undefined ? nextCursor : page <= 1 ? 0 : page;
+
+  // 构建评论API参数（fetchWithWBI 会自动添加 wts）
   const params = {
     oid: Number(oid),
     type,
+    next: effectiveNext,
     pn: page,
     ps: Math.min(pageSize, 20),
     sort: sort.toString(),
@@ -72,45 +57,41 @@ export async function getVideoComments(
       oid: Number(oid),
       type,
       page,
+      next: effectiveNext,
       pageSize,
       sort,
       includeReplies,
-      isBangumi,
     },
     { type: "comments-api" },
   );
 
-  // 构建自定义headers，包含标准Referer
-  const customHeaders = {
+  // 获取 buvid 指纹以规避 -352 风控验证，WBI 主路径与普通降级路径均携带
+  const buvid = await getBuvid();
+  const customHeaders: Record<string, string> = {
     ...authHeaders,
     Referer: baseVideoUrl,
   };
+  if (buvid) {
+    const existingCookie = customHeaders["Cookie"] || "";
+    const buvidCookie = `buvid3=${buvid.buvid3}; buvid4=${buvid.buvid4}`;
+    customHeaders["Cookie"] = existingCookie
+      ? `${existingCookie}; ${buvidCookie}`
+      : buvidCookie;
+  }
 
   // 构建普通评论API参数（无需WBI签名）
   const plainParams = {
     oid: Number(oid),
-    type: Number(type),
+    type: 1,
+    next: effectiveNext,
     pn: page,
     ps: Math.min(pageSize, 20),
     sort,
     mode: sort === 0 ? 2 : 3,
   };
 
-  /**
-   * 构建带 buvid 指纹的 headers 并调用普通评论API
-   * buvid3/buvid4 用于规避 Bilibili 的 -352 风控验证
-   */
-  async function fetchCommentsWithFallback() {
-    const buvid = await getBuvid();
-    const buvidHeaders: Record<string, string> = { ...customHeaders };
-    if (buvid) {
-      const existingCookie = buvidHeaders["Cookie"] || "";
-      const buvidCookie = `buvid3=${buvid.buvid3}; buvid4=${buvid.buvid4}`;
-      buvidHeaders["Cookie"] = existingCookie
-        ? `${existingCookie}; ${buvidCookie}`
-        : buvidCookie;
-    }
-    return fetchWithoutWBI("/x/v2/reply/main", plainParams, buvidHeaders);
+  function fetchCommentsWithFallback() {
+    return fetchWithoutWBI("/x/v2/reply/main", plainParams, customHeaders);
   }
 
   try {
@@ -140,6 +121,12 @@ export async function getVideoComments(
 
     return mainResult;
   } catch (error) {
+    if (
+      error instanceof CommentsDisabledError ||
+      (error instanceof Error && error.name === "AbortError")
+    ) {
+      throw error;
+    }
     const errorMsg = error instanceof Error ? error.message : String(error);
     logger.warn(
       "WBI comments API failed, falling back to plain comments API",

@@ -627,4 +627,136 @@ describe("getVideoCommentsData - hostile upstream bounds", () => {
       cacheWrite.mockRestore();
     }
   });
+
+  it("propagates upstream cursor.next across pages and stops early when cursor.is_end is true", async () => {
+    mockGetVideoComments
+      .mockResolvedValueOnce({
+        replies: Array.from({ length: 20 }, (_, i) => ({
+          rpid: i + 1,
+          member: { uname: `User${i + 1}`, avatar: "" },
+          content: { message: `Comment ${i + 1}` },
+          like: 100 - i,
+          replies: [],
+        })),
+        cursor: { next: 1418, is_end: false },
+      })
+      .mockResolvedValueOnce({
+        replies: Array.from({ length: 12 }, (_, i) => ({
+          rpid: 21 + i,
+          member: { uname: `User${21 + i}`, avatar: "" },
+          content: { message: `Comment ${21 + i}` },
+          like: 50 - i,
+          replies: [],
+        })),
+        cursor: { next: 1355, is_end: true },
+      });
+
+    const result = await getVideoCommentsData("BV1T6PQzQErF", {
+      limit: 50,
+      sort: "time",
+      includeReplies: false,
+    });
+
+    expect(mockGetVideoComments).toHaveBeenCalledTimes(2);
+    expect(mockGetVideoComments).toHaveBeenNthCalledWith(
+      1,
+      "BV1T6PQzQErF",
+      1,
+      20,
+      0,
+      false,
+    );
+    expect(mockGetVideoComments).toHaveBeenNthCalledWith(
+      2,
+      "BV1T6PQzQErF",
+      2,
+      20,
+      0,
+      false,
+      1418,
+    );
+    expect(result.comments).toHaveLength(32);
+  });
+
+  it("treats upstream replies: null as an empty comment list", async () => {
+    mockGetVideoComments.mockResolvedValueOnce({
+      replies: null,
+      cursor: { next: 0, is_end: true },
+    });
+
+    const result = await getVideoCommentsData("BV1T6PQzQErF", {
+      limit: 10,
+      includeReplies: false,
+    });
+
+    expect(result.comments).toEqual([]);
+    expect(result.summary.total_comments).toBe(0);
+  });
+
+  it("stops paginating when cursor is present with next=0 even if is_end is false", async () => {
+    mockGetVideoComments.mockResolvedValueOnce({
+      replies: Array.from({ length: 12 }, (_, i) => ({
+        rpid: i + 1,
+        member: { uname: `User${i + 1}`, avatar: "" },
+        content: { message: `Comment ${i + 1}` },
+        like: 10 - i,
+        replies: [],
+      })),
+      cursor: { next: 0, is_end: false },
+    });
+
+    const result = await getVideoCommentsData("BV1T6PQzQErF", {
+      limit: 50,
+      sort: "time",
+      includeReplies: false,
+    });
+
+    expect(mockGetVideoComments).toHaveBeenCalledTimes(1);
+    expect(result.comments).toHaveLength(12);
+  });
+
+  it("stops paginating on a stalled repeated cursor.next and deduplicates overlapping rpids across pages", async () => {
+    mockGetVideoComments
+      .mockResolvedValueOnce({
+        replies: Array.from({ length: 20 }, (_, i) => ({
+          rpid: i + 1,
+          member: { uname: `User${i + 1}`, avatar: "" },
+          content: { message: `Comment ${i + 1}` },
+          like: 100 - i,
+          replies: [],
+        })),
+        cursor: { next: 2, is_end: false },
+      })
+      .mockResolvedValueOnce({
+        replies: [
+          // Overlapping rpid from page 1 due to live hot rank shift
+          {
+            rpid: 20,
+            member: { uname: "User20", avatar: "" },
+            content: { message: "Comment 20" },
+            like: 81,
+            replies: [],
+          },
+          ...Array.from({ length: 5 }, (_, i) => ({
+            rpid: 21 + i,
+            member: { uname: `User${21 + i}`, avatar: "" },
+            content: { message: `Comment ${21 + i}` },
+            like: 50 - i,
+            replies: [],
+          })),
+        ],
+        // Stalled cursor.next repeating 2
+        cursor: { next: 2, is_end: false },
+      });
+
+    const result = await getVideoCommentsData("BV1T6PQzQErF", {
+      limit: 50,
+      sort: "hot",
+      includeReplies: false,
+    });
+
+    expect(mockGetVideoComments).toHaveBeenCalledTimes(2);
+    expect(result.comments).toHaveLength(25);
+    expect(new Set(result.comments.map((c) => c.content)).size).toBe(25);
+  });
 });

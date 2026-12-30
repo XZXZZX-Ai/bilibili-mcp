@@ -77,3 +77,31 @@ it('keeps hot timestamp/likes ordering and separates cached time results', async
   expect(await getVideoCommentsData('BV19h8Z6wEtf', { sort: 'time', includeReplies: false })).toEqual(time);
   expect(mocks.comments).toHaveBeenCalledTimes(2);
 });
+
+it('passes next=0 on first page and nextCursor on subsequent pages, and accepts AV URLs', async () => {
+  mocks.wbi.mockResolvedValue({ replies: [{}] });
+  await getVideoComments('https://www.bilibili.com/video/av117846386416230', 1, 20, 1, false);
+  await getVideoComments('https://www.bilibili.com/video/av117846386416230', 2, 20, 0, false, 1418);
+  expect(mocks.wbi.mock.calls[0][1].next).toBe(0);
+  expect(mocks.wbi.mock.calls[1][1].next).toBe(1418);
+  expect(mocks.wbi.mock.calls[0][2].Referer).toBe('https://www.bilibili.com/video/BV1gMSgzHEcJ/');
+});
+
+it('always uses reply type 1 on WBI and plain fallback even when URL path contains bangumi', async () => {
+  mocks.wbi.mockResolvedValueOnce({ replies: [] });
+  mocks.plain.mockResolvedValueOnce({ replies: [] });
+  await getVideoComments('https://www.bilibili.com/bangumi/play/BV19h8Z6wEtf', 1, 20, 1, false);
+  expect(mocks.wbi.mock.calls[0][1].type).toBe('1');
+  expect(mocks.plain.mock.calls[0][1].type).toBe(1);
+});
+
+it('does not fall back to plain comments API on CommentsDisabledError or AbortError', async () => {
+  const { CommentsDisabledError } = await import('../src/utils/errors.js');
+  mocks.wbi.mockRejectedValueOnce(new CommentsDisabledError());
+  await expect(getVideoComments('BV19h8Z6wEtf', 1, 20, 1, false)).rejects.toBeInstanceOf(CommentsDisabledError);
+  expect(mocks.plain).not.toHaveBeenCalled();
+
+  mocks.wbi.mockRejectedValueOnce(new DOMException('aborted', 'AbortError'));
+  await expect(getVideoComments('BV19h8Z6wEtf', 1, 20, 1, false)).rejects.toMatchObject({ name: 'AbortError' });
+  expect(mocks.plain).not.toHaveBeenCalled();
+});

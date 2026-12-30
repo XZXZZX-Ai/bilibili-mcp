@@ -35,4 +35,9 @@ describe("sanitizeBVInput", () => {
       "Input contains unsafe characters",
     );
   });
+
+  it("accepts percent-encoded Bilibili URLs", () => {
+    const url = "https://www.bilibili.com/video/BV1gMSgzHEcJ/?title=%E6%B5%8B%E8%AF%95&x=%20";
+    expect(sanitizeBVInput(url)).toBe(url);
+  });
 });

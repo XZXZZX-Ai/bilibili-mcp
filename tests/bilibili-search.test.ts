@@ -9,9 +9,17 @@ const credentialMocks = vi.hoisted(() => ({
   getAuthHeaders: vi.fn(),
 }));
 
+const fingerprintMocks = vi.hoisted(() => ({
+  getBuvid: vi.fn(),
+}));
+
 vi.mock("../src/bilibili/http.js", () => ({
   checkLoginStatus: httpMocks.checkLoginStatus,
   fetchWithoutWBI: httpMocks.fetchWithoutWBI,
+}));
+
+vi.mock("../src/bilibili/fingerprint.js", () => ({
+  getBuvid: fingerprintMocks.getBuvid,
 }));
 
 vi.mock("../src/utils/credentials.js", () => ({
@@ -35,6 +43,7 @@ describe("searchBilibiliVideos", () => {
     vi.clearAllMocks();
     credentialMocks.getAuthHeaders.mockReturnValue({ Cookie: "configured" });
     httpMocks.checkLoginStatus.mockResolvedValue({ isLogin: true });
+    fingerprintMocks.getBuvid.mockResolvedValue(null);
   });
 
   it("checks authentication, performs one bounded search, and normalizes candidates", async () => {
@@ -286,6 +295,55 @@ describe("searchBilibiliVideos", () => {
     });
     expect(httpMocks.fetchWithoutWBI).toHaveBeenCalledTimes(2);
   });
+
+  it("attaches buvid3 and buvid4 cookies to search requests without duplicating existing ones", async () => {
+    fingerprintMocks.getBuvid.mockResolvedValue({
+      buvid3: "TEST_B3_INFOC",
+      buvid4: "TEST_B4==",
+    });
+    httpMocks.fetchWithoutWBI.mockResolvedValue({ result: [] });
+
+    const authHeaders = { Cookie: "SESSDATA=demo" };
+    credentialMocks.getAuthHeaders.mockReturnValue(authHeaders);
+    await searchBilibiliVideos("MCP", 3);
+
+    expect(httpMocks.fetchWithoutWBI).toHaveBeenLastCalledWith(
+      "/x/web-interface/wbi/search/type",
+      {
+        search_type: "video",
+        keyword: "MCP",
+        page: 1,
+        page_size: 3,
+      },
+      { Cookie: "SESSDATA=demo; buvid3=TEST_B3_INFOC; buvid4=TEST_B4==" },
+    );
+    expect(authHeaders.Cookie).toBe("SESSDATA=demo");
+
+    credentialMocks.getAuthHeaders.mockReturnValue({
+      Cookie: "SESSDATA=demo; buvid3=EXISTING_B3",
+    });
+    await searchBilibiliVideos("MCP", 3);
+
+    expect(httpMocks.fetchWithoutWBI).toHaveBeenLastCalledWith(
+      "/x/web-interface/wbi/search/type",
+      {
+        search_type: "video",
+        keyword: "MCP",
+        page: 1,
+        page_size: 3,
+      },
+      { Cookie: "SESSDATA=demo; buvid3=EXISTING_B3; buvid4=TEST_B4==" },
+    );
+  });
+
+  it("does not fetch buvid when authentication fails before search", async () => {
+    httpMocks.checkLoginStatus.mockResolvedValue({ isLogin: false });
+
+    await expect(searchBilibiliVideos("MCP", 3)).rejects.toMatchObject({
+      code: "COOKIE_EXPIRED",
+    });
+    expect(fingerprintMocks.getBuvid).not.toHaveBeenCalled();
+  });
 });
 
 describe("searchBilibiliCreators", () => {
@@ -293,6 +351,7 @@ describe("searchBilibiliCreators", () => {
     vi.clearAllMocks();
     credentialMocks.getAuthHeaders.mockReturnValue({ Cookie: "configured" });
     httpMocks.checkLoginStatus.mockResolvedValue({ isLogin: true });
+    fingerprintMocks.getBuvid.mockResolvedValue(null);
   });
 
   it("checks authentication, performs one bounded creator search, and normalizes candidates", async () => {
@@ -383,6 +442,46 @@ describe("searchBilibiliCreators", () => {
         },
       ],
     });
+  });
+
+  it("normalizes protocol-relative upic URLs to https while respecting the avatar byte limit", async () => {
+    const oversizedUpic = `//i2.hdslb.com/bfs/face/${"a".repeat(520)}.jpg`;
+    httpMocks.fetchWithoutWBI.mockResolvedValue({
+      result: [
+        {
+          mid: 1001,
+          uname: "ProtocolRelative",
+          upic: "//i2.hdslb.com/bfs/face/2ec01cecfa9bc678380dd6fe18ab03ae0eb639ce.jpg",
+        },
+        {
+          mid: 1002,
+          uname: "AlreadyHttps",
+          upic: "https://i0.hdslb.com/bfs/face/already.jpg",
+        },
+        {
+          mid: 1003,
+          uname: "EmptyAvatar",
+          upic: "",
+        },
+        {
+          mid: 1004,
+          uname: "OversizedAvatar",
+          upic: oversizedUpic,
+        },
+      ],
+    });
+
+    const result = await searchBilibiliCreators("avatar", 4);
+
+    expect(result.results[0].avatar_url).toBe(
+      "https://i2.hdslb.com/bfs/face/2ec01cecfa9bc678380dd6fe18ab03ae0eb639ce.jpg",
+    );
+    expect(result.results[1].avatar_url).toBe(
+      "https://i0.hdslb.com/bfs/face/already.jpg",
+    );
+    expect(result.results[2].avatar_url).toBe("");
+    expect(result.results[3].avatar_url.startsWith("https://i2.hdslb.com/bfs/face/")).toBe(true);
+    expect(Buffer.byteLength(result.results[3].avatar_url, "utf8")).toBeLessThanOrEqual(512);
   });
 
   it("normalizes malformed profile counts and level to zero while preserving valid non-negative safe integers", async () => {
@@ -526,5 +625,27 @@ describe("searchBilibiliCreators", () => {
       limit: 100,
     });
     expect(httpMocks.fetchWithoutWBI).toHaveBeenCalledTimes(1);
+  });
+
+  it("attaches buvid3 and buvid4 cookies to creator search requests", async () => {
+    fingerprintMocks.getBuvid.mockResolvedValue({
+      buvid3: "CREATOR_B3_INFOC",
+      buvid4: "CREATOR_B4==",
+    });
+    credentialMocks.getAuthHeaders.mockReturnValue({ Cookie: "SESSDATA=demo" });
+    httpMocks.fetchWithoutWBI.mockResolvedValue({ result: [] });
+
+    await searchBilibiliCreators("UP主", 3);
+
+    expect(httpMocks.fetchWithoutWBI).toHaveBeenCalledWith(
+      "/x/web-interface/wbi/search/type",
+      {
+        search_type: "bili_user",
+        keyword: "UP主",
+        page: 1,
+        page_size: 3,
+      },
+      { Cookie: "SESSDATA=demo; buvid3=CREATOR_B3_INFOC; buvid4=CREATOR_B4==" },
+    );
   });
 });

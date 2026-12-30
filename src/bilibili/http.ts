@@ -13,7 +13,7 @@ import {
 import { logger } from "../utils/logger.js";
 import { withRetry } from "../utils/retry.js";
 import { credentialManager, type BilibiliCredentials } from "../utils/credentials.js";
-import { generateWBISign, getWBI } from "./wbi.js";
+import { buildWBIQuery, generateWBISign, getWBI } from "./wbi.js";
 import { SECURITY_LIMITS } from "../security/limits.js";
 import {
   abortableDelay,
@@ -33,6 +33,11 @@ const PAID_VIDEO_ENDPOINTS = new Set([
   "/x/web-interface/view",
   "/x/web-interface/wbi/view",
   "/x/player/v2",
+  "/x/player/wbi/v2",
+]);
+const COMMENT_ENDPOINTS = new Set([
+  "/x/v2/reply/wbi/main",
+  "/x/v2/reply/main",
 ]);
 let lastRequestTime: number | null = null;
 let pendingAdmissions = 0;
@@ -49,6 +54,17 @@ function isExplicitPaidVideoDenial(path: string, message: unknown): boolean {
     typeof message === "string" &&
     /(?:付费|购买后|需购买)/u.test(message)
   );
+}
+
+function isCommentsDisabledResponse(
+  path: string,
+  code: unknown,
+  message: unknown,
+): boolean {
+  if (!COMMENT_ENDPOINTS.has(path)) {
+    return false;
+  }
+  return code === 12002 || (code === -404 && message === "啥都木有");
 }
 
 async function reserveAdmission(
@@ -264,20 +280,19 @@ export async function fetchWithWBI(
     const { mixKey } = await getWBI(operation);
     return throttledFetch(async (controller) => {
       try {
-        // 添加时间戳参数（WBI 要求 Unix 秒级时间戳，不是毫秒）
+        // 添加 WBI 要求的 Unix 秒级时间戳参数 wts（并避免调用方误传旧 w_rid）
+        const { w_rid: _ignoredWRid, ...cleanBaseParams } = baseParams;
         const attemptParams = {
-          ...baseParams,
-          timestamp: Math.floor(Date.now() / 1000),
+          ...cleanBaseParams,
+          wts: Math.floor(Date.now() / 1000),
         };
 
-        // 生成签名
+        // 使用与签名完全一致的排序、过滤与百分号编码查询串构建 URL
+        const signedQuery = buildWBIQuery(attemptParams);
         const w_rid = generateWBISign(attemptParams, mixKey);
 
-        // 构建 URL
         const url = new URL(path, BASE_URL);
-        Object.entries({ ...attemptParams, w_rid }).forEach(([key, value]) => {
-          url.searchParams.append(key, String(value));
-        });
+        url.search = `${signedQuery}&w_rid=${w_rid}`;
 
         const finalHeaders = {
           "User-Agent": config.userAgent,
@@ -342,7 +357,7 @@ export async function fetchWithWBI(
             );
           }
 
-          if (data.code === -404 && data.message === "啥都木有") {
+          if (isCommentsDisabledResponse(path, data.code, data.message)) {
             logger.warn(
               "Bilibili API returned an error",
               {
@@ -505,7 +520,7 @@ export async function fetchWithoutWBI(
             );
           }
 
-          if (data.code === -404 && data.message === "啥都木有") {
+          if (isCommentsDisabledResponse(path, data.code, data.message)) {
             throw new CommentsDisabledError(
               "该视频的评论功能已被禁用或限制访问",
             );

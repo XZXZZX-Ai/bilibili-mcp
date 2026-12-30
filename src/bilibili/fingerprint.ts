@@ -47,6 +47,8 @@ async function fetchAndCacheBuvid(): Promise<{
       }>(resp, SECURITY_LIMITS.fingerprintBytes, "bilibili_fingerprint_json");
       const buvid3 = data.data?.b_3;
       const buvid4 = data.data?.b_4;
+      // RFC 6265 cookie-safe token characters used by Bilibili buvid3/buvid4 (b_4 commonly includes '=' padding)
+      const safeBuvidRe = /^[A-Za-z0-9._~+/=%-]+$/;
       if (
         data.code !== 0 ||
         typeof buvid3 !== "string" ||
@@ -55,8 +57,8 @@ async function fetchAndCacheBuvid(): Promise<{
         buvid4.length < 1 ||
         buvid3.length > 256 ||
         buvid4.length > 256 ||
-        !/^[A-Za-z0-9._~-]+$/.test(buvid3) ||
-        !/^[A-Za-z0-9._~-]+$/.test(buvid4)
+        !safeBuvidRe.test(buvid3) ||
+        !safeBuvidRe.test(buvid4)
       ) {
         return null;
       }

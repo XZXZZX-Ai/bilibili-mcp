@@ -6,9 +6,9 @@
 import { ValidationError } from "./errors.js";
 
 /**
- * 安全字符集：只允许字母、数字、常见符号
+ * 安全字符集：只允许字母、数字、常见 URL 安全符号（含百分号编码 %）
  */
-const SAFE_CHARACTERS = /^[a-zA-Z0-9\s\-._~:/?#\[\]@!$&'()*+,;=]+$/;
+const SAFE_CHARACTERS = /^[a-zA-Z0-9\s\-._~:/?#\[\]@!$&'()*+,;=%]+$/;
 
 /**
  * 过滤危险字符

@@ -121,3 +121,36 @@ it("does not parse or cache an oversized fingerprint response", async () => {
   await expect(getBuvid()).resolves.toBeNull();
   expect(mockFetch).toHaveBeenCalledTimes(2);
 });
+
+it("accepts and caches real Bilibili buvid4 values containing '=' padding", async () => {
+  const b3 = "A1B2C3D4-E5F6-7890-ABCD-EF123456789012345infoc";
+  const b4 = "AB12-CD34-EF56-GH78-IJ901234567890-0123456789-abcDEF+/==";
+  const mockFetch = vi.fn(async () =>
+    new Response(
+      JSON.stringify({ code: 0, data: { b_3: b3, b_4: b4 } }),
+      { status: 200 },
+    ),
+  );
+  vi.stubGlobal("fetch", mockFetch);
+  const { getBuvid } = await import("../src/bilibili/fingerprint.js");
+
+  await expect(getBuvid()).resolves.toEqual({ buvid3: b3, buvid4: b4 });
+  await expect(getBuvid()).resolves.toEqual({ buvid3: b3, buvid4: b4 });
+  expect(mockFetch).toHaveBeenCalledTimes(1);
+});
+
+it("rejects buvid values containing cookie-delimiter or control characters", async () => {
+  const mockFetch = vi.fn(async () =>
+    new Response(
+      JSON.stringify({
+        code: 0,
+        data: { b_3: "ok-buvid3", b_4: "bad; SESSDATA=hijack" },
+      }),
+      { status: 200 },
+    ),
+  );
+  vi.stubGlobal("fetch", mockFetch);
+  const { getBuvid } = await import("../src/bilibili/fingerprint.js");
+
+  await expect(getBuvid()).resolves.toBeNull();
+});

@@ -91,10 +91,14 @@ export interface CommentReply {
 
 // 评论列表响应类型
 export interface CommentsResponse {
-  replies: Comment[];
-  page: {
+  replies: Comment[] | null;
+  page?: {
     num: number;
     size: number;
+  };
+  cursor?: {
+    next?: number;
+    is_end?: boolean;
   };
 }
 

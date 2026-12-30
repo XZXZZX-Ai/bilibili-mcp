@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 // CLI entry point
+import "./load-env.js";
 import { Command } from "commander";
 import os from "os";
 import { fileURLToPath } from "url";
